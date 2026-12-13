@@ -120,8 +120,8 @@ class Config:
             nutrition_push_enabled=_env_bool("NUTRITION_PUSH_ENABLED", True),
             statebar_url=os.getenv("STATEBAR_URL", "http://127.0.0.1:8765/v1/observe").strip(),
             statebar_token=os.getenv("STATEBAR_SERVE_TOKEN", "").strip(),
-            statebar_subject_id=os.getenv("STATEBAR_HEALTH_SUBJECT", "xiyue-user").strip()
-            or "xiyue-user",
+            statebar_subject_id=os.getenv("STATEBAR_HEALTH_SUBJECT", "owner").strip()
+            or "owner",
             statebar_push_enabled=_env_bool("STATEBAR_PUSH_ENABLED", False),
             workbench_url=os.getenv("WORKBENCH_URL", "http://127.0.0.1:8790").strip().rstrip("/")
             or "http://127.0.0.1:8790",

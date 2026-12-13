@@ -230,7 +230,9 @@ def build_band_summary(
         if (latest_raw and latest_raw.sleep_hours is not None)
         else latest_hh.get("sleepDate")
     )
-    ep = latest_raw.sleep_episodes[-1] if (latest_raw and latest_raw.sleep_episodes) else {}
+    eps = latest_raw.sleep_episodes if (latest_raw and latest_raw.sleep_episodes) else []
+    main_eps = [e for e in eps if e.get("kind") == "main"]
+    ep = max(main_eps or eps, key=lambda e: int(e.get("totalMin") or 0)) if eps else {}
     sleep = {
         "date": sleep_date,
         "hours": sleep_hours,

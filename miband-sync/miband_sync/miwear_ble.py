@@ -15,10 +15,15 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
+import os
 import re
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 from .raw_store import (
     ActivityMinuteRow,
@@ -74,6 +79,17 @@ def load_auth_key(authkey_hex: str = "", authkey_file: Path | str | None = None)
         path = Path(authkey_file)
         if not path.is_file():
             raise FileNotFoundError(f"AuthKey file not found: {path}")
+        if os.name == "posix":
+            try:
+                mode = stat.S_IMODE(path.stat().st_mode)
+                if mode & 0o077:
+                    logger.warning(
+                        "AuthKey file %s has overly permissive mode %04o; recommend `chmod 600`",
+                        path,
+                        mode,
+                    )
+            except OSError:
+                pass
         return parse_auth_key(path.read_text(encoding="utf-8", errors="replace"))
     raise ValueError("Neither MIBAND_BLE_AUTHKEY nor MIBAND_BLE_AUTHKEY_FILE is configured")
 

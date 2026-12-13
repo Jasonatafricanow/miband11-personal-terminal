@@ -1,4 +1,11 @@
-"""XiaomiBleProtocolV2 + XiaomiAuthService + Calendar/RPK live BLE client for Mi Band 11.
+"""XiaomiBleProtocolV2 + XiaomiAuthService + SPP/BLE client for Mi Band 11.
+
+Transport boundary:
+- Production path on Mi Band 11 (firmware 4.100.161): BT Classic SPP RFCOMM Channel 5
+  (`LinuxSppRfcommTransport`, `transport="spp"`). Used by `ble-daemon`, `sync-band`, `install-rpk`,
+  and `install-watchface`. No implicit runtime BLE->SPP fallback exists.
+- Experimental/probe path: `LinuxLeAttTransport` / Bleak GATT (`transport="ble"`), retained for
+  read-only discovery and older MiWear devices; Band 11 firmware rejects GATT V2 authentication.
 
 Byte-exact port of Gadgetbridge 2026.11.1:
 - RX characteristic (notify): 0000005e-0000-1000-8000-00805f9b34fb
@@ -223,8 +230,11 @@ class DecodedV2Frame:
     data_body: bytes | None = None
 
 
+MAX_V2_PAYLOAD_LEN = 0xFC00  # Negotiated KEY_MAX_PACKET_SIZE (64512 bytes)
+
+
 class V2StreamDecoder:
-    """Reassembles BLE notification chunks into validated XiaomiSppPacketV2 frames."""
+    """Reassembles SPP/BLE notification chunks into validated XiaomiSppPacketV2 frames."""
 
     def __init__(self) -> None:
         self._buf = bytearray()
@@ -233,27 +243,38 @@ class V2StreamDecoder:
         self._buf.extend(chunk)
         frames: list[DecodedV2Frame] = []
         while True:
-            if len(self._buf) < 8:
+            if len(self._buf) < 2:
                 break
             if self._buf[:2] != PACKET_PREAMBLE:
                 idx = self._buf.find(PACKET_PREAMBLE, 1)
                 if idx == -1:
-                    self._buf.clear()
+                    # Preserve a trailing 0xA5 in case the 2-byte preamble splits across chunk boundaries
+                    if self._buf[-1:] == PACKET_PREAMBLE[:1]:
+                        del self._buf[:-1]
+                    else:
+                        self._buf.clear()
                     break
                 del self._buf[:idx]
                 continue
+            if len(self._buf) < 8:
+                break
             pkt_type = self._buf[2] & 0x0F
             seq = self._buf[3]
             plen, given_crc = struct.unpack_from("<HH", self._buf, 4)
+            if plen > MAX_V2_PAYLOAD_LEN:
+                logger.warning("V2 invalid payload len=%d (>%d); resyncing past false preamble", plen, MAX_V2_PAYLOAD_LEN)
+                del self._buf[:2]
+                continue
             total = 8 + plen
             if len(self._buf) < total:
                 break
             payload = bytes(self._buf[8:total])
-            del self._buf[:total]
             calc_crc = crc16_arc(payload)
             if calc_crc != given_crc:
-                logger.warning("V2 CRC mismatch: given=0x%04x calc=0x%04x", given_crc, calc_crc)
+                logger.warning("V2 CRC mismatch: given=0x%04x calc=0x%04x; resyncing", given_crc, calc_crc)
+                del self._buf[:2]
                 continue
+            del self._buf[:total]
             if pkt_type == PACKET_TYPE_DATA and len(payload) >= 2:
                 frames.append(
                     DecodedV2Frame(
@@ -649,7 +670,7 @@ class XiaomiBleV2Client:
         adapter: str = "hci0",
         transport: str = "spp",
         rfcomm_channel: int = MIBAND11_SPP_RFCOMM_CHANNEL,
-        phone_name: str = "NAS-MiBandSync",
+        phone_name: str = "NAS-homenas",
         on_rpk_message: Callable[[RpkAppRef | None, bytes], None] | None = None,
         auto_accept_rpk: bool = False,
     ) -> None:
@@ -692,7 +713,10 @@ class XiaomiBleV2Client:
         self._upload_ack_ev = asyncio.Event()
         self._upload_ack: tuple[int, int, int] = (-1, 0, 2048)
         self._last_ack_seq: int = -1
+        self._last_nack_seq: int = -1
         self._ack_ev = asyncio.Event()
+        self._nack_ev = asyncio.Event()
+        self._nack_count: int = 0
 
         self._disconnected_ev = asyncio.Event()
 
@@ -765,7 +789,10 @@ class XiaomiBleV2Client:
                 self._last_ack_seq = frame.seq
                 self._ack_ev.set()
             elif frame.packet_type == PACKET_TYPE_NACK:
-                logger.warning("V2 NACK seq=%d", frame.seq)
+                self._nack_count += 1
+                self._last_nack_seq = frame.seq
+                self._nack_ev.set()
+                logger.warning("V2 NACK seq=%d (total_nacks=%d)", frame.seq, self._nack_count)
             elif frame.packet_type == PACKET_TYPE_DATA:
                 logger.info(
                     "V2 DATA seq=%d ch=%s op=%s len=%d",
@@ -1083,14 +1110,80 @@ class XiaomiBleV2Client:
             part_num = idx + 1
             chunk_body = payload[idx * part_size : (idx + 1) * part_size]
             chunk = struct.pack("<HH", total_parts, part_num) + chunk_body
-            seq = self._next_seq()
-            frame = encode_data_frame(seq, CHANNEL_DATA, chunk, encrypted=False)
-            self._ack_ev.clear()
-            await self._write_raw(frame)
-            try:
-                await asyncio.wait_for(self._ack_ev.wait(), timeout=min(10.0, timeout))
-            except asyncio.TimeoutError:
-                logger.warning("No immediate ACK on upload part %d/%d (seq=%d)", part_num, total_parts, seq)
+            ack_ok = False
+            max_attempts = 3
+            loop = asyncio.get_running_loop()
+            for attempt in range(1, max_attempts + 1):
+                if self._disconnected_ev.is_set():
+                    raise RuntimeError(f"Link disconnected during upload part {part_num}/{total_parts}")
+                seq = self._next_seq()
+                frame = encode_data_frame(seq, CHANNEL_DATA, chunk, encrypted=False)
+                self._ack_ev.clear()
+                self._nack_ev.clear()
+                await self._write_raw(frame)
+
+                deadline = loop.time() + min(10.0, timeout)
+                while True:
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        logger.warning(
+                            "Timed out waiting ACK on upload part %d/%d (seq=%d, last_ack=%d, attempt %d/%d)",
+                            part_num,
+                            total_parts,
+                            seq,
+                            self._last_ack_seq,
+                            attempt,
+                            max_attempts,
+                        )
+                        break
+                    ack_task = asyncio.create_task(self._ack_ev.wait())
+                    nack_task = asyncio.create_task(self._nack_ev.wait())
+                    disc_task = asyncio.create_task(self._disconnected_ev.wait())
+                    try:
+                        done, pending = await asyncio.wait(
+                            {ack_task, nack_task, disc_task},
+                            timeout=remaining,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        for t in pending:
+                            t.cancel()
+                        if not done:
+                            logger.warning(
+                                "Timed out waiting ACK on upload part %d/%d (seq=%d, attempt %d/%d)",
+                                part_num,
+                                total_parts,
+                                seq,
+                                attempt,
+                                max_attempts,
+                            )
+                            break
+                        if disc_task in done:
+                            raise RuntimeError(f"Link disconnected waiting ACK for upload part {part_num}/{total_parts}")
+                        if ack_task in done:
+                            self._ack_ev.clear()
+                            if self._last_ack_seq == seq:
+                                ack_ok = True
+                                break
+                        if nack_task in done:
+                            self._nack_ev.clear()
+                            if self._last_nack_seq == seq:
+                                logger.warning(
+                                    "Upload part %d/%d NACKed (seq=%d, attempt %d/%d); retransmitting",
+                                    part_num,
+                                    total_parts,
+                                    seq,
+                                    attempt,
+                                    max_attempts,
+                                )
+                                break
+                    finally:
+                        for t in (ack_task, nack_task, disc_task):
+                            if not t.done():
+                                t.cancel()
+                if ack_ok:
+                    break
+            if not ack_ok:
+                raise RuntimeError(f"Failed to upload part {part_num}/{total_parts} after {max_attempts} attempts")
 
     async def install_rpk(self, rpk_path: Path, timeout: float = 45.0) -> dict[str, Any]:
         """Install or upgrade a Vela .rpk directly onto Mi Band 11 over BT Classic SPP."""

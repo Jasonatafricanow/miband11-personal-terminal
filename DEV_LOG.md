@@ -104,3 +104,25 @@
 |---|---|---|---|
 | 15 | 「待我」为空时设新 `NOW`，返回表盘首页未顶替 | ① 本地状态写在 `/data/` 根目录存在写权限/重载丢失风险；② `local_now_title` 无条件压过 `w_data.now_title` 导致跨端修改被旧缓存遮盖；③ 返回首页未强制 `render_home()` 且按钮为 `CLICKED` | ① 迁至已验证可写的 `/data/quickapp/files/com.jason.workbench/wf_wb_local.txt`；② 快应用写入 `updated_seq`，表盘按版本号自动淘汰旧本地覆盖；③ `show_view(0)` 强制 `render_home()` + 按钮全切 `make_instant_btn` + 深蓝 `★ 当前 NOW / 置顶` 样式 |
 | 16 | Lua 局部函数前向引用陷阱（审查拦截） | 顶部返回按钮回调在 `local function render_home()` 声明之前调用，会落入全局 `nil` 导致返回失效 | 提前 `local render_home` 前向声明，统一在 `show_view(0)` 内安全刷新 |
+
+
+---
+
+## 阶段九：v1.1.0 代码级审计与稳定性加固（2026-12-13）
+
+基于外部代码审计意见，集中修补了 4 类工程可靠性与语义隐患，并将测试矩阵由 19 项扩充至 29 项：
+
+1. **睡眠数据语义修复（`aggregator.py` / `xiaomi_health.py` / `band_bridge.py`）**：
+   - 修复无分期白天午睡拉低当日 `deepSleepPct` 的分母污染问题（深睡占比改为仅以有分期覆盖的睡眠时长作分母），并为每段睡眠标记 `kind`（`main` / `nap`）；
+   - 新增多源重叠睡眠会话去重合并（5 分钟内起止或 ≥50% 重叠时优先保留有完整分期的记录），防止 `SleepDetails` / `SleepStages` / Gadgetbridge 重复累加；
+   - `SleepDetails v6` 扫描器增加 `hdr_len` / 时间戳边界 / 分期一致性校验，防御内联 HR/SpO2 噪声中的伪 `fb fa fc ff` 魔数与损坏汇总包。
+2. **Daemon 状态机抽离与竞态加固（`daemon.py` / `cli.py`）**：
+   - 将变化驱动自动推送逻辑抽离为可单测的 `AutoPushCoordinator` + `AutoPushStateStore`；
+   - `autoClose` 窗口从 15s 收紧至 6s，且任何交互式用户命令（`log_dose` / `wb_action` / `wb_decision`）立即取消挂起的 `autoClose`，彻底消除手动打开 App 被误关竞态；
+   - `launch_rpk` 失败改为 30s 短退避（不锁 180s 冷却），双 App 同时变化时自动串行续推，`auto_push_state.json` 改为 `tmp + os.replace` 原子落盘。
+3. **协议帧同步与 OTA NACK 重传（`xiaomi_v2.py`）**：
+   - 修复 `V2StreamDecoder` 丢弃跨 chunk 拆分的尾部 `0xA5` 前导字节缺陷，增加超长伪包长（`>64512`）与 CRC 错包安全重同步；
+   - OTA 分片上传支持按精确 `seq` 校验 ACK、`PACKET_TYPE_NACK` 触发最多 3 次重传、断连立即中止；明确文档与代码传输边界（生产仅走 BT Classic SPP Ch5，无 BLE→SPP 隐式回退）。
+4. **安全与部署边界收口（`miwear_ble.py` / `deploy/` / `compose.yaml`）**：
+   - 新增 `authkey.txt` POSIX 权限检查（宽于 `0600` 告警）与 HTTP 非 loopback 无 Token `401` fail-closed 单测；
+   - 补齐宿主机 `systemd` 服务与启动脚本模板（`deploy/miband-ble-daemon.service.example` / `deploy/run-daemon.sh.example`），明确拆分 Docker `serve` 与宿主机 `ble-daemon` 边界。

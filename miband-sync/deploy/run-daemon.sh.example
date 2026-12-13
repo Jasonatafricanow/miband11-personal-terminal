@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Host systemd launcher for direct BT Classic SPP RFCOMM Channel 5 sync.
+# Copy to /opt/personal-apps/miband-sync/run-daemon.sh, `chmod 700` it,
+# and ensure authkey.txt is `chmod 600`.
+cd /opt/personal-apps/miband-sync
+
+# Load shared .env first, then override container paths (/data) with host paths
+set -a
+. ./.env
+set +a
+
+export MIBAND_DATA_DIR=/opt/personal-apps/data/miband
+export MIBAND_RAW_DB=/opt/personal-apps/data/miband/health_raw.db
+export MIBAND_BLE_AUTHKEY_FILE=/opt/personal-apps/data/miband/authkey.txt
+# Optional: point to WorkBench env file if using the WorkBench QuickApp
+# export WORKBENCH_ENV_FILE=/opt/personal-apps/workbench/workbench.env
+
+exec ./.venv/bin/miband-sync --data-dir "$MIBAND_DATA_DIR" ble-daemon --health-interval 300

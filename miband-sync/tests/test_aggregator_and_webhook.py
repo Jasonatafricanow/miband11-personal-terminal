@@ -146,7 +146,7 @@ def test_aggregate_and_idempotent_webhook_push(tmp_path: Path) -> None:
             nutrition_push_enabled=True,
             statebar_url="http://127.0.0.1:8765/v1/observe",
             statebar_token="",
-            statebar_subject_id="xiyue-user",
+            statebar_subject_id="owner",
             statebar_push_enabled=False,
             ble_adapter="hci0",
             ble_mac="",
@@ -205,3 +205,145 @@ def test_aggregate_and_idempotent_webhook_push(tmp_path: Path) -> None:
         assert received[1]["events"][0]["steps"] == 7800
     finally:
         srv.shutdown()
+
+
+def test_nap_does_not_dilute_deep_sleep_pct_and_classifies_kind(tmp_path: Path) -> None:
+    store = HealthRawStore(tmp_path / "health_raw.db")
+    night_start = int(datetime(2026, 12, 11, 23, 30, tzinfo=TZ).timestamp() * 1000)
+    night_wake = int(datetime(2026, 12, 12, 5, 30, tzinfo=TZ).timestamp() * 1000)
+    nap_start = int(datetime(2026, 12, 12, 13, 30, tzinfo=TZ).timestamp() * 1000)
+    nap_wake = int(datetime(2026, 12, 12, 14, 30, tzinfo=TZ).timestamp() * 1000)
+
+    store.upsert_sleep_sessions(
+        [
+            SleepSessionRow(
+                device_id="miband11-eeff",
+                start_ts_ms=night_start,
+                wakeup_ts_ms=night_wake,
+                into_bed_ts_ms=night_start,
+                wake_date="2026-12-12",
+                is_awake=0,
+                total_min=360,
+                deep_min=90,
+                light_min=200,
+                rem_min=70,
+                awake_min=10,
+                source="nas_ble",
+            ),
+            # Afternoon nap with no sleep stage breakdown
+            SleepSessionRow(
+                device_id="miband11-eeff",
+                start_ts_ms=nap_start,
+                wakeup_ts_ms=nap_wake,
+                into_bed_ts_ms=None,
+                wake_date="2026-12-12",
+                is_awake=0,
+                total_min=60,
+                deep_min=None,
+                light_min=None,
+                rem_min=None,
+                awake_min=None,
+                source="nas_ble",
+            ),
+        ]
+    )
+
+    rec = aggregate_day(store, "2026-12-12", device_id="miband11-eeff", tz=TZ)
+    assert rec.sleep_hours == 7.0  # 360 + 60 = 420 min
+    assert rec.deep_sleep_pct == 25.0  # 90 / 360 = 25.0%, NOT diluted by unstaged nap (90 / 420 = 21.4%)
+    assert [e["kind"] for e in rec.sleep_episodes] == ["main", "nap"]
+
+
+def test_overlapping_multisource_sleep_deduplicates_without_double_counting(tmp_path: Path) -> None:
+    store = HealthRawStore(tmp_path / "health_raw.db")
+    s1 = int(datetime(2026, 12, 12, 0, 10, tzinfo=TZ).timestamp() * 1000)
+    w1 = int(datetime(2026, 12, 12, 7, 10, tzinfo=TZ).timestamp() * 1000)
+    # Same sleep episode from another source with 2-minute start offset and missing stage fields
+    s2 = s1 + 2 * 60_000
+    w2 = w1 + 1 * 60_000
+
+    store.upsert_sleep_sessions(
+        [
+            SleepSessionRow(
+                device_id="miband11-eeff",
+                start_ts_ms=s1,
+                wakeup_ts_ms=w1,
+                into_bed_ts_ms=s1,
+                wake_date="2026-12-12",
+                is_awake=0,
+                total_min=420,
+                deep_min=105,
+                light_min=235,
+                rem_min=80,
+                awake_min=12,
+                source="nas_ble",
+            ),
+            SleepSessionRow(
+                device_id="miband11-eeff",
+                start_ts_ms=s2,
+                wakeup_ts_ms=w2,
+                into_bed_ts_ms=None,
+                wake_date="2026-12-12",
+                is_awake=0,
+                total_min=419,
+                deep_min=None,
+                light_min=None,
+                rem_min=None,
+                awake_min=None,
+                source="gadgetbridge_db",
+            ),
+        ]
+    )
+
+    rec = aggregate_day(store, "2026-12-12", device_id="miband11-eeff", tz=TZ)
+    assert len(rec.sleep_episodes) == 1
+    assert rec.sleep_hours == 7.0
+    assert rec.deep_sleep_pct == 25.0
+    assert rec.sleep_episodes[0]["source"] == "nas_ble"
+
+
+def test_interrupted_night_sleep_merges_two_non_overlapping_bouts(tmp_path: Path) -> None:
+    store = HealthRawStore(tmp_path / "health_raw.db")
+    b1_s = int(datetime(2026, 12, 11, 23, 30, tzinfo=TZ).timestamp() * 1000)
+    b1_w = int(datetime(2026, 12, 12, 2, 30, tzinfo=TZ).timestamp() * 1000)
+    b2_s = int(datetime(2026, 12, 12, 3, 15, tzinfo=TZ).timestamp() * 1000)
+    b2_w = int(datetime(2026, 12, 12, 6, 15, tzinfo=TZ).timestamp() * 1000)
+
+    store.upsert_sleep_sessions(
+        [
+            SleepSessionRow(
+                device_id="miband11-eeff",
+                start_ts_ms=b1_s,
+                wakeup_ts_ms=b1_w,
+                into_bed_ts_ms=b1_s,
+                wake_date="2026-12-12",
+                is_awake=0,
+                total_min=180,
+                deep_min=54,
+                light_min=96,
+                rem_min=30,
+                awake_min=5,
+                source="nas_ble",
+            ),
+            SleepSessionRow(
+                device_id="miband11-eeff",
+                start_ts_ms=b2_s,
+                wakeup_ts_ms=b2_w,
+                into_bed_ts_ms=b2_s,
+                wake_date="2026-12-12",
+                is_awake=0,
+                total_min=180,
+                deep_min=36,
+                light_min=104,
+                rem_min=40,
+                awake_min=5,
+                source="nas_ble",
+            ),
+        ]
+    )
+
+    rec = aggregate_day(store, "2026-12-12", device_id="miband11-eeff", tz=TZ)
+    assert len(rec.sleep_episodes) == 2
+    assert rec.sleep_hours == 6.0
+    assert rec.deep_sleep_pct == 25.0  # (54 + 36) / (180 + 180)
+

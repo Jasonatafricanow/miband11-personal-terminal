@@ -1,0 +1,15 @@
+[Unit]
+Description=Mi Band 11 Direct BT Classic SPP Health Sync & RPK Bridge
+After=bluetooth.target network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/personal-apps/miband-sync
+ExecStart=/opt/personal-apps/miband-sync/deploy/run-daemon.sh
+Restart=always
+RestartSec=5
+StandardOutput=append:/opt/personal-apps/data/miband/daemon.log
+StandardError=append:/opt/personal-apps/data/miband/daemon.log
+
+[Install]
+WantedBy=default.target

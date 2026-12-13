@@ -155,7 +155,7 @@ def test_band_summary_and_dose_action(tmp_path: Path) -> None:
             nutrition_push_enabled=True,
             statebar_url="http://127.0.0.1:8765/v1/observe",
             statebar_token="",
-            statebar_subject_id="xiyue-user",
+            statebar_subject_id="owner",
             statebar_push_enabled=False,
             ble_adapter="hci0",
             ble_mac="",

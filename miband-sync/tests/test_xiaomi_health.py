@@ -158,3 +158,55 @@ def test_parse_sleep_details_v6_miband11():
     assert len(stages) == 4
     assert [st.stage_name for st in stages] == ["LIGHT", "DEEP", "REM", "AWAKE"]
 
+
+def test_sleep_details_v6_ignores_false_magic_corrupt_summary_and_is_idempotent(tmp_path):
+    from miband_sync.aggregator import aggregate_day
+    from miband_sync.raw_store import HealthRawStore
+    from miband_sync.xiaomi_health import commit_parsed_files, parse_activity_file
+
+    file_ts = 0x6B1DE3EE
+    bed = 0x6B1DE6CC
+    wake = 0x6B1E27F4
+    bed2 = 0x6B1DE5A0
+    flags = (TYPE_ACTIVITY << 7) | (SUBTYPE_ACTIVITY_SLEEP << 2) | DETAIL_SUMMARY
+    fid_bytes = struct.pack("<IbBB", file_ts, 32, 6, flags)
+
+    def _pkt(ts: int, pkt_type: int, payload: bytes) -> bytes:
+        return (
+            b"\xfb\xfa\xfc\xff"
+            + bytes([0x04])
+            + struct.pack("<q", ts)
+            + bytes([0x00, pkt_type, (len(payload) >> 8) & 0xFF, len(payload) & 0xFF])
+            + payload
+        )
+
+    body = bytearray()
+    body += fid_bytes + b"\x00" + bytes([0xDF, 0xFF, 0xF4]) + bytes([0])
+    body += struct.pack("<II", bed, wake) + bytes([0]) + bytes(9) + struct.pack("<II", bed2, wake) + bytes(24)
+    # Inject false magic inside inline HR/SpO2 noise (bad hdr_len=0xFF, bogus timestamp)
+    body += b"\x01\x02\xfb\xfa\xfc\xff\xff" + bytes(20)
+    # Valid summary packet
+    valid_summary = bytes([0x17]) + struct.pack(">HHHHH", 240, 20, 140, 50, 50) + b"\x16\x00"
+    body += _pkt(wake, 16, valid_summary)
+    # Corrupt summary packet whose stages exceed total_min by >30 -> must be rejected
+    corrupt_summary = bytes([0x17]) + struct.pack(">HHHHH", 100, 0, 200, 200, 200) + b"\x16\x00"
+    body += _pkt(wake + 60, 16, corrupt_summary)
+
+    data = _wrap_crc(bytes(body))
+    fid = ActivityFileId.from_bytes(fid_bytes)
+    pf1 = parse_activity_file(fid, data, device_id="miband11-eeff", tz=TZ, source="nas_ble")
+    assert len(pf1.sleep_sessions) == 1
+    assert pf1.sleep_sessions[0].total_min == 240
+    assert pf1.sleep_sessions[0].deep_min == 50
+
+    store = HealthRawStore(tmp_path / "health_raw.db")
+    commit_parsed_files(store, [pf1], source="nas_ble")
+    rec1 = aggregate_day(store, "2026-12-13", device_id="miband11-eeff", tz=TZ)
+    # Re-parse and re-commit the exact same raw binary: must be 100% idempotent
+    pf2 = parse_activity_file(fid, data, device_id="miband11-eeff", tz=TZ, source="nas_ble")
+    commit_parsed_files(store, [pf2], source="nas_ble")
+    rec2 = aggregate_day(store, "2026-12-13", device_id="miband11-eeff", tz=TZ)
+    assert rec1.to_dict() == rec2.to_dict()
+    assert store.stats()["counts"]["sleep_sessions"] == 1
+
+

@@ -109,7 +109,7 @@ def test_protobuf_auth_system_calendar_rpk_codecs() -> None:
     assert decode_auth_device_verify(dv_msg) == (dev_nonce, dev_hmac)
 
     # CompanionDevice proto2 explicitly serializes unknown1=0
-    comp = encode_companion_device("NAS-MiBandSync")
+    comp = encode_companion_device("NAS-homenas")
     assert comp.startswith(b"\x08\x00")
 
     # Auth step 2
@@ -151,7 +151,7 @@ def test_build_health_calendar_events() -> None:
         "diet": {"carb": "低碳", "intakeKcal": 535, "remKcal": 1846, "targetKcal": 2381, "remP": 178, "remC": 103, "remF": 80},
         "supplements": [{"name": "肌酸", "taken": False}, {"name": "鱼油", "taken": True}],
         "recipes": {"cookbook": [{"name": "酸菜炖冻豆腐"}], "recent": [{"name": "老上海双档"}]},
-        "sleep": {"date": "2026-12-12", "hours": 7.5, "deepPct": 24.0, "rhr": 54, "weightKg": 71.4},
+        "sleep": {"date": "2026-12-12", "hours": 7.5, "deepPct": 24.0, "rhr": 54, "weightKg": 70.5},
     }
     events = build_health_calendar_events(summary, ZoneInfo("Asia/Shanghai"))
     assert len(events) == 4
@@ -170,3 +170,98 @@ def test_v2_aes_ctr_crypto_if_available() -> None:
     from miband_sync.xiaomi_v2 import aes_ctr_crypt
 
     assert aes_ctr_crypt(keys.encryption_key, keys.encryption_key, ct) == b"hello mi band 11"
+
+
+def test_v2_stream_decoder_split_preamble_corrupt_crc_and_false_len() -> None:
+    import struct
+
+    dec = V2StreamDecoder()
+    good = encode_ack_frame(seq=42)
+
+    # 1. Garbage ending with first byte (0xA5) of preamble split across chunk boundary
+    assert dec.feed(b"\x10\x20\x30\xa5") == []
+    frames = dec.feed(good[1:])
+    assert len(frames) == 1 and frames[0].packet_type == PACKET_TYPE_ACK and frames[0].seq == 42
+
+    # 2. False preamble with invalid huge payload length (> 64512) followed immediately by real frame
+    bad_len_hdr = struct.pack("<2sBBHH", b"\xa5\xa5", PACKET_TYPE_DATA, 0, 65500, 0x1234)
+    frames2 = dec.feed(bad_len_hdr + good)
+    assert len(frames2) == 1 and frames2[0].seq == 42
+
+    # 3. Corrupted CRC packet followed by valid packet must resync cleanly
+    corrupt = bytearray(encode_data_frame(seq=9, channel=CHANNEL_PROTOBUF, payload=b"\x01\x02\x03", encrypted=False))
+    corrupt[-1] ^= 0xFF
+    frames3 = dec.feed(bytes(corrupt) + good)
+    assert len(frames3) == 1 and frames3[0].seq == 42
+
+
+def test_v2_client_seq_wraparound_and_upload_nack_retry() -> None:
+    import asyncio
+    from miband_sync.xiaomi_v2 import (
+        PACKET_TYPE_NACK,
+        XiaomiBleV2Client,
+        encode_v2_frame,
+    )
+    from miband_sync.xiaomi_proto import (
+        CMD_TYPE_DATA_UPLOAD,
+        UPLOAD_SUBTYPE_START,
+        encode_command,
+    )
+
+    async def _run() -> None:
+        client = XiaomiBleV2Client("AA:BB:CC:DD:EE:FF", b"\x11" * 16, transport="spp")
+        client._seq = 254
+        assert [client._next_seq() for _ in range(4)] == [254, 255, 0, 1]
+
+        # Test _upload_data_bytes NACK retransmission with seq wraparound (255 -> 0)
+        client._seq = 254
+        sent_frames: list[bytes] = []
+        data_attempts = 0
+
+        async def _fake_write(raw: bytes) -> None:
+            nonlocal data_attempts
+            sent_frames.append(raw)
+            dec = V2StreamDecoder()
+            frames = dec.feed(raw)
+            assert len(frames) == 1
+            f = frames[0]
+            if f.channel == CHANNEL_PROTOBUF:
+                # Simulate DataUpload ACK: errno=0, resume=0, chunk_size=256
+                client._upload_ack = (0, 0, 256)
+                client._upload_ack_ev.set()
+            else:
+                data_attempts += 1
+                if data_attempts == 1:
+                    # NACK the first upload chunk attempt (seq=255)
+                    nack = encode_v2_frame(PACKET_TYPE_NACK, f.seq, b"")
+                    client._on_notify(0, bytearray(nack))
+                else:
+                    # Send stale ACK first, then matching ACK for current seq (0)
+                    stale = encode_ack_frame((f.seq - 1) & 0xFF)
+                    ok = encode_ack_frame(f.seq)
+                    client._on_notify(0, bytearray(stale + ok))
+
+        client._write_raw = _fake_write  # type: ignore[method-assign]
+        client._keys = derive_session_keys(b"\x11" * 16, b"\x02" * 16, b"\x03" * 16)
+        await client._upload_data_bytes(upload_type=1, raw_bytes=b"hello-ota-payload", timeout=2.0)
+        assert data_attempts == 2
+        assert client._nack_count == 1
+
+        # Disconnect mid-upload must abort immediately with RuntimeError
+        client2 = XiaomiBleV2Client("AA:BB:CC:DD:EE:FF", b"\x11" * 16, transport="spp")
+        client2._keys = derive_session_keys(b"\x11" * 16, b"\x02" * 16, b"\x03" * 16)
+
+        async def _fake_write_disconnect(raw: bytes) -> None:
+            f = V2StreamDecoder().feed(raw)[0]
+            if f.channel == CHANNEL_PROTOBUF:
+                client2._upload_ack = (0, 0, 256)
+                client2._upload_ack_ev.set()
+            else:
+                client2._disconnected_ev.set()
+
+        client2._write_raw = _fake_write_disconnect  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError, match="disconnected"):
+            await client2._upload_data_bytes(upload_type=1, raw_bytes=b"hello-ota-payload", timeout=2.0)
+
+    asyncio.run(_run())
+

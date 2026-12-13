@@ -12,15 +12,22 @@ from pathlib import Path
 
 from . import ble_probe
 from .aggregator import aggregate_day
-from .band_bridge import build_band_summary, forward_band_dose_action
+from .band_bridge import build_band_summary
 from .config import Config
+from .daemon import (
+    AutoPushCoordinator,
+    AutoPushStateStore,
+    content_hash,
+    handle_rpk_command,
+    maybe_auto_push_once,
+)
 from .gb_importer import import_gadgetbridge_file
 from .miwear_ble import load_auth_key, redact_auth_key
 from .raw_store import HealthRawStore
 from .server import IngestPipeline, run_server
 from .webhook_pusher import push_days_to_nutrition
 from .watchface_builder import build_dashboard_watchface
-from .workbench_bridge import build_workbench_summary, forward_workbench_action, forward_workbench_decision
+from .workbench_bridge import build_workbench_summary
 from .xiaomi_health import commit_parsed_files, parse_activity_file
 from .xiaomi_v2 import XiaomiBleV2Client, build_health_calendar_events
 
@@ -322,7 +329,6 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "ble-daemon":
-        import hashlib
         import time
 
         mac = (args.mac or config.ble_mac).strip()
@@ -336,38 +342,10 @@ def main(argv: list[str] | None = None) -> int:
             backoff = 5
             last_cal_hash = ""
             auto_push_enabled = not args.no_auto_push_rpk
-            state_path = config.data_dir / "auto_push_state.json"
-
-            def _load_push_hashes() -> dict[str, str]:
-                try:
-                    if state_path.is_file():
-                        d = json.loads(state_path.read_text(encoding="utf-8"))
-                        if isinstance(d, dict):
-                            return {str(k): str(v) for k, v in d.items()}
-                except Exception:
-                    pass
-                return {}
-
-            def _save_push_hashes(hashes: dict[str, str]) -> None:
-                try:
-                    state_path.parent.mkdir(parents=True, exist_ok=True)
-                    state_path.write_text(json.dumps(hashes, ensure_ascii=False, indent=2), encoding="utf-8")
-                except Exception:
-                    pass
-
-            def _content_hash(obj: dict) -> str:
-                clean = {
-                    k: v
-                    for k, v in obj.items()
-                    if k not in ("updatedAt", "autoClose", "actionResult")
-                }
-                return hashlib.sha256(
-                    json.dumps(clean, sort_keys=True, ensure_ascii=False).encode("utf-8")
-                ).hexdigest()
-
-            last_rpk_hashes = _load_push_hashes()
-            last_auto_push_ts: dict[str, float] = {}
-            pending_auto_close: dict[str, float] = {}
+            coordinator = AutoPushCoordinator(
+                AutoPushStateStore(config.data_dir / "auto_push_state.json"),
+                cooldown_sec=float(args.auto_push_cooldown),
+            )
 
             while True:
                 loop = asyncio.get_running_loop()
@@ -398,7 +376,8 @@ def main(argv: list[str] | None = None) -> int:
                     last_health_ts = 0.0
                     last_ui_ts = 0.0
                     last_push_check_ts = time.monotonic() - max(0, args.auto_push_interval - 10)
-                    pending_auto_close.clear()
+                    follow_up_push = False
+                    coordinator.reset_connection_state()
 
                     while not client.disconnected_event.is_set():
                         now_m = time.monotonic()
@@ -436,7 +415,7 @@ def main(argv: list[str] | None = None) -> int:
                         if args.sync_calendar and (now_m - last_ui_ts >= args.ui_interval):
                             try:
                                 summary = await asyncio.to_thread(build_band_summary, store, config)
-                                cal_hash = _content_hash(summary)
+                                cal_hash = content_hash(summary)
                                 if cal_hash != last_cal_hash:
                                     events = build_health_calendar_events(summary, config.tzinfo)
                                     await client.sync_calendar_events(events)
@@ -448,123 +427,38 @@ def main(argv: list[str] | None = None) -> int:
                                 last_ui_ts = time.monotonic()
 
                         # 2b. Change-triggered auto-push via RPK_LAUNCH + autoClose (at most 1 app per check)
-                        active_auto = any(now_m <= dl for dl in pending_auto_close.values())
-                        if auto_push_enabled and not active_auto and (now_m - last_push_check_ts >= args.auto_push_interval):
+                        due_check = (now_m - last_push_check_ts >= args.auto_push_interval) or follow_up_push
+                        if auto_push_enabled and due_check and not coordinator.has_active_wake(now_m):
                             last_push_check_ts = now_m
+                            follow_up_push = False
                             try:
-                                launched_pkg = None
-                                if "com.jason.healthband" in installed_pkgs:
-                                    pkg = "com.jason.healthband"
-                                    if now_m - last_auto_push_ts.get(pkg, -9999.0) >= args.auto_push_cooldown:
-                                        h_sum = await asyncio.to_thread(build_band_summary, store, config)
-                                        h_hash = _content_hash(h_sum)
-                                        if h_hash != last_rpk_hashes.get(pkg):
-                                            if await client.launch_rpk(pkg):
-                                                pending_auto_close[pkg] = time.monotonic() + 15.0
-                                                last_auto_push_ts[pkg] = time.monotonic()
-                                                launched_pkg = pkg
-                                                log.info("Auto-push: %s changed -> launched for 0.5s silent sync", pkg)
-                                if not launched_pkg and "com.jason.workbench" in installed_pkgs:
-                                    pkg = "com.jason.workbench"
-                                    if now_m - last_auto_push_ts.get(pkg, -9999.0) >= args.auto_push_cooldown:
-                                        wb_sum = await asyncio.to_thread(build_workbench_summary, config)
-                                        if wb_sum.get("ok"):
-                                            w_hash = _content_hash(wb_sum)
-                                            if w_hash != last_rpk_hashes.get(pkg):
-                                                if await client.launch_rpk(pkg):
-                                                    pending_auto_close[pkg] = time.monotonic() + 15.0
-                                                    last_auto_push_ts[pkg] = time.monotonic()
-                                                    launched_pkg = pkg
-                                                    log.info("Auto-push: %s changed -> launched for 0.5s silent sync", pkg)
+                                _launched, more_pending = await maybe_auto_push_once(
+                                    client,
+                                    store,
+                                    config,
+                                    coordinator,
+                                    installed_pkgs,
+                                    now=now_m,
+                                )
+                                follow_up_push = more_pending
                             except Exception as exc:
                                 log.warning("Auto-push check error: %s", exc)
 
                         # 3. Wait briefly for incoming RPK messages or disconnect
                         try:
                             ref, payload = await asyncio.wait_for(rpk_queue.get(), timeout=2.0)
-                            try:
-                                msg = json.loads(payload.decode("utf-8", errors="replace"))
-                            except json.JSONDecodeError:
-                                msg = {}
-                            cmd_name = msg.get("cmd") or msg.get("action")
-                            pkg_id = ref.app_id if ref else ""
-                            log.info("Live RPK command from %s: %s", pkg_id or "?", msg)
-
-                            def _consume_auto_close(p: str) -> bool:
-                                dl = pending_auto_close.get(p)
-                                if dl is not None and time.monotonic() <= dl:
-                                    pending_auto_close.pop(p, None)
-                                    return True
-                                pending_auto_close.pop(p, None)
-                                return False
-
-                            if cmd_name == "log_dose" and msg.get("medication"):
-                                status, _resp = await asyncio.to_thread(
-                                    forward_band_dose_action,
-                                    config,
-                                    medication=str(msg["medication"]),
-                                    amount=str(msg.get("amount") or "1份"),
-                                )
-                                log.info("Forwarded band dose check-in %s -> HTTP %s", msg["medication"], status)
-                                summary = await asyncio.to_thread(build_band_summary, store, config)
-                                last_rpk_hashes["com.jason.healthband"] = _content_hash(summary)
-                                _save_push_hashes(last_rpk_hashes)
-                                if ref:
-                                    await client.reply_rpk_json(ref, summary)
-                                if args.sync_calendar:
-                                    events = build_health_calendar_events(summary, config.tzinfo)
-                                    await client.sync_calendar_events(events)
-                                    last_cal_hash = ""
-                            elif cmd_name == "get_summary":
-                                summary = await asyncio.to_thread(build_band_summary, store, config)
-                                last_rpk_hashes["com.jason.healthband"] = _content_hash(summary)
-                                _save_push_hashes(last_rpk_hashes)
-                                if _consume_auto_close(pkg_id or "com.jason.healthband"):
-                                    summary = dict(summary, autoClose=True)
-                                    log.info("Replying get_summary with autoClose=True")
-                                if ref:
-                                    await client.reply_rpk_json(ref, summary)
-                            elif cmd_name == "wb_today":
-                                wb = await asyncio.to_thread(build_workbench_summary, config)
-                                if wb.get("ok"):
-                                    last_rpk_hashes["com.jason.workbench"] = _content_hash(wb)
-                                    _save_push_hashes(last_rpk_hashes)
-                                if _consume_auto_close(pkg_id or "com.jason.workbench"):
-                                    wb = dict(wb, autoClose=True)
-                                    log.info("Replying wb_today with autoClose=True")
-                                if ref:
-                                    await client.reply_rpk_json(ref, wb)
-                            elif cmd_name == "wb_action":
-                                status, wb = await asyncio.to_thread(
-                                    forward_workbench_action,
-                                    config,
-                                    action=str(msg.get("action") or ""),
-                                    task_id=str(msg.get("taskId") or msg.get("task_id") or ""),
-                                    reason=str(msg.get("reason") or ""),
-                                )
-                                log.info("Forwarded WorkBench action %s -> HTTP %s", msg.get("action"), status)
-                                if wb.get("ok"):
-                                    last_rpk_hashes["com.jason.workbench"] = _content_hash(wb)
-                                    _save_push_hashes(last_rpk_hashes)
-                                if ref:
-                                    await client.reply_rpk_json(ref, wb)
-                            elif cmd_name == "wb_caps":
-                                log.info("BAND11_LUA_CAPS: %s", msg.get("caps") or "")
-                            elif cmd_name == "wb_decision":
-                                status, wb = await asyncio.to_thread(
-                                    forward_workbench_decision,
-                                    config,
-                                    request_id=str(msg.get("requestId") or msg.get("request_id") or ""),
-                                    item_type=str(msg.get("itemType") or "human_action"),
-                                    decision=str(msg.get("decision") or ""),
-                                    label=str(msg.get("label") or ""),
-                                )
-                                log.info("Recorded WorkBench wrist decision %s (%s) -> %s", msg.get("requestId"), msg.get("decision"), status)
-                                if wb.get("ok"):
-                                    last_rpk_hashes["com.jason.workbench"] = _content_hash(wb)
-                                    _save_push_hashes(last_rpk_hashes)
-                                if ref:
-                                    await client.reply_rpk_json(ref, wb)
+                            res = await handle_rpk_command(
+                                client,
+                                store,
+                                config,
+                                coordinator,
+                                ref,
+                                payload,
+                                sync_calendar=args.sync_calendar,
+                                now=time.monotonic(),
+                            )
+                            if res.get("calendar_invalidated"):
+                                last_cal_hash = ""
                         except asyncio.TimeoutError:
                             pass
                 except asyncio.CancelledError:

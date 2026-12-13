@@ -79,15 +79,19 @@ miband11-personal-terminal/
 ├── miband-sync/                  # Python 后端：MiWear SPPv2 协议栈、v6 睡眠解析、OTA、表盘编译器、守护进程
 │   ├── miband_sync/
 │   │   ├── xiaomi_proto.py       # 零依赖 Protobuf2 编解码（Auth/System/Health/WatchFace/RPK/DataUpload）
-│   │   ├── xiaomi_v2.py          # BT Classic SPP RFCOMM Ch5 + SPPv2 帧编解码 + OTA 安装器
-│   │   ├── xiaomi_health.py      # SleepDetails v1..v6 (含 Band 11 v6) / DailySummary v5 / Details v4 解析
+│   │   ├── xiaomi_v2.py          # BT Classic SPP RFCOMM Ch5 主链路 + SPPv2 帧编解码/NACK重传 + OTA 安装器
+│   │   ├── xiaomi_health.py      # SleepDetails v1..v6 (含 Band 11 v6 魔数/异常包防护) / DailySummary v5 / Details v4
+│   │   ├── aggregator.py         # 睡眠多源重叠去重、主睡眠/午睡分类、防稀释 deepSleepPct 与幂等 Webhook 事件
+│   │   ├── daemon.py             # 变化驱动自动推送状态机（6s autoClose 围栏、交互命令取消、原子持久化）
 │   │   ├── watchface_builder.py  # 纯 Python WatchFace V2 (0x5AA53412) 编译器 + 个人中枢 v4.2 Lua 源码
 │   │   ├── band_bridge.py        # 个人健康 4 模块精简聚合 + 补剂去重 + 打卡 Webhook 转发
 │   │   ├── workbench_bridge.py   # WorkBench 只读 SQLite 聚合 + 手腕精简拍板提炼引擎
 │   │   ├── cli.py                # 统一 CLI（ble-daemon / install-rpk / build-watchface / import-db）
 │   │   └── wf_assets/            # 4× 超采样晨雾瓷白表盘 PNG 底图与预览图
+│   ├── deploy/                   # 宿主机 systemd 用户服务与启动脚本模板（ble-daemon 运行边界）
+│   ├── compose.yaml              # Docker 编排（仅跑 HTTP serve + SMB inbox 兜底导入）
 │   ├── scripts/render_wf_assets.py
-│   └── tests/                    # 19 个完整单元测试
+│   └── tests/                    # 29 个单元测试（协议/帧同步/NACK重试/睡眠语义/守护进程状态机/安全边界）
 ├── band-health-rpk/              # Vela 快应用「个人健康 v0.3.4」（饮食 / 菜谱 / 补剂 / 睡眠）
 ├── band-workbench-rpk/           # Vela 快应用「WorkBench v0.1.7」（待我拍板 / NOW / 高优待办）
 ├── scripts/render_showcase.py    # 1:1 像素级手环 11 展示图渲染脚本
@@ -117,18 +121,39 @@ cp miband-sync/.env.example miband-sync/.env
 # 切勿将 .env 或 authkey 文件提交到 Git！
 ```
 
-### 3. 启动 NAS 守护进程与免手机 OTA
+### 3. 部署边界与启动（Host `systemd` vs Docker `serve`）
+
+本仓库明确拆分两种运行形态，避免给容器过度授蓝牙特权：
+
+| 组件 | 运行形态 | 模板文件 | 职责边界 |
+| :--- | :--- | :--- | :--- |
+| **`ble-daemon`** | NAS 宿主机 `systemd --user` | [deploy/miband-ble-daemon.service.example](miband-sync/deploy/miband-ble-daemon.service.example) + [deploy/run-daemon.sh.example](miband-sync/deploy/run-daemon.sh.example) | 直连宿主机 `AF_BLUETOOTH` **BT Classic SPP RFCOMM Ch5**（无 BLE→SPP 隐式回退；`LinuxLeAttTransport` 仅保留作只读探测），执行睡眠拉取、变化驱动 0.45s 静默同步与 RPK 命令桥接 |
+| **`serve`** | Docker 容器 | [miband-sync/compose.yaml](miband-sync/compose.yaml) | 默认仅绑定 `127.0.0.1:8778`（非 loopback 且未配 `MIBAND_INGEST_TOKEN` 时强制 fail-closed 返回 401），提供 HTTP 查询/导入与 SMB/飞牛同步 `inbox/` 兜底入库 |
 
 ```bash
-# 持续后台静默采集睡眠/体征 + 变化检测自动推送表盘
+# 1. 确保 AuthKey 文件仅本人可读（启动时若权限宽于 0600 会记录安全告警）
+chmod 600 /opt/personal-apps/data/miband/authkey.txt
+
+# 2. 持续后台静默采集睡眠/体征 + 变化检测自动推送表盘
 miband-sync ble-daemon --health-interval 300
 
-# 编译并直接通过蓝牙 SPP OTA 安装「个人中枢」表盘到小米手环 11
+# 3. 编译并直接通过蓝牙 SPP OTA 安装「个人中枢」表盘到小米手环 11
 miband-sync build-watchface --id 167299115 --name "个人中枢" --install --activate
 
-# 直接通过蓝牙 SPP OTA 安装自定义 Vela 快应用 (.rpk)
+# 4. 直接通过蓝牙 SPP OTA 安装自定义 Vela 快应用 (.rpk)
 miband-sync install-rpk path/to/com.jason.healthband.debug.0.3.4.rpk
 ```
+
+---
+
+## 验证矩阵（单测覆盖 vs 实机验证边界）
+
+> 本项目仅针对 **Xiaomi Smart Band 11 (`miwear.watch.q66cn`, 固件 `4.100.161`)** 做过实机校准，并非通用穿戴协议框架。
+
+| 验证层级 | 证据来源 | 覆盖内容 |
+| :--- | :--- | :--- |
+| **自动化单测（29 passed）** | `miband-sync/tests/`（`pytest -q`） | SPPv2 帧拼包/跨片 `0xA5A5` 断帧/伪包头/CRC 错包重同步、序号 `255→0` 回绕、OTA NACK 3 次重传与断连中止、HKDF/AES-CTR、SleepDetails v4/v6（含伪魔数/损坏汇总过滤/幂等重解析）、午睡防稀释 `deepSleepPct` 与多源重叠睡眠去重、Daemon 6s `autoClose` 围栏/交互取消/失败退避/原子写盘、HTTP 非 loopback fail-closed 鉴权、WatchFace V2 二进制编译 |
+| **实机硬件验证** | 物理小米手环 11 (`4.100.161`) + 家庭 NAS | BT Classic SPP Ch5 加密握手与常驻重连、真机 `SleepDetails v6` 原始二进制入库与 Webhook 200 推送、免手机 OTA 刷入双 `.rpk` 与 `.face`、变化触发 `RPK_LAUNCH` + `450ms` 自动退回表盘、表盘补剂打卡与 `NOW` 首页置顶（详见 [DEV_LOG.md](DEV_LOG.md)） |
 
 ### 4. 编译 Vela 快应用（`.rpk`）
 

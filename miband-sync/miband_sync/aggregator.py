@@ -113,6 +113,100 @@ def _choose_measured_at(
     return now_local.isoformat()
 
 
+def _episode_duration_min(s: dict[str, Any]) -> int | None:
+    dur = s.get("total_min")
+    if dur is not None and int(dur) > 0:
+        return int(dur)
+    if s.get("wakeup_ts_ms") and s.get("start_ts_ms"):
+        diff = int(round((int(s["wakeup_ts_ms"]) - int(s["start_ts_ms"])) / 60_000.0))
+        if diff > 0:
+            return diff
+    return None
+
+
+def _episode_end_ms(s: dict[str, Any], dur_min: int | None) -> int:
+    if s.get("wakeup_ts_ms") and int(s["wakeup_ts_ms"]) > int(s["start_ts_ms"]):
+        return int(s["wakeup_ts_ms"])
+    return int(s["start_ts_ms"]) + (dur_min or 0) * 60_000
+
+
+def _session_richness(s: dict[str, Any], dur_min: int | None) -> tuple[int, int, int]:
+    has_stages = 1 if s.get("deep_min") is not None else 0
+    has_all_stages = 1 if all(s.get(k) is not None for k in ("deep_min", "light_min", "rem_min")) else 0
+    return (has_all_stages, has_stages, dur_min or 0)
+
+
+def _deduplicate_sleep_sessions(sleeps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Deduplicate overlapping sleep sessions from multiple sources (e.g. SleepDetails + SleepStages).
+
+    Distinct non-overlapping episodes (night sleep + daytime nap) are preserved.
+    When two rows represent the same episode (start times within 5 minutes or >=50% interval
+    overlap), keep the richer record (preferring full stage breakdown) while filling any missing fields.
+    """
+    valid: list[dict[str, Any]] = []
+    for s in sleeps:
+        dur = _episode_duration_min(s)
+        if s.get("is_awake") == 1 and not dur:
+            continue
+        if not dur or dur <= 0:
+            continue
+        valid.append(dict(s))
+
+    valid.sort(key=lambda s: (int(s["start_ts_ms"]), -_session_richness(s, _episode_duration_min(s))[0]))
+
+    merged: list[dict[str, Any]] = []
+    for cand in valid:
+        c_start = int(cand["start_ts_ms"])
+        c_dur = _episode_duration_min(cand) or 0
+        c_end = _episode_end_ms(cand, c_dur)
+
+        matched_idx: int | None = None
+        for i, existing in enumerate(merged):
+            e_start = int(existing["start_ts_ms"])
+            e_dur = _episode_duration_min(existing) or 0
+            e_end = _episode_end_ms(existing, e_dur)
+
+            overlap_ms = max(0, min(c_end, e_end) - max(c_start, e_start))
+            shorter_ms = max(60_000, min(c_end - c_start, e_end - e_start))
+            near_start = abs(c_start - e_start) <= 5 * 60_000
+            if overlap_ms * 2 >= shorter_ms or (near_start and abs(c_dur - e_dur) <= max(15, int(0.2 * max(c_dur, e_dur)))):
+                matched_idx = i
+                break
+
+        if matched_idx is None:
+            merged.append(cand)
+        else:
+            existing = merged[matched_idx]
+            e_dur = _episode_duration_min(existing)
+            if _session_richness(cand, c_dur) > _session_richness(existing, e_dur):
+                winner, loser = dict(cand), existing
+            else:
+                winner, loser = dict(existing), cand
+            for k in ("wakeup_ts_ms", "into_bed_ts_ms", "total_min", "deep_min", "light_min", "rem_min", "awake_min"):
+                if winner.get(k) is None and loser.get(k) is not None:
+                    winner[k] = loser[k]
+            merged[matched_idx] = winner
+
+    merged.sort(key=lambda s: int(s["start_ts_ms"]))
+    return merged
+
+
+def _classify_sleep_kind(
+    s: dict[str, Any],
+    dur_min: int,
+    tzinfo: ZoneInfo,
+    max_day_dur_min: int,
+) -> str:
+    """Distinguish daytime naps from primary sleep using duration, local hour, and stage presence."""
+    start_local = datetime.fromtimestamp(int(s["start_ts_ms"]) / 1000.0, tz=timezone.utc).astimezone(tzinfo)
+    if dur_min < 180 and (
+        (10 <= start_local.hour < 20)
+        or (s.get("deep_min") is None and max_day_dur_min >= 180)
+    ):
+        return "nap"
+    return "main"
+
+
 def aggregate_day(
     store: HealthRawStore,
     day_date: str,
@@ -123,12 +217,13 @@ def aggregate_day(
 ) -> DailyHealthRecord:
     tzinfo = tz or ZoneInfo("Asia/Shanghai")
     raw = store.query_day_raw(day_date, device_id=device_id)
-    sleeps = raw["sleep_sessions"]
+    sleeps = _deduplicate_sleep_sessions(raw["sleep_sessions"])
     summary = raw["daily_summary"]
     act = raw["activity_aggregate"] or {}
 
     # Aggregate sleep sessions attributed to this wake_date
     total_min = 0
+    staged_total_min = 0
     deep_min = 0
     light_min = 0
     rem_min = 0
@@ -141,20 +236,20 @@ def aggregate_day(
     episodes_out: list[dict[str, Any]] = []
     latest_ts_ms: int | None = act.get("last_ts_ms")
 
+    max_day_dur_min = max((_episode_duration_min(s) or 0 for s in sleeps), default=0)
+
     for s in sleeps:
-        dur = s.get("total_min")
-        if dur is None and s.get("wakeup_ts_ms") and s.get("start_ts_ms"):
-            diff = int(round((s["wakeup_ts_ms"] - s["start_ts_ms"]) / 60_000.0))
-            if diff > 0:
-                dur = diff
-        if s.get("is_awake") == 1 and not dur:
+        dur = _episode_duration_min(s)
+        if not dur or dur <= 0:
             continue
-        if dur and dur > 0:
-            has_sleep = True
-            total_min += int(dur)
+        has_sleep = True
+        total_min += int(dur)
         if s.get("deep_min") is not None:
             has_deep = True
             deep_min += int(s["deep_min"])
+            # Denominator for deep_sleep_pct only counts episodes that actually report stage breakdown
+            # so an unstaged daytime nap does not artificially dilute nighttime deep-sleep percentage.
+            staged_total_min += int(dur)
         if s.get("light_min") is not None:
             has_light = True
             light_min += int(s["light_min"])
@@ -167,8 +262,10 @@ def aggregate_day(
         end_ts = s.get("wakeup_ts_ms") or s.get("start_ts_ms")
         if end_ts and (latest_ts_ms is None or end_ts > latest_ts_ms):
             latest_ts_ms = end_ts
+        kind = _classify_sleep_kind(s, int(dur), tzinfo, max_day_dur_min)
         episodes_out.append(
             {
+                "kind": kind,
                 "startAt": datetime.fromtimestamp(s["start_ts_ms"] / 1000.0, tz=timezone.utc)
                 .astimezone(tzinfo)
                 .isoformat(),
@@ -188,8 +285,8 @@ def aggregate_day(
 
     sleep_hours = round(total_min / 60.0, 2) if (has_sleep and total_min > 0) else None
     deep_sleep_pct: float | None = None
-    if has_sleep and total_min > 0 and has_deep:
-        pct = round(100.0 * deep_min / total_min, 1)
+    if has_sleep and staged_total_min > 0 and has_deep:
+        pct = round(100.0 * deep_min / staged_total_min, 1)
         deep_sleep_pct = max(0.0, min(100.0, pct))
 
     light_hours = round(light_min / 60.0, 2) if has_light else None

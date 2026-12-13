@@ -1,0 +1,243 @@
+"""Async state-machine tests for AutoPushCoordinator and live RPK command handling."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from typing import Any
+
+from miband_sync.config import Config
+from miband_sync.daemon import (
+    HEALTH_PKG,
+    WORKBENCH_PKG,
+    AutoPushCoordinator,
+    AutoPushStateStore,
+    content_hash,
+    handle_rpk_command,
+    maybe_auto_push_once,
+)
+from miband_sync.raw_store import HealthRawStore
+from miband_sync.xiaomi_proto import RpkAppRef
+
+
+class FakeBandClient:
+    def __init__(self, *, launch_ok: bool = True, raise_on_launch: bool = False) -> None:
+        self.launch_ok = launch_ok
+        self.raise_on_launch = raise_on_launch
+        self.launched: list[str] = []
+        self.replies: list[tuple[str, dict[str, Any]]] = []
+        self.calendar_syncs: int = 0
+
+    async def launch_rpk(self, pkg: str) -> bool:
+        self.launched.append(pkg)
+        if self.raise_on_launch:
+            raise OSError("BT RFCOMM broken pipe")
+        return self.launch_ok
+
+    async def reply_rpk_json(self, ref: RpkAppRef, payload: dict[str, Any]) -> None:
+        self.replies.append((ref.app_id, payload))
+
+    async def sync_calendar_events(self, events: Any) -> None:
+        self.calendar_syncs += 1
+
+
+def _make_config(tmp_path: Path) -> Config:
+    return Config.from_env(tmp_path)
+
+
+def test_auto_push_and_one_shot_auto_close_lifecycle(tmp_path: Path) -> None:
+    async def _run() -> None:
+        cfg = _make_config(tmp_path)
+        store = HealthRawStore(tmp_path / "health_raw.db")
+        state_path = tmp_path / "auto_push_state.json"
+        coord = AutoPushCoordinator(AutoPushStateStore(state_path), cooldown_sec=180.0, auto_close_window_sec=6.0)
+        client = FakeBandClient()
+
+        health_payload = {"ok": True, "updatedAt": "10:00", "diet": {"remKcal": 1500}}
+        wb_payload = {"ok": True, "updatedAt": "10:00", "needMe": []}
+
+        # 1. Both apps changed -> launches Health first and flags more_pending=True
+        launched, more = await maybe_auto_push_once(
+            client,
+            store,
+            cfg,
+            coord,
+            {HEALTH_PKG, WORKBENCH_PKG},
+            now=100.0,
+            build_health_fn=lambda _s, _c: health_payload,
+            build_wb_fn=lambda _c: wb_payload,
+        )
+        assert launched == HEALTH_PKG
+        assert more is True
+        assert coord.has_active_wake(102.0)
+
+        # 2. While Health wake is active, a second check does not interrupt it
+        launched2, _ = await maybe_auto_push_once(
+            client,
+            store,
+            cfg,
+            coord,
+            {HEALTH_PKG, WORKBENCH_PKG},
+            now=102.0,
+            build_health_fn=lambda _s, _c: health_payload,
+            build_wb_fn=lambda _c: wb_payload,
+        )
+        assert launched2 is None
+
+        # 3. Health QuickApp pulls get_summary within 6s -> gets autoClose=True, hash persisted atomically
+        ref_h = RpkAppRef(HEALTH_PKG, b"\x01")
+        res = await handle_rpk_command(
+            client,
+            store,
+            cfg,
+            coord,
+            ref_h,
+            json.dumps({"cmd": "get_summary"}).encode(),
+            now=101.5,
+            build_health_fn=lambda _s, _c: health_payload,
+        )
+        assert res["auto_closed"] is True
+        assert client.replies[-1][1].get("autoClose") is True
+        assert json.loads(state_path.read_text(encoding="utf-8"))[HEALTH_PKG] == content_hash(health_payload)
+
+        # 4. Subsequent manual open of Health QuickApp must NOT get autoClose
+        res_manual = await handle_rpk_command(
+            client,
+            store,
+            cfg,
+            coord,
+            ref_h,
+            json.dumps({"cmd": "get_summary"}).encode(),
+            now=103.0,
+            build_health_fn=lambda _s, _c: health_payload,
+        )
+        assert res_manual["auto_closed"] is False
+        assert "autoClose" not in client.replies[-1][1]
+
+        # 5. Next check immediately picks up WorkBench (since Health hash is now synced)
+        launched_wb, more_wb = await maybe_auto_push_once(
+            client,
+            store,
+            cfg,
+            coord,
+            {HEALTH_PKG, WORKBENCH_PKG},
+            now=103.5,
+            build_health_fn=lambda _s, _c: health_payload,
+            build_wb_fn=lambda _c: wb_payload,
+        )
+        assert launched_wb == WORKBENCH_PKG
+        assert more_wb is False
+
+    asyncio.run(_run())
+
+
+def test_expired_wake_and_interactive_command_never_auto_close(tmp_path: Path) -> None:
+    async def _run() -> None:
+        cfg = _make_config(tmp_path)
+        store = HealthRawStore(tmp_path / "health_raw.db")
+        coord = AutoPushCoordinator(
+            AutoPushStateStore(tmp_path / "state.json"), cooldown_sec=180.0, auto_close_window_sec=6.0
+        )
+        client = FakeBandClient()
+        health_payload = {"ok": True, "updatedAt": "10:00", "supplements": [{"name": "肌酸", "taken": False}]}
+
+        # Launch at t=100 -> window expires at t=106
+        launched, _ = await maybe_auto_push_once(
+            client,
+            store,
+            cfg,
+            coord,
+            {HEALTH_PKG},
+            now=100.0,
+            build_health_fn=lambda _s, _c: health_payload,
+        )
+        assert launched == HEALTH_PKG
+
+        # User opens manually at t=107 (after 6s window) -> must NOT autoClose!
+        ref_h = RpkAppRef(HEALTH_PKG, b"\x01")
+        res = await handle_rpk_command(
+            client,
+            store,
+            cfg,
+            coord,
+            ref_h,
+            json.dumps({"cmd": "get_summary"}).encode(),
+            now=107.0,
+            build_health_fn=lambda _s, _c: health_payload,
+        )
+        assert res["auto_closed"] is False
+        assert "autoClose" not in client.replies[-1][1]
+
+        # Arm a fresh auto-close at t=300, then user taps log_dose at t=301 -> cancels auto-close!
+        health_v2 = {"ok": True, "updatedAt": "10:05", "supplements": [{"name": "肌酸", "taken": True}]}
+        launched2, _ = await maybe_auto_push_once(
+            client,
+            store,
+            cfg,
+            coord,
+            {HEALTH_PKG},
+            now=300.0,
+            build_health_fn=lambda _s, _c: health_v2,
+        )
+        assert launched2 == HEALTH_PKG
+
+        await handle_rpk_command(
+            client,
+            store,
+            cfg,
+            coord,
+            ref_h,
+            json.dumps({"cmd": "log_dose", "medication": "肌酸", "amount": "5g"}).encode(),
+            now=301.0,
+            build_health_fn=lambda _s, _c: health_v2,
+            dose_fn=lambda _c, **_kw: (200, {"ok": True}),
+        )
+        # Follow-up get_summary right after interactive tap must NOT get autoClose
+        res_after = await handle_rpk_command(
+            client,
+            store,
+            cfg,
+            coord,
+            ref_h,
+            json.dumps({"cmd": "get_summary"}).encode(),
+            now=301.5,
+            build_health_fn=lambda _s, _c: health_v2,
+        )
+        assert res_after["auto_closed"] is False
+
+    asyncio.run(_run())
+
+
+def test_failed_launch_uses_short_backoff_and_corrupt_state_recovers(tmp_path: Path) -> None:
+    async def _run() -> None:
+        state_file = tmp_path / "auto_push_state.json"
+        state_file.write_text("{corrupt json", encoding="utf-8")
+        coord = AutoPushCoordinator(
+            AutoPushStateStore(state_file), cooldown_sec=180.0, auto_close_window_sec=6.0, failed_retry_sec=30.0
+        )
+        assert coord.last_hashes == {}
+
+        cfg = _make_config(tmp_path)
+        store = HealthRawStore(tmp_path / "health_raw.db")
+        failing = FakeBandClient(raise_on_launch=True)
+        payload = {"ok": True, "diet": {"remKcal": 1200}}
+
+        launched, _ = await maybe_auto_push_once(
+            failing, store, cfg, coord, {HEALTH_PKG}, now=100.0, build_health_fn=lambda _s, _c: payload
+        )
+        assert launched is None
+        assert not coord.has_active_wake(100.5)
+        # Still in 30s backoff at t=115
+        assert not coord.can_launch(HEALTH_PKG, 115.0)
+        # Eligible to retry at t=131 (without waiting full 180s cooldown)
+        assert coord.can_launch(HEALTH_PKG, 131.0)
+
+        # Retry succeeds when link recovers
+        healthy = FakeBandClient(launch_ok=True)
+        launched2, _ = await maybe_auto_push_once(
+            healthy, store, cfg, coord, {HEALTH_PKG}, now=131.0, build_health_fn=lambda _s, _c: payload
+        )
+        assert launched2 == HEALTH_PKG
+
+    asyncio.run(_run())

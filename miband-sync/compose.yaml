@@ -7,8 +7,13 @@ services:
     image: miband-sync:local
     container_name: miband-sync
     restart: unless-stopped
-    # Host network lets the container reach 127.0.0.1:3456 (nutrition-tracker-mcp),
-    # 127.0.0.1:8765 (statebar), and host BlueZ D-Bus for Phase 2 direct BLE.
+    # Deployment boundary:
+    # - This container runs `miband-sync serve` (loopback HTTP ingest/query API + SMB/Feiniu inbox fallback).
+    # - Live BT Classic SPP RFCOMM Channel 5 sync runs on the NAS host via systemd user service
+    #   (`deploy/miband-ble-daemon.service.example` + `deploy/run-daemon.sh.example`) so it can access
+    #   host AF_BLUETOOTH sockets directly without granting container CAP_NET_ADMIN / D-Bus privileges.
+    # - `network_mode: host` lets `serve` reach loopback services (127.0.0.1:3456 nutrition-tracker-mcp)
+    #   while binding strictly to 127.0.0.1:8778 by default (fail-closed if bound externally without token).
     network_mode: host
     env_file:
       - .env

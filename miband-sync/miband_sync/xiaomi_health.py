@@ -3,7 +3,7 @@
 Byte-exact Python port of Gadgetbridge 2026.11.1:
 - XiaomiActivityFileId (7-byte descriptor)
 - XiaomiActivityFileFetcher (chunk reassembly + CRC-32 validation)
-- SleepDetailsParser (v1..v5, captures main sleep + daytime naps + sleep stages)
+- SleepDetailsParser (v1..v6, incl. Mi Band 11 v6; captures main sleep + daytime naps + sleep stages)
 - SleepStagesParser (v2)
 - DailySummaryParser (v2..v5, Mi Band 10/11 v5 32-slot bitmap)
 - DailyDetailsParser + XiaomiComplexActivityParser (v1..v4 minute-by-minute HR/SpO2/stress/steps)
@@ -271,27 +271,39 @@ def parse_sleep_details(
             m_idx = data.find(magic, pos, end_limit)
             if m_idx == -1 or m_idx + 17 > end_limit:
                 break
-            pos = m_idx + 4
-            _hdr_len = data[pos]
-            pos += 1
-            ts_val = struct.unpack_from("<q", data, pos)[0]
-            pos += 8
-            _parity = data[pos]
-            pkt_type = data[pos + 1]
-            data_len = (data[pos + 2] << 8) | data[pos + 3]
-            pos += 4
+            hdr_pos = m_idx + 4
+            hdr_len = data[hdr_pos]
+            ts_val = struct.unpack_from("<q", data, hdr_pos + 1)[0]
+            pkt_type = data[hdr_pos + 10]
+            data_len = (data[hdr_pos + 11] << 8) | data[hdr_pos + 12]
+            payload_pos = hdr_pos + 13
 
-            if pkt_type in (0x02, 0x03, 0x09, 0x0C, 0x0D, 0x0E, 0x0F, 0x12):
+            # Reject false magic matches inside inline HR/SpO2 arrays
+            if hdr_len > 16 or ts_val < 1_000_000_000 or ts_val > 4_102_444_800 or payload_pos + data_len > end_limit:
+                pos = m_idx + 4
                 continue
 
-            if pos + data_len > end_limit:
-                break
-            pkt_data = data[pos : pos + data_len]
-            pos += data_len
+            if pkt_type in (0x02, 0x03, 0x09, 0x0C, 0x0D, 0x0E, 0x0F, 0x12):
+                pos = payload_pos
+                continue
+
+            pkt_data = data[payload_pos : payload_pos + data_len]
+            pos = payload_pos + data_len
 
             if pkt_type == 16 and len(pkt_data) == 13:
                 # Summary packet (BIG ENDIAN inside pkt_data); skip multi-chunk intermediate records (len != 13)
                 sleep_dur, wake_dur, light_dur, rem_dur, deep_dur = struct.unpack_from(">HHHHH", pkt_data, 1)
+                if sleep_dur == 0 or sleep_dur > 1440:
+                    continue
+                if (light_dur + rem_dur + deep_dur) > sleep_dur + 30:
+                    logger.warning(
+                        "Skipping inconsistent SleepDetails summary packet (total=%d stages=%d+%d+%d)",
+                        sleep_dur,
+                        light_dur,
+                        rem_dur,
+                        deep_dur,
+                    )
+                    continue
                 start_ms = bed_time * 1000
                 wake_ms = wakeup_time * 1000 if wakeup_time > 0 else None
                 anchor_ms = wake_ms or start_ms
