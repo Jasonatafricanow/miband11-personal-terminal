@@ -21,6 +21,7 @@ from .daemon import (
     handle_rpk_command,
     maybe_auto_push_once,
 )
+from .football_web import run_football_web
 from .gb_importer import import_gadgetbridge_file
 from .miwear_ble import load_auth_key, redact_auth_key
 from .raw_store import HealthRawStore
@@ -63,6 +64,10 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("wb-summary", help="Print compact WorkBench JSON payload for Mi Band 11 UI")
     sub.add_parser("scan-inbox", help="Run one-shot scan of inbox directory (SMB / Feiniu Sync)")
     sub.add_parser("serve", help="Run HTTP ingest/query server + inbox folder watcher")
+
+    p_fbw = sub.add_parser("football-web", help="Run Porcelain Light Football Readiness LAN web console")
+    p_fbw.add_argument("--host", default="0.0.0.0", help="Listen host (default 0.0.0.0 for LAN phone access)")
+    p_fbw.add_argument("--port", type=int, default=8788, help="Listen port (default 8788)")
 
     p_ble = sub.add_parser("ble-probe", help="Phase 2: safe read-only BLE scan & GATT inspector on NAS hci0")
     p_ble.add_argument("--adapter", default="", help="BlueZ adapter (default from MIBAND_BLE_ADAPTER / hci0)")
@@ -110,7 +115,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_dm.add_argument(
         "--rpk-packages",
-        default="com.jason.healthband,com.jason.workbench",
+        default="com.jason.healthband,com.jason.workbench,com.jason.football",
         help="Comma-separated Vela QuickApp package IDs to keep CONNECTED",
     )
 
@@ -192,6 +197,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "serve":
         run_server(config, store)
+        return 0
+
+    if args.cmd == "football-web":
+        run_football_web(config, store, host=args.host, port=args.port)
         return 0
 
     if args.cmd == "ble-probe":

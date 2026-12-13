@@ -1,0 +1,11 @@
+{
+  "name": "band-football-rpk",
+  "version": "0.1.0",
+  "description": "Mi Band 11 Football Readiness & 50Hz IMU Sprint Test QuickApp",
+  "main": "index.js",
+  "scripts": {
+    "build": "aiot build",
+    "release": "aiot release"
+  },
+  "type": "commonjs"
+}

@@ -1,0 +1,15 @@
+[Unit]
+Description=Mi Band 11 Football Readiness Porcelain Light Web Console (:8788)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/path/to/miband-sync
+Environment=MIBAND_DATA_DIR=/path/to/data/miband
+Environment=MIBAND_RAW_DB=/path/to/data/miband/health_raw.db
+ExecStart=/path/to/miband-sync/.venv/bin/miband-sync --data-dir /path/to/data/miband football-web --host 0.0.0.0 --port 8788
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

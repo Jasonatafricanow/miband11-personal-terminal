@@ -1,0 +1,1386 @@
+<template>
+  <div class="page">
+    <!-- ==================== DETAIL OVERLAY (STATIC, CENTERED, NO SCROLL) ==================== -->
+    <div class="detail-static" if="{{ detailMode }}" onclick="closeDetail">
+      <div class="top-dome">
+        <text class="detail-badge">{{ detailTitle }}</text>
+      </div>
+
+      <div class="detail-wrap" onclick="closeDetail">
+        <text class="detail-hero" if="{{ detailHero }}">{{ detailHero }}</text>
+        <text class="detail-sub" if="{{ detailSub }}">{{ detailSub }}</text>
+
+        <div class="detail-spacer"></div>
+
+        <text class="detail-kv" for="{{ (idx, kv) in detailKvs }}">{{ kv }}</text>
+
+        <div class="detail-spacer"></div>
+
+        <text class="detail-line" for="{{ (idx, ln) in detailLines }}">{{ ln }}</text>
+      </div>
+
+      <div class="bottom-dome" onclick="closeDetail">
+        <text class="dome-btn-em">轻点返回</text>
+      </div>
+    </div>
+
+    <!-- ==================== VIEW 1: HOME (STATIC, DOME UTILIZATION, ZERO SHIFT TOAST) ==================== -->
+    <div class="static-page" if="{{ !detailMode && view === 'home' }}">
+      <div class="top-dome">
+        <text class="app-title">足球状态</text>
+        <text class="{{ toast ? 'dome-toast' : 'app-sub' }}">{{ toast || (connStatus + ' · ' + data.updatedAt) }}</text>
+      </div>
+
+      <div class="center-stage">
+        <!-- 赛前准备度主卡（紧凑双排防撑高） -->
+        <div class="hero-card">
+          <div class="row-160">
+            <text class="hero-lbl">今日准备度</text>
+            <text class="pill-green">{{ data.pre.progress }}</text>
+          </div>
+          <div class="row-160 mt4">
+            <text class="hero-num">{{ data.pre.readyStr }}</text>
+            <text class="hero-status-r">{{ data.pre.status }}</text>
+          </div>
+          <div class="rec-strip">
+            <text class="rec-tag">{{ data.pre.recTag }}</text>
+            <text class="rec-sub">{{ data.pre.recSub }}</text>
+          </div>
+        </div>
+
+        <!-- 首页两大核心按钮 -->
+        <div class="btn-primary" onclick="openTest">
+          <text class="btn-primary-txt">15m 状态测试</text>
+          <text class="btn-primary-sub">6轴IMU · 两轮折返</text>
+        </div>
+
+        <div class="btn-secondary" onclick="openMatch">
+          <text class="btn-sec-txt">赛后复盘与负荷</text>
+          <text class="btn-sec-sub">燃尽{{ data.match.burnout }} · {{ data.match.distKm }}km</text>
+        </div>
+      </div>
+
+      <div class="bottom-dome" onclick="onManualSync">
+        <text class="dome-btn-txt">{{ pendingCount > 0 ? '同步(' + pendingCount + ')' : '同步' }}</text>
+      </div>
+    </div>
+
+    <!-- ==================== VIEW 2: 15m SPRINT TEST (STATIC, DOME UTILIZATION) ==================== -->
+    <div class="static-page" if="{{ !detailMode && view === 'test' }}">
+      <div class="top-dome">
+        <text class="app-title">15m 测试</text>
+        <text class="app-sub">{{ imuStatus }}</text>
+      </div>
+
+      <div class="center-stage">
+        <!-- IDLE -->
+        <div class="card" if="{{ testPhase === 'idle' }}">
+          <text class="card-title">标准流程</text>
+          <text class="body-txt">1. 热身后点开始</text>
+          <text class="body-txt">2. 3秒静止校准</text>
+          <text class="body-txt">3. 第1轮15m折返</text>
+          <text class="body-txt">4. 休25秒跑第2轮</text>
+          <div class="btn-primary w160 mt10" onclick="startTest">
+            <text class="btn-primary-txt">开始测试</text>
+          </div>
+        </div>
+
+        <!-- COUNTDOWN -->
+        <div class="card center-box" if="{{ testPhase === 'countdown' }}">
+          <text class="phase-lbl">保持静止 · 准备起跑</text>
+          <text class="big-timer">{{ countdownSec }}</text>
+          <text class="body-sub center-txt">正在校准 6 轴 IMU</text>
+        </div>
+
+        <!-- ROUND 1 / ROUND 2 -->
+        <div class="card center-box" if="{{ testPhase === 'round1' || testPhase === 'round2' }}">
+          <text class="phase-lbl">{{ testPhase === 'round1' ? '第 1 轮 · 冲刺' : '第 2 轮 · 冲刺' }}</text>
+          <text class="big-timer">{{ elapsedStr }}s</text>
+          <div class="mini-row-in">
+            <div class="mini-box-in">
+              <text class="mini-k">峰值</text>
+              <text class="mini-v-sm">{{ livePeakG }}g</text>
+            </div>
+            <div class="mini-box-in">
+              <text class="mini-k">转向</text>
+              <text class="mini-v-sm">{{ liveTurned ? '已识别' : '待检测' }}</text>
+            </div>
+          </div>
+          <div class="btn-primary w160 mt10" onclick="finishCurrentRound">
+            <text class="btn-primary-txt">{{ testPhase === 'round1' ? '完成第 1 轮' : '完成第 2 轮' }}</text>
+          </div>
+        </div>
+
+        <!-- REST -->
+        <div class="card center-box" if="{{ testPhase === 'rest' }}">
+          <text class="phase-lbl">轮间恢复中</text>
+          <text class="big-timer">{{ restSec }}s</text>
+          <text class="body-txt center-txt">第1轮 {{ r1DurStr }}s · {{ r1PeakG }}g</text>
+          <div class="btn-secondary w160 mt10" onclick="skipRest">
+            <text class="btn-sec-txt">直接第 2 轮</text>
+          </div>
+        </div>
+
+        <!-- DONE -->
+        <div class="card" if="{{ testPhase === 'done' }}">
+          <text class="card-title">实测完成</text>
+          <div class="kv-row">
+            <text class="kv-k">第1轮</text>
+            <text class="kv-v">{{ r1DurStr }}s</text>
+          </div>
+          <div class="kv-row">
+            <text class="kv-k">第2轮</text>
+            <text class="kv-v">{{ r2DurStr }}s</text>
+          </div>
+          <div class="kv-row">
+            <text class="kv-k">保持率</text>
+            <text class="kv-v-em">{{ retentionStr }}%</text>
+          </div>
+          <div class="kv-row">
+            <text class="kv-k">峰值</text>
+            <text class="kv-v">{{ maxPeakGStr }}g</text>
+          </div>
+          <div class="kv-row">
+            <text class="kv-k">转向</text>
+            <text class="kv-v">{{ turnSummaryStr }}</text>
+          </div>
+          <text class="body-sub mt8">{{ saveHint }}</text>
+        </div>
+      </div>
+
+      <div class="bottom-dome" if="{{ testPhase === 'idle' || testPhase === 'done' }}" onclick="goHome">
+        <text class="dome-btn-txt">‹ 返回</text>
+      </div>
+      <div class="bottom-dome-danger" if="{{ testPhase !== 'idle' && testPhase !== 'done' }}" onclick="abortTest">
+        <text class="dome-btn-red">取消</text>
+      </div>
+    </div>
+
+    <!-- ==================== VIEW 3A: LOAD & RECOVERY (STATIC, DOME UTILIZATION) ==================== -->
+    <div class="static-page" if="{{ !detailMode && view === 'match' && matchTab === 'load' }}">
+      <div class="top-dome">
+        <text class="app-title">负荷恢复</text>
+        <text class="app-sub">{{ data.match.date }} · {{ data.match.tag }}</text>
+      </div>
+
+      <div class="center-stage">
+        <div class="seg-row">
+          <div class="seg-btn" onclick="setMatchTab('recap')">
+            <text class="seg-txt">本场复盘</text>
+          </div>
+          <div class="seg-btn seg-on" onclick="setMatchTab('load')">
+            <text class="seg-txt-on">负荷恢复</text>
+          </div>
+        </div>
+
+        <div class="card" onclick="openDetail('load')">
+          <div class="row-160">
+            <text class="card-title-sm">近期负荷</text>
+            <text class="pill-green">{{ data.load.ratio }}x</text>
+          </div>
+          <text class="hero-status mt4">{{ data.load.label }}</text>
+          <div class="row-160 mt6">
+            <text class="kv-k">心肺 {{ data.load.cardio }}</text>
+            <text class="kv-k">机械 {{ data.load.mech }}</text>
+          </div>
+          <text class="tap-hint mt6">点此看负荷解读 ›</text>
+        </div>
+
+        <div class="card mt8" onclick="openDetail('rec')">
+          <div class="row-160">
+            <text class="card-title-sm">恢复背景</text>
+            <text class="pill-warn">{{ data.pre.recTag }}</text>
+          </div>
+          <div class="row-160 mt6">
+            <text class="kv-v">睡{{ data.rec.sleepH }}h</text>
+            <text class="kv-k">深睡{{ data.rec.deepPct }}%</text>
+          </div>
+          <div class="row-160 mt4">
+            <text class="kv-k">静息心率</text>
+            <text class="kv-v">{{ data.rec.rhr }}bpm</text>
+          </div>
+          <text class="tap-hint mt6">点此看综合诊断 ›</text>
+        </div>
+      </div>
+
+      <div class="bottom-dome" onclick="goHome">
+        <text class="dome-btn-txt">‹ 返回</text>
+      </div>
+    </div>
+
+    <!-- ==================== VIEW 3B: MATCH RECAP (ONLY SCROLLABLE VIEW) ==================== -->
+    <scroll class="scroller" scroll-y="true" if="{{ !detailMode && view === 'match' && matchTab === 'recap' }}">
+      <div class="col-root">
+        <div class="top-header">
+          <text class="app-title">赛后复盘</text>
+          <text class="app-sub">{{ data.match.date }} · {{ data.match.tag }}</text>
+        </div>
+
+        <div class="seg-row">
+          <div class="seg-btn seg-on" onclick="setMatchTab('recap')">
+            <text class="seg-txt-on">本场复盘</text>
+          </div>
+          <div class="seg-btn" onclick="setMatchTab('load')">
+            <text class="seg-txt">负荷恢复</text>
+          </div>
+        </div>
+
+        <div class="hero-card" onclick="openDetail('burnout')">
+          <div class="row-160">
+            <text class="hero-lbl">燃尽指数</text>
+            <text class="pill-green">{{ data.match.activeMin }}分</text>
+          </div>
+          <div class="row-160 mt4">
+            <text class="hero-num-sm">{{ data.match.burnout }}</text>
+            <text class="tap-hint">拆解 ›</text>
+          </div>
+          <text class="hero-status">{{ data.match.title }}</text>
+        </div>
+
+        <div class="mini-row">
+          <div class="mini-box">
+            <text class="mini-k">跑动</text>
+            <text class="mini-v">{{ data.match.distKm }}k</text>
+          </div>
+          <div class="mini-box">
+            <text class="mini-k">高速跑</text>
+            <text class="mini-v">{{ data.match.hsrM }}m</text>
+          </div>
+        </div>
+
+        <div class="mini-row mt8">
+          <div class="mini-box">
+            <text class="mini-k">冲刺</text>
+            <text class="mini-v">{{ data.match.sprints }}次</text>
+          </div>
+          <div class="mini-box">
+            <text class="mini-k">下半场</text>
+            <text class="mini-v-warn">-{{ data.match.dropPct }}%</text>
+          </div>
+        </div>
+
+        <div class="card mt8" onclick="openDetail('recap')">
+          <div class="row-160">
+            <text class="kv-k">心率</text>
+            <text class="kv-v">{{ data.match.avgHr }}/{{ data.match.maxHr }}</text>
+          </div>
+          <div class="row-160 mt4">
+            <text class="kv-k">急加减</text>
+            <text class="kv-v">{{ data.match.accels }}/{{ data.match.decels }}</text>
+          </div>
+          <text class="tap-hint mt6">点此看完整复盘 ›</text>
+        </div>
+
+        <div class="btn-ghost mt10" onclick="goHome">
+          <text class="btn-ghost-txt">返回首页</text>
+        </div>
+      </div>
+    </scroll>
+  </div>
+</template>
+
+<script>
+import interconnect from "@system.interconnect";
+import storage from "@system.storage";
+import sensor from "@system.sensor";
+import vibrator from "@system.vibrator";
+import brightness from "@system.brightness";
+
+const CACHE_KEY = "football_band_v1";
+const PENDING_KEY = "football_pending_tests_v1";
+
+const DEFAULT_DATA = {
+  updatedAt: "--:--",
+  pre: {
+    readyStr: "0/5",
+    progress: "冷启动",
+    status: "等待同步或开始实测",
+    recTag: "待同步",
+    recSub: "点下方同步 NAS 获取睡眠/心率",
+    diag: "完成 5 次 15m 折返测试后自动建立个人状态基线。"
+  },
+  match: {
+    date: "示例",
+    tag: "原型数据",
+    title: "周六下午 8v8",
+    burnout: 85,
+    activeMin: 88,
+    distKm: "4.80",
+    hsrM: 779,
+    sprints: 19,
+    dropPct: 24,
+    avgHr: 141,
+    maxHr: 165,
+    accels: 82,
+    decels: 68,
+    maxSpd: "25.7km/h",
+    conf: "高可信",
+    summary: "点首页同步 NAS 拉取最新手环恢复数据与比赛记录。"
+  },
+  load: {
+    ratio: "1.24",
+    label: "近期负荷温和上升",
+    expl: "近 7 天与 28 天常态对比，不含伤病诊断。",
+    cardio: "136",
+    mech: "118"
+  },
+  rec: {
+    sleepH: "--",
+    deepPct: "--",
+    rhr: "--"
+  }
+};
+
+export default {
+  private: {
+    view: "home",
+    matchTab: "recap",
+    detailMode: "",
+    detailTitle: "",
+    detailHero: "",
+    detailSub: "",
+    detailKvs: [],
+    detailLines: [],
+    connStatus: "离线",
+    toast: "",
+    data: DEFAULT_DATA,
+    pendingTests: [],
+    pendingCount: 0,
+
+    // Sprint test state
+    testPhase: "idle",
+    imuStatus: "IMU 待机",
+    countdownSec: 3,
+    restSec: 25,
+    elapsedStr: "0.0",
+    livePeakG: "0.00",
+    liveTurned: false,
+    r1DurStr: "0.0",
+    r2DurStr: "0.0",
+    r1PeakG: "0.00",
+    r2PeakG: "0.00",
+    retentionStr: "0",
+    maxPeakGStr: "0.00",
+    turnSummaryStr: "待检测",
+    saveHint: ""
+  },
+
+  onInit() {
+    this._conn = null;
+    this._timer = null;
+    this._sensorActive = false;
+    this._gSamples = [];
+    this._gBase = 9.81;
+    this._roundStartMs = 0;
+    this._curPeakG = 0;
+    this._curTurned = false;
+    this._curSamples = 0;
+    this._curTrace = [];
+    this._curBucketStart = 0;
+    this._curBucketMax = 0;
+    this._r1 = null;
+    this._r2 = null;
+
+    this.loadLocal();
+    this.initConn();
+  },
+
+  onShow() {
+    this.initConn();
+    this.requestSync();
+  },
+
+  onDestroy() {
+    this.stopSensors();
+    this.clearTimer();
+    this.setKeepAwake(false);
+  },
+
+  showToast(msg) {
+    this.toast = msg || "";
+    if (this._toastTimer) clearTimeout(this._toastTimer);
+    if (msg) {
+      this._toastTimer = setTimeout(() => {
+        this.toast = "";
+      }, 2600);
+    }
+  },
+
+  buzz(mode) {
+    try {
+      vibrator.vibrate({ mode: mode || "short" });
+    } catch (e) {}
+  },
+
+  setKeepAwake(on) {
+    try {
+      brightness.setKeepScreenOn({ keepScreenOn: !!on });
+    } catch (e) {}
+  },
+
+  loadLocal() {
+    try {
+      storage.get({
+        key: CACHE_KEY,
+        success: (val) => {
+          if (val) {
+            try {
+              const obj = JSON.parse(val);
+              if (obj && obj.pre && obj.match) this.data = obj;
+            } catch (e) {}
+          }
+        }
+      });
+    } catch (e) {}
+    try {
+      storage.get({
+        key: PENDING_KEY,
+        success: (val) => {
+          if (val) {
+            try {
+              const arr = JSON.parse(val);
+              if (Array.isArray(arr)) {
+                this.pendingTests = arr;
+                this.pendingCount = arr.length;
+              }
+            } catch (e) {}
+          }
+        }
+      });
+    } catch (e) {}
+  },
+
+  saveCache() {
+    try {
+      storage.set({ key: CACHE_KEY, value: JSON.stringify(this.data) });
+    } catch (e) {}
+  },
+
+  savePending() {
+    this.pendingCount = this.pendingTests.length;
+    try {
+      storage.set({ key: PENDING_KEY, value: JSON.stringify(this.pendingTests) });
+    } catch (e) {}
+  },
+
+  initConn() {
+    if (this._conn) return;
+    try {
+      this._conn = interconnect.instance();
+      this._conn.getReadyState({
+        success: (res) => {
+          this.connStatus = res && res.status === 1 ? "在线" : "离线";
+          if (res && res.status === 1) {
+            this.flushPendingThenSync();
+          }
+        },
+        fail: () => {
+          this.connStatus = "本地";
+        }
+      });
+      this._conn.onopen = () => {
+        this.connStatus = "在线";
+        this.flushPendingThenSync();
+      };
+      this._conn.onclose = () => {
+        this.connStatus = "离线";
+      };
+      this._conn.onmessage = (evt) => {
+        try {
+          const msg = typeof evt.data === "string" ? JSON.parse(evt.data) : evt.data;
+          if (msg && msg.pre && msg.match) {
+            this.data = msg;
+            this.connStatus = "在线";
+            this.saveCache();
+            this.showToast(msg.actionResult || "已同步 NAS");
+          }
+        } catch (e) {}
+      };
+    } catch (e) {
+      this.connStatus = "本地";
+    }
+  },
+
+  flushPendingThenSync() {
+    if (!this._conn) return;
+    if (this.pendingTests.length > 0) {
+      const queue = this.pendingTests.slice(0);
+      this.pendingTests = [];
+      this.savePending();
+      for (let i = 0; i < queue.length; i++) {
+        try {
+          this._conn.send({ data: queue[i] });
+        } catch (e) {}
+      }
+      setTimeout(() => this.requestSync(), 350);
+    } else {
+      this.requestSync();
+    }
+  },
+
+  requestSync() {
+    if (!this._conn) return;
+    try {
+      this._conn.send({ data: { cmd: "fb_summary" } });
+    } catch (e) {}
+  },
+
+  onManualSync() {
+    this.initConn();
+    this.flushPendingThenSync();
+    this.showToast("正在同步...");
+  },
+
+  goHome() {
+    this.stopSensors();
+    this.clearTimer();
+    this.setKeepAwake(false);
+    this.testPhase = "idle";
+    this.detailMode = "";
+    this.view = "home";
+  },
+
+  openTest() {
+    this.testPhase = "idle";
+    this.detailMode = "";
+    this.imuStatus = "IMU 待机";
+    this.view = "test";
+  },
+
+  openMatch() {
+    this.matchTab = "recap";
+    this.detailMode = "";
+    this.view = "match";
+  },
+
+  setMatchTab(tab) {
+    this.detailMode = "";
+    this.matchTab = tab;
+  },
+
+  wrapLines(text, maxUnits) {
+    const s = String(text || "").trim();
+    if (!s) return [];
+    const lim = maxUnits || 18;
+    const out = [];
+    let cur = "";
+    let u = 0;
+    for (let i = 0; i < s.length; i++) {
+      const ch = s.charAt(i);
+      if (ch === "\n") {
+        if (cur) out.push(cur);
+        cur = "";
+        u = 0;
+        continue;
+      }
+      const w = ch.charCodeAt(0) > 127 ? 2 : 1;
+      if (u + w > lim && cur) {
+        out.push(cur);
+        cur = ch;
+        u = w;
+      } else {
+        cur += ch;
+        u += w;
+      }
+    }
+    if (cur) out.push(cur);
+    return out;
+  },
+
+  openDetail(mode) {
+    const d = this.data || DEFAULT_DATA;
+    if (mode === "load") {
+      this.detailTitle = "负荷解读";
+      this.detailHero = String(d.load.ratio || "--") + "x";
+      this.detailSub = String(d.load.label || "");
+      this.detailKvs = [
+        "心肺负荷 " + String(d.load.cardio || "--"),
+        "机械负荷 " + String(d.load.mech || "--")
+      ];
+      this.detailLines = this.wrapLines(d.load.expl, 18);
+    } else if (mode === "rec") {
+      this.detailTitle = "恢复诊断";
+      this.detailHero = String(d.pre.recTag || "待同步");
+      this.detailSub = String(d.pre.recSub || "");
+      this.detailKvs = [
+        "昨晚睡眠 " + String(d.rec.sleepH || "--") + "h",
+        "深睡占比 " + String(d.rec.deepPct || "--") + "%",
+        "静息心率 " + String(d.rec.rhr || "--") + " bpm"
+      ];
+      this.detailLines = this.wrapLines(d.pre.diag, 18);
+    } else if (mode === "burnout") {
+      this.detailTitle = "燃尽拆解";
+      this.detailHero = "燃尽 " + String(d.match.burnout || "--");
+      this.detailSub = String(d.match.title || "");
+      this.detailKvs = [
+        "有效 " + String(d.match.activeMin || "--") + "分 · " + String(d.match.distKm || "--") + "km",
+        "高速 " + String(d.match.hsrM || "--") + "m · 冲刺" + String(d.match.sprints || "--") + "次",
+        "下半场衰减 -" + String(d.match.dropPct || "0") + "%"
+      ];
+      this.detailLines = this.wrapLines("由有效时长、高速跑距离与高心率占比综合构成，衡量本场体能消耗。", 18);
+    } else {
+      this.detailTitle = "心率与复盘";
+      this.detailHero = String(d.match.avgHr || "--") + "/" + String(d.match.maxHr || "--");
+      this.detailSub = "均/峰心率 (bpm)";
+      this.detailKvs = [
+        "急加速 " + String(d.match.accels || "--") + " · 急减速 " + String(d.match.decels || "--"),
+        "极速 " + String(d.match.maxSpd || "--") + " · " + String(d.match.conf || "")
+      ];
+      this.detailLines = this.wrapLines(d.match.summary, 18);
+    }
+    this.detailMode = mode || "";
+  },
+
+  closeDetail() {
+    this.detailMode = "";
+  },
+
+  clearTimer() {
+    if (this._timer) {
+      clearInterval(this._timer);
+      this._timer = null;
+    }
+  },
+
+  startSensors() {
+    if (this._sensorActive) return;
+    this._sensorActive = true;
+    this.imuStatus = "50Hz IMU 采集中";
+    try {
+      sensor.subscribeAccelerometer({
+        interval: "game",
+        callback: (ret) => {
+          if (!ret) return;
+          const x = Number(ret.x || 0);
+          const y = Number(ret.y || 0);
+          const z = Number(ret.z || 0);
+          const mag = Math.sqrt(x * x + y * y + z * z);
+          if (this.testPhase === "countdown") {
+            this._gSamples.push(mag);
+            if (this._gSamples.length > 80) this._gSamples.shift();
+          } else if (this.testPhase === "round1" || this.testPhase === "round2") {
+            const gDiv = this._gBase > 3.0 ? this._gBase : 1.0;
+            const dynG = Math.abs(mag - this._gBase) / gDiv;
+            this._curSamples++;
+            if (dynG > this._curPeakG) this._curPeakG = dynG;
+            if (dynG > this._curBucketMax) this._curBucketMax = dynG;
+            const nowMs = Date.now();
+            if (nowMs - this._curBucketStart >= 200) {
+              this._curTrace.push(Number(this._curBucketMax.toFixed(2)));
+              this._curBucketMax = 0;
+              this._curBucketStart = nowMs;
+            }
+          }
+        }
+      });
+    } catch (e) {
+      this.imuStatus = "加速度计降级";
+    }
+    try {
+      sensor.subscribeGyroscope({
+        interval: "game",
+        callback: (ret) => {
+          if (!ret) return;
+          if (this.testPhase === "round1" || this.testPhase === "round2") {
+            const gx = Math.abs(Number(ret.x || 0));
+            const gy = Math.abs(Number(ret.y || 0));
+            const gz = Math.abs(Number(ret.z || 0));
+            const gmax = Math.max(gx, gy, gz);
+            if (gmax > 2.2) {
+              const dt = (Date.now() - this._roundStartMs) / 1000.0;
+              if (dt >= 1.2) this._curTurned = true;
+            }
+          }
+        }
+      });
+    } catch (e) {}
+  },
+
+  stopSensors() {
+    if (!this._sensorActive) return;
+    this._sensorActive = false;
+    try {
+      sensor.unsubscribeAccelerometer();
+    } catch (e) {}
+    try {
+      sensor.unsubscribeGyroscope();
+    } catch (e) {}
+    this.imuStatus = "IMU 已停止";
+  },
+
+  startTest() {
+    this.setKeepAwake(true);
+    this._gSamples = [];
+    this._r1 = null;
+    this._r2 = null;
+    this.countdownSec = 3;
+    this.testPhase = "countdown";
+    this.startSensors();
+    this.buzz("short");
+
+    this.clearTimer();
+    this._timer = setInterval(() => {
+      this.countdownSec--;
+      if (this.countdownSec <= 0) {
+        this.clearTimer();
+        if (this._gSamples.length >= 5) {
+          let sum = 0;
+          for (let i = 0; i < this._gSamples.length; i++) sum += this._gSamples[i];
+          this._gBase = sum / this._gSamples.length;
+        } else {
+          this._gBase = 9.81;
+        }
+        this.beginRound("round1");
+      } else {
+        this.buzz("short");
+      }
+    }, 1000);
+  },
+
+  beginRound(phase) {
+    this.testPhase = phase;
+    this._roundStartMs = Date.now();
+    this._curPeakG = 0;
+    this._curTurned = false;
+    this._curSamples = 0;
+    this._curTrace = [];
+    this._curBucketStart = this._roundStartMs;
+    this._curBucketMax = 0;
+    this.elapsedStr = "0.0";
+    this.livePeakG = "0.00";
+    this.liveTurned = false;
+    this.buzz("long");
+
+    this.clearTimer();
+    this._timer = setInterval(() => {
+      const sec = (Date.now() - this._roundStartMs) / 1000.0;
+      this.elapsedStr = sec.toFixed(1);
+      this.livePeakG = this._curPeakG.toFixed(2);
+      this.liveTurned = this._curTurned;
+      if (sec >= 15.0) {
+        this.finishCurrentRound();
+      }
+    }, 100);
+  },
+
+  downsampleTrace(arr, maxPts) {
+    if (!arr || arr.length <= maxPts) return arr || [];
+    const out = [];
+    const step = arr.length / maxPts;
+    for (let i = 0; i < maxPts; i++) {
+      const s = Math.floor(i * step);
+      const e = Math.max(s + 1, Math.floor((i + 1) * step));
+      let m = 0;
+      for (let j = s; j < e && j < arr.length; j++) {
+        if (arr[j] > m) m = arr[j];
+      }
+      out.push(Number(m.toFixed(2)));
+    }
+    return out;
+  },
+
+  finishCurrentRound() {
+    this.clearTimer();
+    const dur = Math.max(0.5, (Date.now() - this._roundStartMs) / 1000.0);
+    if (this._curBucketMax > 0 || this._curTrace.length === 0) {
+      this._curTrace.push(Number(this._curBucketMax.toFixed(2)));
+    }
+    const rec = {
+      dur: Number(dur.toFixed(2)),
+      peakG: Number(this._curPeakG.toFixed(2)),
+      turned: this._curTurned,
+      samples: this._curSamples,
+      trace: this.downsampleTrace(this._curTrace, 30)
+    };
+    this.buzz("short");
+
+    if (this.testPhase === "round1") {
+      this._r1 = rec;
+      this.r1DurStr = rec.dur.toFixed(1);
+      this.r1PeakG = rec.peakG.toFixed(2);
+      this.restSec = 25;
+      this.testPhase = "rest";
+      this._timer = setInterval(() => {
+        this.restSec--;
+        if (this.restSec <= 0) {
+          this.clearTimer();
+          this.beginRound("round2");
+        } else if (this.restSec <= 3) {
+          this.buzz("short");
+        }
+      }, 1000);
+    } else if (this.testPhase === "round2") {
+      this._r2 = rec;
+      this.r2DurStr = rec.dur.toFixed(1);
+      this.r2PeakG = rec.peakG.toFixed(2);
+      this.completeTest();
+    }
+  },
+
+  skipRest() {
+    this.clearTimer();
+    this.beginRound("round2");
+  },
+
+  completeTest() {
+    this.stopSensors();
+    this.setKeepAwake(false);
+    this.testPhase = "done";
+    this.buzz("long");
+
+    const r1 = this._r1 || { dur: 6.0, peakG: 0, turned: false, samples: 0 };
+    const r2 = this._r2 || { dur: 6.0, peakG: 0, turned: false, samples: 0 };
+    const ret = r2.dur > 0 ? Math.min(105, (100.0 * r1.dur) / r2.dur) : 100;
+    const maxG = Math.max(r1.peakG, r2.peakG);
+    this.retentionStr = ret.toFixed(1);
+    this.maxPeakGStr = maxG.toFixed(2);
+    this.turnSummaryStr = (r1.turned && r2.turned) ? "两轮均识别" : (r1.turned || r2.turned ? "识别1轮" : "仅计时");
+
+    const payload = {
+      cmd: "fb_save_test",
+      ts: Math.floor(Date.now() / 1000),
+      r1Dur: r1.dur,
+      r2Dur: r2.dur,
+      r1PeakG: r1.peakG,
+      r2PeakG: r2.peakG,
+      r1Turn: r1.turned,
+      r2Turn: r2.turned,
+      samples: r1.samples + r2.samples,
+      r1Trace: r1.trace || [],
+      r2Trace: r2.trace || []
+    };
+
+    if (this._conn && this.connStatus === "在线") {
+      try {
+        this._conn.send({ data: payload });
+        this.saveHint = "已实时回传 NAS 更新基线";
+        return;
+      } catch (e) {}
+    }
+    this.pendingTests.push(payload);
+    this.savePending();
+    this.saveHint = "离线已暂存，靠近 NAS 自动同步";
+  },
+
+  abortTest() {
+    this.stopSensors();
+    this.clearTimer();
+    this.setKeepAwake(false);
+    this.testPhase = "idle";
+  }
+};
+</script>
+
+<style>
+/* Morning Mist Porcelain Light Mode — designed for 212x520 Band 11 pill AMOLED */
+.page {
+  width: 212px;
+  height: 520px;
+  background-color: #eef4f1;
+  flex-direction: column;
+}
+.static-page {
+  width: 212px;
+  height: 520px;
+  background-color: #eef4f1;
+  flex-direction: column;
+  justify-content: space-between;
+  align-items: center;
+  padding-top: 18px;
+  padding-bottom: 18px;
+}
+.top-dome {
+  width: 148px;
+  height: 50px;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+}
+.dome-toast {
+  font-size: 14px;
+  font-weight: bold;
+  color: #059669;
+  margin-top: 2px;
+}
+.center-stage {
+  width: 192px;
+  flex: 1;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+}
+.bottom-dome {
+  width: 102px;
+  height: 34px;
+  background-color: #dfeae4;
+  border-radius: 17px;
+  border-width: 1px;
+  border-color: #c5d8ce;
+  justify-content: center;
+  align-items: center;
+}
+.bottom-dome-danger {
+  width: 102px;
+  height: 34px;
+  background-color: #fee2e2;
+  border-radius: 17px;
+  border-width: 1px;
+  border-color: #fca5a5;
+  justify-content: center;
+  align-items: center;
+}
+.dome-btn-txt {
+  font-size: 15px;
+  font-weight: bold;
+  color: #334155;
+}
+.dome-btn-em {
+  font-size: 15px;
+  font-weight: bold;
+  color: #059669;
+}
+.dome-btn-red {
+  font-size: 15px;
+  font-weight: bold;
+  color: #b91c1c;
+}
+.scroller {
+  width: 212px;
+  height: 520px;
+  flex-direction: column;
+  align-items: center;
+  padding: 46px 10px 72px 10px;
+}
+.col-root {
+  width: 192px;
+  flex-direction: column;
+  align-items: center;
+}
+.top-header {
+  width: 192px;
+  flex-direction: column;
+  align-items: center;
+  margin-bottom: 10px;
+}
+.app-title {
+  font-size: 22px;
+  font-weight: bold;
+  color: #0f172a;
+}
+.app-sub {
+  font-size: 14px;
+  color: #475569;
+  margin-top: 2px;
+}
+.hero-card {
+  width: 192px;
+  background-color: #ffffff;
+  border-radius: 18px;
+  border-width: 1px;
+  border-color: #d2e0d9;
+  padding: 10px 14px;
+  flex-direction: column;
+  margin-bottom: 8px;
+}
+.card {
+  width: 192px;
+  background-color: #ffffff;
+  border-radius: 18px;
+  border-width: 1px;
+  border-color: #d2e0d9;
+  padding: 12px 14px;
+  flex-direction: column;
+}
+.detail-card {
+  width: 192px;
+  background-color: #ffffff;
+  border-radius: 20px;
+  border-width: 2px;
+  border-color: #059669;
+  padding: 14px;
+  flex-direction: column;
+}
+.center-box {
+  align-items: center;
+}
+.row-160 {
+  width: 160px;
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+}
+.hero-lbl {
+  font-size: 16px;
+  color: #475569;
+}
+.pill-green {
+  font-size: 13px;
+  font-weight: bold;
+  color: #047857;
+  background-color: #dcfce7;
+  padding: 2px 7px;
+  border-radius: 10px;
+}
+.pill-warn {
+  font-size: 13px;
+  font-weight: bold;
+  color: #b45309;
+  background-color: #fef3c7;
+  padding: 2px 7px;
+  border-radius: 10px;
+}
+.hero-num {
+  font-size: 34px;
+  font-weight: bold;
+  color: #059669;
+}
+.hero-status-r {
+  width: 86px;
+  font-size: 14px;
+  font-weight: bold;
+  color: #334155;
+  text-align: right;
+  lines: 2;
+}
+.hero-num-sm {
+  font-size: 34px;
+  font-weight: bold;
+  color: #059669;
+}
+.hero-status {
+  width: 160px;
+  font-size: 16px;
+  font-weight: bold;
+  color: #1e293b;
+  margin-top: 2px;
+}
+.rec-strip {
+  width: 160px;
+  background-color: #f8faf9;
+  border-radius: 10px;
+  border-width: 1px;
+  border-color: #e2ebe6;
+  padding: 6px 8px;
+  margin-top: 6px;
+  flex-direction: column;
+}
+.rec-tag {
+  font-size: 15px;
+  font-weight: bold;
+  color: #b45309;
+}
+.rec-sub {
+  width: 144px;
+  font-size: 13px;
+  color: #475569;
+  margin-top: 2px;
+}
+.btn-primary {
+  width: 192px;
+  background-color: #059669;
+  border-radius: 16px;
+  padding: 10px 8px;
+  flex-direction: column;
+  align-items: center;
+  margin-bottom: 8px;
+}
+.btn-primary-txt {
+  font-size: 19px;
+  font-weight: bold;
+  color: #ffffff;
+}
+.btn-primary-sub {
+  font-size: 12px;
+  color: #d1fae5;
+  margin-top: 1px;
+}
+.btn-secondary {
+  width: 192px;
+  background-color: #ffffff;
+  border-radius: 16px;
+  border-width: 1px;
+  border-color: #b8cdc2;
+  padding: 10px 8px;
+  flex-direction: column;
+  align-items: center;
+  margin-bottom: 6px;
+}
+.btn-sec-txt {
+  font-size: 18px;
+  font-weight: bold;
+  color: #0f172a;
+}
+.btn-sec-sub {
+  font-size: 12px;
+  color: #475569;
+  margin-top: 1px;
+}
+.btn-ghost {
+  width: 192px;
+  background-color: #e2ece7;
+  border-radius: 16px;
+  padding: 10px;
+  align-items: center;
+  justify-content: center;
+}
+.btn-ghost-txt {
+  font-size: 17px;
+  font-weight: bold;
+  color: #334155;
+}
+.btn-danger {
+  width: 160px;
+  background-color: #fee2e2;
+  border-radius: 16px;
+  border-width: 1px;
+  border-color: #fca5a5;
+  padding: 10px;
+  align-items: center;
+  justify-content: center;
+}
+.btn-danger-txt {
+  font-size: 18px;
+  font-weight: bold;
+  color: #b91c1c;
+}
+.card-title {
+  font-size: 20px;
+  font-weight: bold;
+  color: #0f172a;
+  margin-bottom: 6px;
+}
+.card-title-sm {
+  font-size: 18px;
+  font-weight: bold;
+  color: #0f172a;
+}
+.phase-lbl {
+  font-size: 17px;
+  font-weight: bold;
+  color: #047857;
+}
+.big-timer {
+  font-size: 48px;
+  font-weight: bold;
+  color: #0f172a;
+  margin-top: 6px;
+  margin-bottom: 6px;
+}
+.load-big {
+  font-size: 38px;
+  font-weight: bold;
+  color: #d97706;
+}
+.body-txt {
+  width: 160px;
+  font-size: 16px;
+  color: #1e293b;
+  margin-top: 4px;
+}
+.body-sub {
+  width: 160px;
+  font-size: 15px;
+  color: #475569;
+}
+.center-txt {
+  text-align: center;
+}
+.mini-row {
+  width: 192px;
+  flex-direction: row;
+  justify-content: space-between;
+}
+.mini-box {
+  width: 92px;
+  background-color: #ffffff;
+  border-radius: 14px;
+  border-width: 1px;
+  border-color: #d2e0d9;
+  padding: 8px 6px;
+  flex-direction: column;
+  align-items: center;
+}
+.mini-row-in {
+  width: 160px;
+  flex-direction: row;
+  justify-content: space-between;
+}
+.mini-box-in {
+  width: 76px;
+  background-color: #f1f6f3;
+  border-radius: 12px;
+  border-width: 1px;
+  border-color: #d2e0d9;
+  padding: 6px 4px;
+  flex-direction: column;
+  align-items: center;
+}
+.mini-k {
+  font-size: 13px;
+  color: #64748b;
+}
+.mini-v {
+  font-size: 20px;
+  font-weight: bold;
+  color: #0f172a;
+  margin-top: 2px;
+}
+.mini-v-sm {
+  font-size: 17px;
+  font-weight: bold;
+  color: #0f172a;
+  margin-top: 2px;
+}
+.mini-v-warn {
+  font-size: 20px;
+  font-weight: bold;
+  color: #ea580c;
+  margin-top: 2px;
+}
+.kv-row {
+  width: 160px;
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+  padding-top: 5px;
+  padding-bottom: 5px;
+  border-bottom-width: 1px;
+  border-bottom-color: #e6efea;
+}
+.kv-k {
+  font-size: 15px;
+  color: #475569;
+}
+.kv-v {
+  font-size: 16px;
+  font-weight: bold;
+  color: #0f172a;
+}
+.kv-v-em {
+  font-size: 17px;
+  font-weight: bold;
+  color: #059669;
+}
+.seg-row {
+  width: 192px;
+  flex-direction: row;
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
+.seg-btn {
+  width: 92px;
+  background-color: #ffffff;
+  border-radius: 14px;
+  border-width: 1px;
+  border-color: #cbd5e1;
+  padding: 8px 4px;
+  align-items: center;
+  justify-content: center;
+}
+.seg-on {
+  background-color: #059669;
+  border-color: #059669;
+}
+.seg-txt {
+  font-size: 16px;
+  font-weight: bold;
+  color: #475569;
+}
+.seg-txt-on {
+  font-size: 16px;
+  font-weight: bold;
+  color: #ffffff;
+}
+.tap-hint {
+  font-size: 14px;
+  font-weight: bold;
+  color: #059669;
+}
+.detail-static {
+  width: 212px;
+  height: 520px;
+  background-color: #eef4f1;
+  flex-direction: column;
+  justify-content: space-between;
+  align-items: center;
+  padding-top: 18px;
+  padding-bottom: 18px;
+}
+.detail-wrap {
+  width: 188px;
+  flex: 1;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+}
+.detail-badge {
+  font-size: 16px;
+  font-weight: bold;
+  color: #047857;
+  background-color: #dcfce7;
+  padding: 4px 12px;
+  border-radius: 12px;
+}
+.detail-hero {
+  font-size: 36px;
+  font-weight: bold;
+  color: #0f172a;
+  margin-top: 10px;
+  text-align: center;
+}
+.detail-sub {
+  font-size: 17px;
+  font-weight: bold;
+  color: #059669;
+  margin-top: 4px;
+  text-align: center;
+}
+.detail-spacer {
+  width: 120px;
+  height: 1px;
+  background-color: #cbd5e1;
+  margin-top: 12px;
+  margin-bottom: 12px;
+}
+.detail-kv {
+  font-size: 17px;
+  font-weight: bold;
+  color: #1e293b;
+  margin-top: 4px;
+  text-align: center;
+}
+.detail-line {
+  font-size: 17px;
+  color: #334155;
+  margin-top: 4px;
+  text-align: center;
+}
+.detail-foot {
+  font-size: 15px;
+  font-weight: bold;
+  color: #059669;
+  margin-top: 18px;
+  text-align: center;
+}
+.toast {
+  font-size: 15px;
+  font-weight: bold;
+  color: #047857;
+  margin-top: 8px;
+}
+.w160 {
+  width: 160px;
+}
+.mt4 {
+  margin-top: 4px;
+}
+.mt6 {
+  margin-top: 6px;
+}
+.mt8 {
+  margin-top: 8px;
+}
+.mt10 {
+  margin-top: 10px;
+}
+</style>

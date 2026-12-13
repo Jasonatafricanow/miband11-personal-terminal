@@ -18,6 +18,7 @@ from typing import Any, Callable
 
 from .band_bridge import build_band_summary, forward_band_dose_action
 from .config import Config
+from .football_bridge import build_football_summary, save_football_sprint_test
 from .raw_store import HealthRawStore
 from .workbench_bridge import (
     build_workbench_summary,
@@ -322,6 +323,25 @@ async def handle_rpk_command(
 
     if cmd_name == "wb_caps":
         logger.info("BAND11_LUA_CAPS: %s", msg.get("caps") or "")
+        return result
+
+    if cmd_name == "fb_summary":
+        fb = await asyncio.to_thread(build_football_summary, store, config)
+        if ref:
+            await client.reply_rpk_json(ref, fb)
+        return result
+
+    if cmd_name == "fb_save_test":
+        saved = await asyncio.to_thread(save_football_sprint_test, config, msg)
+        logger.info(
+            "Saved wrist 15m sprint test: r1=%.2fs r2=%.2fs peak=%.2fg",
+            saved["r1Dur"],
+            saved["r2Dur"],
+            max(saved["r1PeakG"], saved["r2PeakG"]),
+        )
+        fb = await asyncio.to_thread(build_football_summary, store, config, action_result="已入库更新基线")
+        if ref:
+            await client.reply_rpk_json(ref, fb)
         return result
 
     if cmd_name == "wb_decision":

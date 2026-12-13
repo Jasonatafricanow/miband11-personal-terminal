@@ -86,17 +86,21 @@ miband11-personal-terminal/
 │   │   ├── watchface_builder.py  # 纯 Python WatchFace V2 (0x5AA53412) 编译器 + 个人中枢 v4.2 Lua 源码
 │   │   ├── band_bridge.py        # 个人健康 4 模块精简聚合 + 补剂去重 + 打卡 Webhook 转发
 │   │   ├── workbench_bridge.py   # WorkBench 只读 SQLite 聚合 + 手腕精简拍板提炼引擎
-│   │   ├── cli.py                # 统一 CLI（ble-daemon / install-rpk / build-watchface / import-db）
+│   │   ├── football_store.py     # 足球状态 SQLite 存储、GPX 运动能力 5 维解析、GCJ-02 纠偏与球场平行校准
+│   │   ├── football_bridge.py    # 足球状态快应用摘要与 NAS 看板统一数据桥接
+│   │   ├── football_web.py       # 零依赖晨雾瓷白浅色局域网足球看板（:8788，含卫星图校准与 1080×1440 分享卡）
+│   │   ├── cli.py                # 统一 CLI（ble-daemon / football-web / install-rpk / build-watchface / import-db）
 │   │   └── wf_assets/            # 4× 超采样晨雾瓷白表盘 PNG 底图与预览图
-│   ├── deploy/                   # 宿主机 systemd 用户服务与启动脚本模板（ble-daemon 运行边界）
+│   ├── deploy/                   # 宿主机 systemd 用户服务与启动脚本模板（ble-daemon / football-web 运行边界）
 │   ├── compose.yaml              # Docker 编排（仅跑 HTTP serve + SMB inbox 兜底导入）
 │   ├── scripts/render_wf_assets.py
-│   └── tests/                    # 31 个单元测试（协议/帧同步/NACK重试/睡眠语义/守护进程状态机/安全边界）
+│   └── tests/                    # 35 个单元测试（协议/帧同步/NACK重试/睡眠语义/守护进程状态机/足球GPX与校准/安全边界）
 ├── band-health-rpk/              # Vela 快应用「个人健康 v0.3.4」（饮食 / 菜谱 / 补剂 / 睡眠）
 ├── band-workbench-rpk/           # Vela 快应用「WorkBench v0.1.7」（待我拍板 / NOW / 高优待办）
+├── band-football-rpk/            # Vela 快应用「足球状态 v0.2.0」（晨雾瓷白浅色 / 50Hz IMU 15m 折返波形 / 赛后复盘）
 ├── scripts/render_showcase.py    # 1:1 像素级手环 11 展示图渲染脚本
 ├── docs/screenshots/             # README 高保真展示图
-└── DEV_LOG.md                    # 从零接管到 v4.2 的完整开发日志与 16 个硬核踩坑复盘
+└── DEV_LOG.md                    # 从零接管到 v1.2.0 的完整开发日志与 20 个实机踩坑/硬件卡点复盘
 ```
 
 ---
@@ -129,6 +133,7 @@ cp miband-sync/.env.example miband-sync/.env
 | :--- | :--- | :--- | :--- |
 | **`ble-daemon`** | NAS 宿主机 `systemd --user` | [deploy/miband-ble-daemon.service.example](miband-sync/deploy/miband-ble-daemon.service.example) + [deploy/run-daemon.sh.example](miband-sync/deploy/run-daemon.sh.example) | 直连宿主机 `AF_BLUETOOTH` **BT Classic SPP RFCOMM Ch5**（无 BLE→SPP 隐式回退；`LinuxLeAttTransport` 仅保留作只读探测），执行睡眠拉取、变化驱动 0.45s 静默同步与 RPK 命令桥接 |
 | **`serve`** | Docker 容器 | [miband-sync/compose.yaml](miband-sync/compose.yaml) | 默认仅绑定 `127.0.0.1:8778`（非 loopback 且未配 `MIBAND_INGEST_TOKEN` 时强制 fail-closed 返回 401），提供 HTTP 查询/导入与 SMB/飞牛同步 `inbox/` 兜底入库 |
+| **`football-web`** | NAS 宿主机 `systemd --user` | [deploy/miband-football-web.service.example](miband-sync/deploy/miband-football-web.service.example) | 局域网晨雾瓷白浅色足球看板（`:8788`），展示 50Hz IMU 波形、GPX 5 维运动能力、高德/Esri 卫星图平行校准与 1080×1440 微信分享卡 |
 
 ```bash
 # 1. 确保 AuthKey 文件仅本人可读（启动时若权限宽于 0600 会记录安全告警）
@@ -152,8 +157,8 @@ miband-sync install-rpk path/to/com.jason.healthband.debug.0.3.4.rpk
 
 | 验证层级 | 证据来源 | 覆盖内容 |
 | :--- | :--- | :--- |
-| **自动化单测（31 passed）** | `miband-sync/tests/`（`pytest -q`） | SPPv2 帧拼包/跨片 `0xA5A5` 断帧/单字节 `0xA5` 偏移/伪包头/CRC 错包重同步、序号 `255→0` 回绕、OTA 并发 ACK/NACK 3 次重传与断连中止、HKDF/AES-CTR、SleepDetails v4/v6（含伪魔数/损坏与零分期汇总过滤/幂等重解析）、无分期与全零分期午睡防稀释 `deepSleepPct` 与多源重叠睡眠去重、Daemon 6s `autoClose` 围栏（含慢查询时钟/预入队手动打开防误关/交互取消/上游断网保护/失败退避/`fsync` 原子写盘）、HTTP 非 loopback fail-closed 鉴权、WatchFace V2 二进制编译 |
-| **实机硬件验证** | 物理小米手环 11 (`4.100.161`) + 家庭 NAS | BT Classic SPP Ch5 加密握手与常驻重连、真机 `SleepDetails v6` 原始二进制入库与 Webhook 200 推送、免手机 OTA 刷入双 `.rpk` 与 `.face`、变化触发 `RPK_LAUNCH` + `450ms` 自动退回表盘、表盘补剂打卡与 `NOW` 首页置顶（详见 [DEV_LOG.md](DEV_LOG.md)） |
+| **自动化单测（35 passed）** | `miband-sync/tests/`（`pytest -q`） | SPPv2 帧拼包/跨片 `0xA5A5` 断帧/单字节 `0xA5` 偏移/伪包头/CRC 错包重同步、序号 `255→0` 回绕、OTA 并发 ACK/NACK 3 次重传与断连中止、HKDF/AES-CTR、SleepDetails v4/v6（含伪魔数/损坏与零分期汇总过滤/幂等重解析）、无分期与全零分期午睡防稀释 `deepSleepPct` 与多源重叠睡眠去重、Daemon 6s `autoClose` 围栏（含慢查询时钟/预入队手动打开防误关/交互取消/上游断网保护/失败退避/`fsync` 原子写盘）、HTTP 非 loopback fail-closed 鉴权、WatchFace V2 二进制编译、足球 GPX 5 维能力解析 / WGS-84→GCJ-02 / 平行球场校准与 300m 模板复用 / 手环心率补录与 sRPE 降级 / `:8788` Web API |
+| **实机硬件验证与已知卡点** | 物理小米手环 11 (`4.100.161`) + 家庭 NAS | BT Classic SPP Ch5 加密握手与常驻重连、真机 `SleepDetails v6` 原始二进制入库与 Webhook 200 推送、免手机 OTA 刷入三套 `.rpk` 与 `.face`、变化触发 `RPK_LAUNCH` + `450ms` 自动退回表盘；**已实机确认的硬件/生态卡点**：① 小米手环 11 标准版 (`M2616B1`) 无独立 GNSS 芯片（虽显示 GNSS 图标但脱机户外实测无法搜星定位）；② Gadgetbridge 暂不支持小米 V2 私有 Connected GPS 坐标回推；③ Vela 第三方 `.rpk` 无系统级 90 分钟熄屏运动保活权限；④ `TYPE_SPORTS = 1` 系统运动二进制解析器待补齐（详见 [DEV_LOG.md](DEV_LOG.md)） |
 
 ### 4. 编译 Vela 快应用（`.rpk`）
 
