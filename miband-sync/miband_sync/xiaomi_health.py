@@ -293,7 +293,7 @@ def parse_sleep_details(
             if pkt_type == 16 and len(pkt_data) == 13:
                 # Summary packet (BIG ENDIAN inside pkt_data); skip multi-chunk intermediate records (len != 13)
                 sleep_dur, wake_dur, light_dur, rem_dur, deep_dur = struct.unpack_from(">HHHHH", pkt_data, 1)
-                if sleep_dur == 0 or sleep_dur > 1440:
+                if sleep_dur == 0 or sleep_dur > 1440 or wake_dur > 1440:
                     continue
                 if (light_dur + rem_dur + deep_dur) > sleep_dur + 30:
                     logger.warning(
@@ -323,8 +323,14 @@ def parse_sleep_details(
                         source=source,
                     )
                     prev = summaries_by_start.get(start_ms)
-                    # Prefer the final / most complete summary packet (deep+light+rem populated or larger duration)
-                    if prev is None or (sleep_dur or 0) >= (prev.total_min or 0):
+                    cand_staged = 1 if (deep_dur + light_dur + rem_dur) > 0 else 0
+                    prev_staged = (
+                        1
+                        if (prev is not None and ((prev.deep_min or 0) + (prev.light_min or 0) + (prev.rem_min or 0)) > 0)
+                        else 0
+                    )
+                    # Prefer staged summaries over unstaged/zero-stage packets, then larger duration
+                    if prev is None or (cand_staged, sleep_dur) >= (prev_staged, prev.total_min or 0):
                         summaries_by_start[start_ms] = cand
             elif pkt_type == 17 and len(pkt_data) >= 2:
                 # Sleep stages (BIG ENDIAN uint16 pairs); keep latest non-empty stage packet

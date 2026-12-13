@@ -347,3 +347,67 @@ def test_interrupted_night_sleep_merges_two_non_overlapping_bouts(tmp_path: Path
     assert rec.sleep_hours == 6.0
     assert rec.deep_sleep_pct == 25.0  # (54 + 36) / (180 + 180)
 
+
+def test_zero_stage_nap_and_duplicate_do_not_dilute_or_clobber_staged_sleep(tmp_path: Path) -> None:
+    store = HealthRawStore(tmp_path / "health_raw.db")
+    n_s = int(datetime(2026, 12, 11, 23, 30, tzinfo=TZ).timestamp() * 1000)
+    n_w = int(datetime(2026, 12, 12, 5, 30, tzinfo=TZ).timestamp() * 1000)
+    nap_s = int(datetime(2026, 12, 12, 13, 30, tzinfo=TZ).timestamp() * 1000)
+    nap_w = int(datetime(2026, 12, 12, 14, 30, tzinfo=TZ).timestamp() * 1000)
+
+    store.upsert_sleep_sessions(
+        [
+            SleepSessionRow(
+                device_id="miband11-eeff",
+                start_ts_ms=n_s,
+                wakeup_ts_ms=n_w,
+                into_bed_ts_ms=n_s,
+                wake_date="2026-12-12",
+                is_awake=0,
+                total_min=360,
+                deep_min=90,
+                light_min=200,
+                rem_min=70,
+                awake_min=10,
+                source="nas_ble",
+            ),
+            # Overlapping slightly longer duplicate with all-zero stage columns must NOT clobber real stages
+            SleepSessionRow(
+                device_id="miband11-eeff",
+                start_ts_ms=n_s + 60_000,
+                wakeup_ts_ms=n_w + 60_000,
+                into_bed_ts_ms=None,
+                wake_date="2026-12-12",
+                is_awake=0,
+                total_min=361,
+                deep_min=0,
+                light_min=0,
+                rem_min=0,
+                awake_min=0,
+                source="gadgetbridge_db",
+            ),
+            # Daytime nap with all-zero stage columns must NOT dilute deep_sleep_pct
+            SleepSessionRow(
+                device_id="miband11-eeff",
+                start_ts_ms=nap_s,
+                wakeup_ts_ms=nap_w,
+                into_bed_ts_ms=None,
+                wake_date="2026-12-12",
+                is_awake=0,
+                total_min=60,
+                deep_min=0,
+                light_min=0,
+                rem_min=0,
+                awake_min=0,
+                source="nas_ble",
+            ),
+        ]
+    )
+
+    rec = aggregate_day(store, "2026-12-12", device_id="miband11-eeff", tz=TZ)
+    assert len(rec.sleep_episodes) == 2
+    assert rec.sleep_hours == 7.0
+    assert rec.deep_sleep_pct == 25.0
+    assert [e["kind"] for e in rec.sleep_episodes] == ["main", "nap"]
+
+

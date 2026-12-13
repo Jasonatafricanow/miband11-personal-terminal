@@ -130,10 +130,24 @@ def _episode_end_ms(s: dict[str, Any], dur_min: int | None) -> int:
     return int(s["start_ts_ms"]) + (dur_min or 0) * 60_000
 
 
+def _has_real_stages(s: dict[str, Any]) -> bool:
+    """Return True only when sleep stage minutes are actually populated (non-zero sum)."""
+    total_stages = (
+        int(s.get("deep_min") or 0)
+        + int(s.get("light_min") or 0)
+        + int(s.get("rem_min") or 0)
+    )
+    return s.get("deep_min") is not None and total_stages > 0
+
+
 def _session_richness(s: dict[str, Any], dur_min: int | None) -> tuple[int, int, int]:
-    has_stages = 1 if s.get("deep_min") is not None else 0
-    has_all_stages = 1 if all(s.get(k) is not None for k in ("deep_min", "light_min", "rem_min")) else 0
-    return (has_all_stages, has_stages, dur_min or 0)
+    real_stages = 1 if _has_real_stages(s) else 0
+    has_all_nonzero = (
+        1
+        if real_stages and all(s.get(k) is not None for k in ("deep_min", "light_min", "rem_min"))
+        else 0
+    )
+    return (has_all_nonzero, real_stages, dur_min or 0)
 
 
 def _deduplicate_sleep_sessions(sleeps: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -182,6 +196,10 @@ def _deduplicate_sleep_sessions(sleeps: list[dict[str, Any]]) -> list[dict[str, 
                 winner, loser = dict(cand), existing
             else:
                 winner, loser = dict(existing), cand
+            if not _has_real_stages(winner) and _has_real_stages(loser):
+                for k in ("deep_min", "light_min", "rem_min", "awake_min"):
+                    if loser.get(k) is not None:
+                        winner[k] = loser[k]
             for k in ("wakeup_ts_ms", "into_bed_ts_ms", "total_min", "deep_min", "light_min", "rem_min", "awake_min"):
                 if winner.get(k) is None and loser.get(k) is not None:
                     winner[k] = loser[k]
@@ -201,7 +219,7 @@ def _classify_sleep_kind(
     start_local = datetime.fromtimestamp(int(s["start_ts_ms"]) / 1000.0, tz=timezone.utc).astimezone(tzinfo)
     if dur_min < 180 and (
         (10 <= start_local.hour < 20)
-        or (s.get("deep_min") is None and max_day_dur_min >= 180)
+        or (not _has_real_stages(s) and max_day_dur_min >= 180)
     ):
         return "nap"
     return "main"
@@ -244,18 +262,18 @@ def aggregate_day(
             continue
         has_sleep = True
         total_min += int(dur)
-        if s.get("deep_min") is not None:
+        if _has_real_stages(s):
             has_deep = True
             deep_min += int(s["deep_min"])
-            # Denominator for deep_sleep_pct only counts episodes that actually report stage breakdown
-            # so an unstaged daytime nap does not artificially dilute nighttime deep-sleep percentage.
+            # Denominator for deep_sleep_pct only counts episodes with real stage breakdown
+            # so an unstaged or zero-stage daytime nap never dilutes nighttime deep-sleep percentage.
             staged_total_min += int(dur)
-        if s.get("light_min") is not None:
-            has_light = True
-            light_min += int(s["light_min"])
-        if s.get("rem_min") is not None:
-            has_rem = True
-            rem_min += int(s["rem_min"])
+            if s.get("light_min") is not None:
+                has_light = True
+                light_min += int(s["light_min"])
+            if s.get("rem_min") is not None:
+                has_rem = True
+                rem_min += int(s["rem_min"])
         if s.get("awake_min") is not None:
             has_awake = True
             awake_min += int(s["awake_min"])

@@ -352,7 +352,8 @@ def main(argv: list[str] | None = None) -> int:
                 rpk_queue: asyncio.Queue[tuple] = asyncio.Queue()
 
                 def _on_rpk(ref, payload: bytes) -> None:
-                    loop.call_soon_threadsafe(rpk_queue.put_nowait, (ref, payload))
+                    rx_ts = time.monotonic()
+                    loop.call_soon_threadsafe(rpk_queue.put_nowait, (ref, payload, rx_ts))
 
                 client = XiaomiBleV2Client(
                     mac,
@@ -373,17 +374,39 @@ def main(argv: list[str] | None = None) -> int:
                             log.info("Notified band: %s companion status = CONNECTED", pkg)
                     log.info("Daemon online with %s (battery=%s%%)", mac, bat.level if bat else "?")
 
-                    last_health_ts = 0.0
-                    last_ui_ts = 0.0
-                    last_push_check_ts = time.monotonic() - max(0, args.auto_push_interval - 10)
+                    init_m = time.monotonic()
+                    # Trigger initial health/UI sync immediately even right after host reboot
+                    last_health_ts = init_m - args.health_interval
+                    last_ui_ts = init_m - args.ui_interval
+                    last_push_check_ts = init_m - max(0, args.auto_push_interval - 10)
                     follow_up_push = False
                     coordinator.reset_connection_state()
 
+                    async def _drain_rpk_queue() -> None:
+                        nonlocal last_cal_hash
+                        while not rpk_queue.empty():
+                            ref, payload, rx_ts = rpk_queue.get_nowait()
+                            res = await handle_rpk_command(
+                                client,
+                                store,
+                                config,
+                                coordinator,
+                                ref,
+                                payload,
+                                sync_calendar=args.sync_calendar,
+                                now=time.monotonic(),
+                                rx_ts=rx_ts,
+                            )
+                            if res.get("calendar_invalidated"):
+                                last_cal_hash = ""
+
                     while not client.disconnected_event.is_set():
-                        now_m = time.monotonic()
+                        # 0. Always service queued user/QuickApp commands first so pre-queued manual
+                        # opens are never raced by a subsequent auto-push launch.
+                        await _drain_rpk_queue()
 
                         # 1. Periodic health/sleep/nap pull
-                        if now_m - last_health_ts >= args.health_interval:
+                        if time.monotonic() - last_health_ts >= args.health_interval:
                             try:
                                 raw_files = await client.fetch_activity_files(
                                     raw_bin_dir=config.data_dir / "raw_bin",
@@ -412,7 +435,7 @@ def main(argv: list[str] | None = None) -> int:
                                 last_health_ts = time.monotonic()
 
                         # 2. Optional Calendar widget refresh when summary changes
-                        if args.sync_calendar and (now_m - last_ui_ts >= args.ui_interval):
+                        if args.sync_calendar and (time.monotonic() - last_ui_ts >= args.ui_interval):
                             try:
                                 summary = await asyncio.to_thread(build_band_summary, store, config)
                                 cal_hash = content_hash(summary)
@@ -426,10 +449,14 @@ def main(argv: list[str] | None = None) -> int:
                                 log.warning("Calendar widget refresh error: %s", exc)
                                 last_ui_ts = time.monotonic()
 
+                        # Drain any RPK messages that arrived during health/calendar sync before auto-push
+                        await _drain_rpk_queue()
+
                         # 2b. Change-triggered auto-push via RPK_LAUNCH + autoClose (at most 1 app per check)
-                        due_check = (now_m - last_push_check_ts >= args.auto_push_interval) or follow_up_push
-                        if auto_push_enabled and due_check and not coordinator.has_active_wake(now_m):
-                            last_push_check_ts = now_m
+                        push_now = time.monotonic()
+                        due_check = (push_now - last_push_check_ts >= args.auto_push_interval) or follow_up_push
+                        if auto_push_enabled and due_check and not coordinator.has_active_wake(push_now):
+                            last_push_check_ts = push_now
                             follow_up_push = False
                             try:
                                 _launched, more_pending = await maybe_auto_push_once(
@@ -438,7 +465,6 @@ def main(argv: list[str] | None = None) -> int:
                                     config,
                                     coordinator,
                                     installed_pkgs,
-                                    now=now_m,
                                 )
                                 follow_up_push = more_pending
                             except Exception as exc:
@@ -446,7 +472,7 @@ def main(argv: list[str] | None = None) -> int:
 
                         # 3. Wait briefly for incoming RPK messages or disconnect
                         try:
-                            ref, payload = await asyncio.wait_for(rpk_queue.get(), timeout=2.0)
+                            ref, payload, rx_ts = await asyncio.wait_for(rpk_queue.get(), timeout=2.0)
                             res = await handle_rpk_command(
                                 client,
                                 store,
@@ -456,6 +482,7 @@ def main(argv: list[str] | None = None) -> int:
                                 payload,
                                 sync_calendar=args.sync_calendar,
                                 now=time.monotonic(),
+                                rx_ts=rx_ts,
                             )
                             if res.get("calendar_invalidated"):
                                 last_cal_hash = ""

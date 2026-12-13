@@ -91,7 +91,7 @@ miband11-personal-terminal/
 │   ├── deploy/                   # 宿主机 systemd 用户服务与启动脚本模板（ble-daemon 运行边界）
 │   ├── compose.yaml              # Docker 编排（仅跑 HTTP serve + SMB inbox 兜底导入）
 │   ├── scripts/render_wf_assets.py
-│   └── tests/                    # 29 个单元测试（协议/帧同步/NACK重试/睡眠语义/守护进程状态机/安全边界）
+│   └── tests/                    # 31 个单元测试（协议/帧同步/NACK重试/睡眠语义/守护进程状态机/安全边界）
 ├── band-health-rpk/              # Vela 快应用「个人健康 v0.3.4」（饮食 / 菜谱 / 补剂 / 睡眠）
 ├── band-workbench-rpk/           # Vela 快应用「WorkBench v0.1.7」（待我拍板 / NOW / 高优待办）
 ├── scripts/render_showcase.py    # 1:1 像素级手环 11 展示图渲染脚本
@@ -152,7 +152,7 @@ miband-sync install-rpk path/to/com.jason.healthband.debug.0.3.4.rpk
 
 | 验证层级 | 证据来源 | 覆盖内容 |
 | :--- | :--- | :--- |
-| **自动化单测（29 passed）** | `miband-sync/tests/`（`pytest -q`） | SPPv2 帧拼包/跨片 `0xA5A5` 断帧/伪包头/CRC 错包重同步、序号 `255→0` 回绕、OTA NACK 3 次重传与断连中止、HKDF/AES-CTR、SleepDetails v4/v6（含伪魔数/损坏汇总过滤/幂等重解析）、午睡防稀释 `deepSleepPct` 与多源重叠睡眠去重、Daemon 6s `autoClose` 围栏/交互取消/失败退避/原子写盘、HTTP 非 loopback fail-closed 鉴权、WatchFace V2 二进制编译 |
+| **自动化单测（31 passed）** | `miband-sync/tests/`（`pytest -q`） | SPPv2 帧拼包/跨片 `0xA5A5` 断帧/单字节 `0xA5` 偏移/伪包头/CRC 错包重同步、序号 `255→0` 回绕、OTA 并发 ACK/NACK 3 次重传与断连中止、HKDF/AES-CTR、SleepDetails v4/v6（含伪魔数/损坏与零分期汇总过滤/幂等重解析）、无分期与全零分期午睡防稀释 `deepSleepPct` 与多源重叠睡眠去重、Daemon 6s `autoClose` 围栏（含慢查询时钟/预入队手动打开防误关/交互取消/上游断网保护/失败退避/`fsync` 原子写盘）、HTTP 非 loopback fail-closed 鉴权、WatchFace V2 二进制编译 |
 | **实机硬件验证** | 物理小米手环 11 (`4.100.161`) + 家庭 NAS | BT Classic SPP Ch5 加密握手与常驻重连、真机 `SleepDetails v6` 原始二进制入库与 Webhook 200 推送、免手机 OTA 刷入双 `.rpk` 与 `.face`、变化触发 `RPK_LAUNCH` + `450ms` 自动退回表盘、表盘补剂打卡与 `NOW` 首页置顶（详见 [DEV_LOG.md](DEV_LOG.md)） |
 
 ### 4. 编译 Vela 快应用（`.rpk`）

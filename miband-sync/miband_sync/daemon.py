@@ -1,8 +1,8 @@
 """Change-driven BLE/SPP daemon coordinator and RPK command dispatcher.
 
 Extracted from CLI so state transitions (auto-push diffing, cooldowns, one-shot autoClose
-fencing, interactive-command cancellation, and atomic state persistence) can be tested
-deterministically without physical Bluetooth hardware.
+fencing with arrival-timestamp verification, interactive-command cancellation, and atomic
+state persistence) can be tested deterministically without physical Bluetooth hardware.
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ logger = logging.getLogger("miband_sync.daemon")
 HEALTH_PKG = "com.jason.healthband"
 WORKBENCH_PKG = "com.jason.workbench"
 
-VOLATILE_HASH_KEYS = frozenset({"updatedAt", "autoClose", "actionResult", "updatedSeq"})
+VOLATILE_HASH_KEYS = frozenset({"updatedAt", "autoClose", "actionResult", "updatedSeq", "nutritionOnline"})
 
 
 def content_hash(obj: dict[str, Any]) -> str:
@@ -43,7 +43,7 @@ def content_hash(obj: dict[str, Any]) -> str:
 
 
 class AutoPushStateStore:
-    """Atomic JSON persistence for last synced QuickApp payload hashes."""
+    """Atomic JSON persistence (fsync + os.replace) for last synced QuickApp payload hashes."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
@@ -59,24 +59,32 @@ class AutoPushStateStore:
         return {}
 
     def save(self, hashes: dict[str, str]) -> None:
+        tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.tmp")
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.tmp")
-            tmp.write_text(json.dumps(hashes, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            data = json.dumps(hashes, ensure_ascii=False, indent=2) + "\n"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
             os.replace(tmp, self.path)
         except Exception as exc:
             logger.warning("Failed to persist auto-push state %s: %s", self.path, exc)
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 class AutoPushCoordinator:
     """Race-safe coordinator for change-driven QuickApp wakes and one-shot autoClose replies.
 
     Invariants:
-    - `autoClose=True` is ONLY returned when this daemon initiated `launch_rpk(pkg)` within
-      `auto_close_window_sec` (default 6s) AND no interactive user command arrived in between.
-    - Manual QuickApp opens (no armed window) or interactive commands (`log_dose`, `wb_action`,
-      `wb_decision`) NEVER receive `autoClose=True`, and interactive commands cancel any armed
-      auto-close window immediately.
+    - `autoClose=True` is ONLY returned when this daemon initiated `launch_rpk(pkg)` AND the
+      incoming `get_summary`/`wb_today` arrived AFTER `armed_at` and within `auto_close_window_sec`
+      (default 6s) AND no interactive user command arrived in between.
+    - Manual QuickApp opens (including messages queued before `launch_rpk`) or interactive commands
+      (`log_dose`, `wb_action`, `wb_decision`) NEVER receive `autoClose=True`.
     - Failed `launch_rpk` calls do NOT arm `autoClose` and only apply a short retry backoff
       (`failed_retry_sec`), leaving `last_hashes` unchanged so the next cycle retries cleanly.
     """
@@ -95,14 +103,15 @@ class AutoPushCoordinator:
         self.failed_retry_sec = float(failed_retry_sec)
         self.last_hashes: dict[str, str] = state_store.load()
         self._next_allowed_ts: dict[str, float] = {}
-        self._pending_auto_close: dict[str, float] = {}
+        # Maps pkg -> (armed_at, deadline)
+        self._pending_auto_close: dict[str, tuple[float, float]] = {}
 
     def reset_connection_state(self) -> None:
         """Clear transient per-connection auto-close state on reconnect."""
         self._pending_auto_close.clear()
 
     def prune_expired(self, now: float) -> None:
-        expired = [pkg for pkg, dl in self._pending_auto_close.items() if now > dl]
+        expired = [pkg for pkg, (_armed, dl) in self._pending_auto_close.items() if now > dl]
         for pkg in expired:
             self._pending_auto_close.pop(pkg, None)
 
@@ -116,9 +125,10 @@ class AutoPushCoordinator:
     def needs_push(self, pkg: str, payload_hash: str) -> bool:
         return self.last_hashes.get(pkg) != payload_hash
 
-    def record_launch_started(self, pkg: str, now: float) -> None:
-        self._pending_auto_close[pkg] = now + self.auto_close_window_sec
-        self._next_allowed_ts[pkg] = now + self.cooldown_sec
+    def record_launch_started(self, pkg: str, armed_at: float, finish_at: float | None = None) -> None:
+        base = armed_at if finish_at is None else max(armed_at, finish_at)
+        self._pending_auto_close[pkg] = (armed_at, base + self.auto_close_window_sec)
+        self._next_allowed_ts[pkg] = base + self.cooldown_sec
 
     def record_launch_failed(self, pkg: str, now: float) -> None:
         self._pending_auto_close.pop(pkg, None)
@@ -127,9 +137,21 @@ class AutoPushCoordinator:
     def cancel_auto_close(self, pkg: str) -> None:
         self._pending_auto_close.pop(pkg, None)
 
-    def consume_auto_close(self, pkg: str, now: float) -> bool:
-        dl = self._pending_auto_close.pop(pkg, None)
-        return dl is not None and now <= dl
+    def consume_auto_close(self, pkg: str, now: float, *, rx_ts: float | None = None) -> bool:
+        """Consume one-shot autoClose only if message arrived after launch and before deadline.
+
+        If `rx_ts < armed_at` (a pre-queued manual QuickApp open that arrived before the daemon
+        initiated `launch_rpk`), cancel auto-close and return False so the user's manual session
+        is never closed.
+        """
+        entry = self._pending_auto_close.pop(pkg, None)
+        if entry is None:
+            return False
+        armed_at, dl = entry
+        if rx_ts is not None and rx_ts < armed_at:
+            return False
+        check_ts = now if rx_ts is None else max(now, rx_ts)
+        return check_ts <= dl
 
     def mark_synced(self, pkg: str, payload_hash: str) -> None:
         if self.last_hashes.get(pkg) != payload_hash:
@@ -145,27 +167,31 @@ async def maybe_auto_push_once(
     installed_pkgs: set[str],
     *,
     now: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
     build_health_fn: Callable[[HealthRawStore, Config], dict[str, Any]] = build_band_summary,
     build_wb_fn: Callable[[Config], dict[str, Any]] = build_workbench_summary,
 ) -> tuple[str | None, bool]:
     """Check QuickApp payloads for changes and launch at most one QuickApp for silent sync.
 
-    Returns `(launched_pkg, more_pending)` where `more_pending=True` signals the caller that
-    another QuickApp also had changes queued and should be checked promptly after this wake completes.
+    Always reads fresh timestamps around `launch_rpk` via `clock` (when `now` is not pinned by a
+    test) so slow upstream HTTP builds cannot prematurely expire `auto_close_window_sec`.
     """
-    now_m = time.monotonic() if now is None else now
-    if coordinator.has_active_wake(now_m):
+    check_now = clock() if now is None else now
+    if coordinator.has_active_wake(check_now):
         return None, False
 
     candidates: list[tuple[str, str]] = []
 
-    if HEALTH_PKG in installed_pkgs and coordinator.can_launch(HEALTH_PKG, now_m):
+    if HEALTH_PKG in installed_pkgs and coordinator.can_launch(HEALTH_PKG, check_now):
         h_sum = await asyncio.to_thread(build_health_fn, store, config)
-        h_hash = content_hash(h_sum)
-        if coordinator.needs_push(HEALTH_PKG, h_hash):
-            candidates.append((HEALTH_PKG, h_hash))
+        # Skip auto-push when nutrition-tracker-mcp is transiently unreachable so blank data
+        # never overwrites the wrist cache.
+        if h_sum.get("ok") and h_sum.get("nutritionOnline", True):
+            h_hash = content_hash(h_sum)
+            if coordinator.needs_push(HEALTH_PKG, h_hash):
+                candidates.append((HEALTH_PKG, h_hash))
 
-    if WORKBENCH_PKG in installed_pkgs and coordinator.can_launch(WORKBENCH_PKG, now_m):
+    if WORKBENCH_PKG in installed_pkgs and coordinator.can_launch(WORKBENCH_PKG, check_now):
         wb_sum = await asyncio.to_thread(build_wb_fn, config)
         if wb_sum.get("ok"):
             w_hash = content_hash(wb_sum)
@@ -177,19 +203,21 @@ async def maybe_auto_push_once(
 
     pkg, _ = candidates[0]
     more_pending = len(candidates) > 1
+    armed_at = clock() if now is None else now
     try:
         launched = await client.launch_rpk(pkg)
     except Exception as exc:
         logger.warning("Auto-push launch_rpk(%s) raised: %s", pkg, exc)
-        coordinator.record_launch_failed(pkg, now_m)
+        coordinator.record_launch_failed(pkg, clock() if now is None else now)
         return None, more_pending
 
+    finish_at = clock() if now is None else now
     if launched:
-        coordinator.record_launch_started(pkg, now_m)
+        coordinator.record_launch_started(pkg, armed_at, finish_at)
         logger.info("Auto-push: %s changed -> launched for silent sync", pkg)
         return pkg, more_pending
 
-    coordinator.record_launch_failed(pkg, now_m)
+    coordinator.record_launch_failed(pkg, finish_at)
     logger.warning("Auto-push: %s launch_rpk returned False (retry in %.0fs)", pkg, coordinator.failed_retry_sec)
     return None, more_pending
 
@@ -204,6 +232,7 @@ async def handle_rpk_command(
     *,
     sync_calendar: bool = False,
     now: float | None = None,
+    rx_ts: float | None = None,
     build_health_fn: Callable[[HealthRawStore, Config], dict[str, Any]] = build_band_summary,
     build_wb_fn: Callable[[Config], dict[str, Any]] = build_workbench_summary,
     dose_fn: Callable[..., tuple[int, Any]] = forward_band_dose_action,
@@ -241,7 +270,8 @@ async def handle_rpk_command(
         )
         logger.info("Forwarded band dose check-in %s -> HTTP %s", msg["medication"], status)
         summary = await asyncio.to_thread(build_health_fn, store, config)
-        coordinator.mark_synced(HEALTH_PKG, content_hash(summary))
+        if summary.get("nutritionOnline", True):
+            coordinator.mark_synced(HEALTH_PKG, content_hash(summary))
         if ref:
             await client.reply_rpk_json(ref, summary)
         if sync_calendar:
@@ -252,8 +282,9 @@ async def handle_rpk_command(
 
     if cmd_name == "get_summary":
         summary = await asyncio.to_thread(build_health_fn, store, config)
-        coordinator.mark_synced(HEALTH_PKG, content_hash(summary))
-        if coordinator.consume_auto_close(pkg_id or HEALTH_PKG, now_m):
+        if summary.get("nutritionOnline", True):
+            coordinator.mark_synced(HEALTH_PKG, content_hash(summary))
+        if coordinator.consume_auto_close(pkg_id or HEALTH_PKG, now_m, rx_ts=rx_ts):
             summary = dict(summary, autoClose=True)
             result["auto_closed"] = True
             logger.info("Replying get_summary with autoClose=True")
@@ -265,7 +296,7 @@ async def handle_rpk_command(
         wb = await asyncio.to_thread(build_wb_fn, config)
         if wb.get("ok"):
             coordinator.mark_synced(WORKBENCH_PKG, content_hash(wb))
-        if coordinator.consume_auto_close(pkg_id or WORKBENCH_PKG, now_m):
+        if coordinator.consume_auto_close(pkg_id or WORKBENCH_PKG, now_m, rx_ts=rx_ts):
             wb = dict(wb, autoClose=True)
             result["auto_closed"] = True
             logger.info("Replying wb_today with autoClose=True")

@@ -3,7 +3,8 @@ services:
     build:
       context: .
       args:
-        INSTALL_BLE: "1"
+        # Container runs HTTP `serve` + SMB/Feiniu inbox fallback only; BLE/SPP runs on host systemd.
+        INSTALL_BLE: "0"
     image: miband-sync:local
     container_name: miband-sync
     restart: unless-stopped
@@ -19,8 +20,6 @@ services:
       - .env
     volumes:
       - /opt/personal-apps/data/miband:/data
-      # Phase 2 (uncomment after `sudo apt install -y bluez` on NAS host):
-      # - /var/run/dbus:/var/run/dbus
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8778/health', timeout=3).close()"]
       interval: 30s

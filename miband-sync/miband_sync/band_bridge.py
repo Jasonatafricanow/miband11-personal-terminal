@@ -51,10 +51,15 @@ def build_band_summary(
 ) -> dict[str, Any]:
     """Assemble compact 4-tab payload: diet, recipes, supplements, sleep."""
     base = (nutrition_base_url or _nutrition_base_url(config)).rstrip("/")
-    snap = _get_json(f"{base}/api/snapshot") or {}
-    hh = _get_json(f"{base}/api/household") or {}
-    kitchen = _get_json(f"{base}/api/household?view=kitchen") or {}
-    meds = _get_json(f"{base}/api/household?view=meds") or {}
+    snap_raw = _get_json(f"{base}/api/snapshot")
+    hh_raw = _get_json(f"{base}/api/household")
+    kitchen_raw = _get_json(f"{base}/api/household?view=kitchen")
+    meds_raw = _get_json(f"{base}/api/household?view=meds")
+    nutrition_online = snap_raw is not None or hh_raw is not None
+    snap = snap_raw or {}
+    hh = hh_raw or {}
+    kitchen = kitchen_raw or {}
+    meds = meds_raw or {}
 
     owner_member: dict[str, Any] = {}
     for m in hh.get("members") or []:
@@ -248,6 +253,7 @@ def build_band_summary(
 
     return {
         "ok": True,
+        "nutritionOnline": nutrition_online,
         "updatedAt": now_local.strftime("%H:%M"),
         "memberId": config.nutrition_member_id,
         "diet": diet,

@@ -233,6 +233,11 @@ class DecodedV2Frame:
 MAX_V2_PAYLOAD_LEN = 0xFC00  # Negotiated KEY_MAX_PACKET_SIZE (64512 bytes)
 
 
+VALID_V2_PACKET_TYPES = frozenset(
+    {PACKET_TYPE_NACK, PACKET_TYPE_ACK, PACKET_TYPE_SESSION_CONFIG, PACKET_TYPE_DATA}
+)
+
+
 class V2StreamDecoder:
     """Reassembles SPP/BLE notification chunks into validated XiaomiSppPacketV2 frames."""
 
@@ -259,11 +264,15 @@ class V2StreamDecoder:
             if len(self._buf) < 8:
                 break
             pkt_type = self._buf[2] & 0x0F
+            if pkt_type not in VALID_V2_PACKET_TYPES:
+                logger.warning("V2 invalid packet_type=%d (raw=0x%02x); resyncing by 1 byte", pkt_type, self._buf[2])
+                del self._buf[:1]
+                continue
             seq = self._buf[3]
             plen, given_crc = struct.unpack_from("<HH", self._buf, 4)
             if plen > MAX_V2_PAYLOAD_LEN:
-                logger.warning("V2 invalid payload len=%d (>%d); resyncing past false preamble", plen, MAX_V2_PAYLOAD_LEN)
-                del self._buf[:2]
+                logger.warning("V2 invalid payload len=%d (>%d); resyncing by 1 byte", plen, MAX_V2_PAYLOAD_LEN)
+                del self._buf[:1]
                 continue
             total = 8 + plen
             if len(self._buf) < total:
@@ -271,8 +280,8 @@ class V2StreamDecoder:
             payload = bytes(self._buf[8:total])
             calc_crc = crc16_arc(payload)
             if calc_crc != given_crc:
-                logger.warning("V2 CRC mismatch: given=0x%04x calc=0x%04x; resyncing", given_crc, calc_crc)
-                del self._buf[:2]
+                logger.warning("V2 CRC mismatch: given=0x%04x calc=0x%04x; resyncing by 1 byte", given_crc, calc_crc)
+                del self._buf[:1]
                 continue
             del self._buf[:total]
             if pkt_type == PACKET_TYPE_DATA and len(payload) >= 2:
@@ -424,6 +433,7 @@ class LinuxLeAttTransport:
         self._sock: socket.socket | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._on_notify: Callable[[Any, bytearray], None] | None = None
+        self._on_close: Callable[[], None] | None = None
         self._mtu_ev = asyncio.Event()
         self._write_rsp_ev = asyncio.Event()
         self._send_lock = asyncio.Lock()
@@ -533,6 +543,12 @@ class LinuxLeAttTransport:
             pass
         except OSError as exc:
             logger.debug("LE ATT socket closed: %s", exc)
+        finally:
+            if self._on_close:
+                try:
+                    self._on_close()
+                except Exception:
+                    pass
 
     async def disconnect(self) -> None:
         if self._reader_task is not None:
@@ -566,6 +582,7 @@ class LinuxSppRfcommTransport:
         self._sock: socket.socket | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._on_notify: Callable[[Any, bytearray], None] | None = None
+        self._on_close: Callable[[], None] | None = None
         self._on_close: Callable[[], None] | None = None
         self._send_lock = asyncio.Lock()
         self._pending_v2_bytes = b""
@@ -670,7 +687,7 @@ class XiaomiBleV2Client:
         adapter: str = "hci0",
         transport: str = "spp",
         rfcomm_channel: int = MIBAND11_SPP_RFCOMM_CHANNEL,
-        phone_name: str = "NAS-homenas",
+        phone_name: str = "NAS-MiBandSync",
         on_rpk_message: Callable[[RpkAppRef | None, bytes], None] | None = None,
         auto_accept_rpk: bool = False,
     ) -> None:
@@ -714,6 +731,8 @@ class XiaomiBleV2Client:
         self._upload_ack: tuple[int, int, int] = (-1, 0, 2048)
         self._last_ack_seq: int = -1
         self._last_nack_seq: int = -1
+        self._acked_seqs: set[int] = set()
+        self._nacked_seqs: set[int] = set()
         self._ack_ev = asyncio.Event()
         self._nack_ev = asyncio.Event()
         self._nack_count: int = 0
@@ -787,10 +806,12 @@ class XiaomiBleV2Client:
             elif frame.packet_type == PACKET_TYPE_ACK:
                 logger.info("V2 ACK seq=%d", frame.seq)
                 self._last_ack_seq = frame.seq
+                self._acked_seqs.add(frame.seq)
                 self._ack_ev.set()
             elif frame.packet_type == PACKET_TYPE_NACK:
                 self._nack_count += 1
                 self._last_nack_seq = frame.seq
+                self._nacked_seqs.add(frame.seq)
                 self._nack_ev.set()
                 logger.warning("V2 NACK seq=%d (total_nacks=%d)", frame.seq, self._nack_count)
             elif frame.packet_type == PACKET_TYPE_DATA:
@@ -961,10 +982,17 @@ class XiaomiBleV2Client:
             logger.info("Found %s (%s), connecting over pure BLE ATT...", dev.address, dev.name)
 
             if os.name == "posix" and hasattr(socket, "AF_BLUETOOTH"):
-                self._client = LinuxLeAttTransport(self.address)
+                le_transport = LinuxLeAttTransport(self.address)
+                le_transport._on_close = self._disconnected_ev.set  # type: ignore[attr-defined]
+                self._client = le_transport
                 await self._client.connect(timeout=min(15.0, timeout))
             else:
-                self._client = BleakClient(dev, adapter=self.adapter, timeout=min(15.0, timeout))
+                self._client = BleakClient(
+                    dev,
+                    adapter=self.adapter,
+                    timeout=min(15.0, timeout),
+                    disconnected_callback=lambda _c: self._disconnected_ev.set(),
+                )
                 await self._client.connect()
 
         await self._client.start_notify(UUID_CHAR_V2_5E, self._on_notify)
@@ -1093,7 +1121,29 @@ class XiaomiBleV2Client:
             encode_data_upload_request(upload_type, md5_bytes, len(raw_bytes)),
             encrypted=True,
         )
-        await asyncio.wait_for(self._upload_ack_ev.wait(), timeout=10.0)
+        ack_req_task = asyncio.create_task(self._upload_ack_ev.wait())
+        disc_req_task = asyncio.create_task(self._disconnected_ev.wait())
+        try:
+            done_req, pending_req = await asyncio.wait(
+                {ack_req_task, disc_req_task},
+                timeout=10.0,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for t in pending_req:
+                t.cancel()
+            if pending_req:
+                await asyncio.gather(*pending_req, return_exceptions=True)
+            if disc_req_task in done_req:
+                raise RuntimeError("Link disconnected while waiting for data upload ACK")
+            if ack_req_task not in done_req:
+                raise asyncio.TimeoutError("Timed out waiting for data upload ACK")
+        finally:
+            rem_req = [t for t in (ack_req_task, disc_req_task) if not t.done()]
+            for t in rem_req:
+                t.cancel()
+            if rem_req:
+                await asyncio.gather(*rem_req, return_exceptions=True)
+
         errno_val, resume_pos, chunk_size = self._upload_ack
         if errno_val != 0:
             raise RuntimeError(f"Band rejected data upload: errno={errno_val}")
@@ -1118,12 +1168,31 @@ class XiaomiBleV2Client:
                     raise RuntimeError(f"Link disconnected during upload part {part_num}/{total_parts}")
                 seq = self._next_seq()
                 frame = encode_data_frame(seq, CHANNEL_DATA, chunk, encrypted=False)
+                self._acked_seqs.discard(seq)
+                self._nacked_seqs.discard(seq)
                 self._ack_ev.clear()
                 self._nack_ev.clear()
                 await self._write_raw(frame)
 
                 deadline = loop.time() + min(10.0, timeout)
                 while True:
+                    if self._disconnected_ev.is_set():
+                        raise RuntimeError(f"Link disconnected waiting ACK for upload part {part_num}/{total_parts}")
+                    if seq in self._acked_seqs:
+                        self._acked_seqs.discard(seq)
+                        ack_ok = True
+                        break
+                    if seq in self._nacked_seqs:
+                        self._nacked_seqs.discard(seq)
+                        logger.warning(
+                            "Upload part %d/%d NACKed (seq=%d, attempt %d/%d); retransmitting",
+                            part_num,
+                            total_parts,
+                            seq,
+                            attempt,
+                            max_attempts,
+                        )
+                        break
                     remaining = deadline - loop.time()
                     if remaining <= 0:
                         logger.warning(
@@ -1147,6 +1216,8 @@ class XiaomiBleV2Client:
                         )
                         for t in pending:
                             t.cancel()
+                        if pending:
+                            await asyncio.gather(*pending, return_exceptions=True)
                         if not done:
                             logger.warning(
                                 "Timed out waiting ACK on upload part %d/%d (seq=%d, attempt %d/%d)",
@@ -1161,25 +1232,14 @@ class XiaomiBleV2Client:
                             raise RuntimeError(f"Link disconnected waiting ACK for upload part {part_num}/{total_parts}")
                         if ack_task in done:
                             self._ack_ev.clear()
-                            if self._last_ack_seq == seq:
-                                ack_ok = True
-                                break
                         if nack_task in done:
                             self._nack_ev.clear()
-                            if self._last_nack_seq == seq:
-                                logger.warning(
-                                    "Upload part %d/%d NACKed (seq=%d, attempt %d/%d); retransmitting",
-                                    part_num,
-                                    total_parts,
-                                    seq,
-                                    attempt,
-                                    max_attempts,
-                                )
-                                break
                     finally:
-                        for t in (ack_task, nack_task, disc_task):
-                            if not t.done():
-                                t.cancel()
+                        rem = [t for t in (ack_task, nack_task, disc_task) if not t.done()]
+                        for t in rem:
+                            t.cancel()
+                        if rem:
+                            await asyncio.gather(*rem, return_exceptions=True)
                 if ack_ok:
                     break
             if not ack_ok:

@@ -191,6 +191,11 @@ def test_sleep_details_v6_ignores_false_magic_corrupt_summary_and_is_idempotent(
     # Corrupt summary packet whose stages exceed total_min by >30 -> must be rejected
     corrupt_summary = bytes([0x17]) + struct.pack(">HHHHH", 100, 0, 200, 200, 200) + b"\x16\x00"
     body += _pkt(wake + 60, 16, corrupt_summary)
+    # Zero-stage larger summary packet & bogus wake_dur=60000 packet -> must NOT overwrite valid staged summary
+    zero_stage_summary = bytes([0x17]) + struct.pack(">HHHHH", 300, 10, 0, 0, 0) + b"\x16\x00"
+    body += _pkt(wake + 120, 16, zero_stage_summary)
+    bogus_wake_summary = bytes([0x17]) + struct.pack(">HHHHH", 260, 60000, 150, 60, 50) + b"\x16\x00"
+    body += _pkt(wake + 180, 16, bogus_wake_summary)
 
     data = _wrap_crc(bytes(body))
     fid = ActivityFileId.from_bytes(fid_bytes)

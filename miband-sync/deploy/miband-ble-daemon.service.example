@@ -1,11 +1,17 @@
+# Host systemd USER unit (`~/.config/systemd/user/miband-ble-daemon.service`).
+# Enable & start:
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now miband-ble-daemon.service
+# Optional for start-on-boot without interactive login:
+#   sudo loginctl enable-linger "$USER"
+
 [Unit]
 Description=Mi Band 11 Direct BT Classic SPP Health Sync & RPK Bridge
-After=bluetooth.target network-online.target
 
 [Service]
 Type=simple
 WorkingDirectory=/opt/personal-apps/miband-sync
-ExecStart=/opt/personal-apps/miband-sync/deploy/run-daemon.sh
+ExecStart=/opt/personal-apps/miband-sync/run-daemon.sh
 Restart=always
 RestartSec=5
 StandardOutput=append:/opt/personal-apps/data/miband/daemon.log

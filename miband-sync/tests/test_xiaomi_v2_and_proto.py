@@ -109,7 +109,7 @@ def test_protobuf_auth_system_calendar_rpk_codecs() -> None:
     assert decode_auth_device_verify(dv_msg) == (dev_nonce, dev_hmac)
 
     # CompanionDevice proto2 explicitly serializes unknown1=0
-    comp = encode_companion_device("NAS-homenas")
+    comp = encode_companion_device("NAS-MiBandSync")
     assert comp.startswith(b"\x08\x00")
 
     # Auth step 2
@@ -194,6 +194,16 @@ def test_v2_stream_decoder_split_preamble_corrupt_crc_and_false_len() -> None:
     frames3 = dec.feed(bytes(corrupt) + good)
     assert len(frames3) == 1 and frames3[0].seq == 42
 
+    # 4. Single stray 0xA5 immediately before valid ACK frames (seq=0 and seq=2) must resync by 1 byte
+    frames4 = dec.feed(b"\xa5" + encode_ack_frame(seq=0))
+    assert len(frames4) == 1 and frames4[0].packet_type == PACKET_TYPE_ACK and frames4[0].seq == 0
+    frames5 = dec.feed(b"\xa5" + encode_ack_frame(seq=2) + b"\x00\x00")
+    assert len(frames5) == 1 and frames5[0].packet_type == PACKET_TYPE_ACK and frames5[0].seq == 2
+    # 5. Single stray 0xA5 before a valid DATA frame whose shifted plen exceeds 64512
+    big_data = encode_data_frame(seq=1, channel=CHANNEL_PROTOBUF, payload=b"\xaa" * 253, encrypted=False)
+    frames6 = dec.feed(b"\xa5" + big_data)
+    assert len(frames6) == 1 and frames6[0].packet_type == PACKET_TYPE_DATA and frames6[0].seq == 1
+
 
 def test_v2_client_seq_wraparound_and_upload_nack_retry() -> None:
     import asyncio
@@ -236,10 +246,10 @@ def test_v2_client_seq_wraparound_and_upload_nack_retry() -> None:
                     nack = encode_v2_frame(PACKET_TYPE_NACK, f.seq, b"")
                     client._on_notify(0, bytearray(nack))
                 else:
-                    # Send stale ACK first, then matching ACK for current seq (0)
-                    stale = encode_ack_frame((f.seq - 1) & 0xFF)
+                    # Send matching ACK FIRST followed immediately by an unrelated ACK in the same read
                     ok = encode_ack_frame(f.seq)
-                    client._on_notify(0, bytearray(stale + ok))
+                    other = encode_ack_frame((f.seq - 1) & 0xFF)
+                    client._on_notify(0, bytearray(ok + other))
 
         client._write_raw = _fake_write  # type: ignore[method-assign]
         client._keys = derive_session_keys(b"\x11" * 16, b"\x02" * 16, b"\x03" * 16)

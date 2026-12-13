@@ -241,3 +241,81 @@ def test_failed_launch_uses_short_backoff_and_corrupt_state_recovers(tmp_path: P
         assert launched2 == HEALTH_PKG
 
     asyncio.run(_run())
+
+
+def test_slow_builder_clock_prequeued_manual_open_and_nutrition_outage(tmp_path: Path) -> None:
+    async def _run() -> None:
+        cfg = _make_config(tmp_path)
+        store = HealthRawStore(tmp_path / "health_raw.db")
+        coord = AutoPushCoordinator(
+            AutoPushStateStore(tmp_path / "state.json"), cooldown_sec=180.0, auto_close_window_sec=6.0
+        )
+        client = FakeBandClient()
+
+        # 1. Transient nutrition-tracker outage (nutritionOnline=False) must NOT trigger auto-push
+        outage_payload = {"ok": True, "nutritionOnline": False, "diet": {}, "supplements": []}
+        launched_outage, _ = await maybe_auto_push_once(
+            client, store, cfg, coord, {HEALTH_PKG}, now=50.0, build_health_fn=lambda _s, _c: outage_payload
+        )
+        assert launched_outage is None
+        assert client.launched == []
+
+        # 2. Slow HTTP builder advancing monotonic clock by 10s must NOT pre-expire 6s auto_close window
+        t_cur = [100.0]
+
+        def _clock() -> float:
+            return t_cur[0]
+
+        def _slow_health(_s: HealthRawStore, _c: Config) -> dict[str, Any]:
+            t_cur[0] += 10.0  # Simulate 10s HTTP latency during build_band_summary
+            return {"ok": True, "nutritionOnline": True, "diet": {"remKcal": 1400}}
+
+        launched, _ = await maybe_auto_push_once(
+            client, store, cfg, coord, {HEALTH_PKG}, clock=_clock, build_health_fn=_slow_health
+        )
+        assert launched == HEALTH_PKG
+        # armed_at == 110.0, deadline == 116.0
+        # 2a. Pre-queued manual open with rx_ts=108.0 (< armed_at=110.0) must NOT autoClose!
+        ref_h = RpkAppRef(HEALTH_PKG, b"\x01")
+        res_pre = await handle_rpk_command(
+            client,
+            store,
+            cfg,
+            coord,
+            ref_h,
+            json.dumps({"cmd": "get_summary"}).encode(),
+            now=111.0,
+            rx_ts=108.0,
+            build_health_fn=lambda _s, _c: {"ok": True, "nutritionOnline": True, "diet": {"remKcal": 1400}},
+        )
+        assert res_pre["auto_closed"] is False
+        assert "autoClose" not in client.replies[-1][1]
+
+        # 2b. Fresh wake at t=300 (slow build -> armed at 310, reply arrives at rx_ts=311.5) MUST autoClose!
+        t_cur[0] = 300.0
+        launched2, _ = await maybe_auto_push_once(
+            client,
+            store,
+            cfg,
+            coord,
+            {HEALTH_PKG},
+            clock=_clock,
+            build_health_fn=lambda _s, _c: (t_cur.__setitem__(0, t_cur[0] + 10.0) or {"ok": True, "nutritionOnline": True, "diet": {"remKcal": 1300}}),
+        )
+        assert launched2 == HEALTH_PKG
+        res_ok = await handle_rpk_command(
+            client,
+            store,
+            cfg,
+            coord,
+            ref_h,
+            json.dumps({"cmd": "get_summary"}).encode(),
+            now=312.0,
+            rx_ts=311.5,
+            build_health_fn=lambda _s, _c: {"ok": True, "nutritionOnline": True, "diet": {"remKcal": 1300}},
+        )
+        assert res_ok["auto_closed"] is True
+        assert client.replies[-1][1].get("autoClose") is True
+
+    asyncio.run(_run())
+
