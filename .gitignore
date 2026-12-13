@@ -1,0 +1,44 @@
+# Secrets & personal credentials (NEVER commit!)
+.env
+.env.*
+!.env.example
+*authkey*
+*secret*
+*.pem
+*.key
+*.jks
+wrist_decisions.json
+auto_push_state.json
+
+# Runtime databases & raw captures
+*.db
+*.sqlite
+*.sqlite3
+*.bin
+*.log
+data/
+raw_bin/
+
+# Build & binary artifacts
+*.apk
+*.rpk
+*.face
+*.zip
+node_modules/
+dist/
+build/
+.temp_*/
+
+# Python caches & virtualenvs
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+*.egg-info/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

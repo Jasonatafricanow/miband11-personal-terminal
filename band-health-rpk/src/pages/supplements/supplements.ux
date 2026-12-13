@@ -1,0 +1,85 @@
+<template>
+  <div class="page">
+    <scroll class="scroller" scroll-y="true">
+      <div class="nav-back" onclick="goBack">
+        <text class="nav-back-txt">‹ 补剂</text>
+      </div>
+
+      <text class="hint">点整张卡片即可打卡</text>
+      <text class="toast" if="{{ toast }}">{{ toast }}</text>
+
+      <div
+        class="supp-card {{ $item.taken ? 'supp-done' : 'supp-todo' }}"
+        for="{{ data.supplements }}"
+        onclick="onTap($idx)"
+      >
+        <div class="row-top">
+          <text class="supp-name">{{ $item.name }}</text>
+          <text class="badge {{ $item.taken ? 'b-done' : 'b-todo' }}">{{ $item.taken ? '✓' : '○' }}</text>
+        </div>
+        <text class="supp-sub">{{ $item.dose }} · {{ $item.timing }}</text>
+      </div>
+
+      <text class="empty" if="{{ !data.supplements || data.supplements.length === 0 }}">暂无补剂</text>
+    </scroll>
+  </div>
+</template>
+
+<script>
+import router from "@system.router";
+import { DEFAULT_DATA, initStore, subscribe, toggleSupplement } from "../../common/store";
+
+export default {
+  private: { data: DEFAULT_DATA, toast: "", unsub: null },
+  onInit() {
+    initStore();
+    this.unsub = subscribe((state, _status, toast) => {
+      this.data = state;
+      if (toast) {
+        this.toast = toast;
+        setTimeout(() => { this.toast = ""; }, 2000);
+      }
+    });
+  },
+  onDestroy() {
+    if (this.unsub) this.unsub();
+  },
+  goBack() {
+    router.back();
+  },
+  onTap(idx) {
+    toggleSupplement(idx);
+  }
+};
+</script>
+
+<style>
+.page { width: 212px; height: 520px; background-color: #000000; }
+.scroller { width: 212px; height: 520px; flex-direction: column; align-items: center; padding: 48px 10px 68px 10px; }
+
+.nav-back {
+  width: 192px; height: 54px; border-radius: 27px;
+  background-color: #18181b; justify-content: center; align-items: center;
+  margin-bottom: 10px;
+}
+.nav-back-txt { color: #ffffff; font-size: 25px; font-weight: bold; }
+
+.hint { color: #9ca3af; font-size: 19px; margin-bottom: 10px; }
+.toast { color: #4ade80; font-size: 20px; font-weight: bold; margin-bottom: 10px; }
+
+.supp-card {
+  width: 192px; min-height: 96px; border-radius: 24px;
+  padding: 14px 16px; margin-bottom: 12px;
+  flex-direction: column; justify-content: center;
+}
+.supp-todo { background-color: #271b0c; }
+.supp-done { background-color: #11291b; }
+
+.row-top { flex-direction: row; justify-content: space-between; align-items: center; }
+.supp-name { color: #ffffff; font-size: 24px; font-weight: bold; }
+.badge { font-size: 26px; font-weight: bold; }
+.b-done { color: #4ade80; }
+.b-todo { color: #fbbf24; }
+.supp-sub { color: #cbd5e1; font-size: 19px; margin-top: 6px; }
+.empty { color: #9ca3af; font-size: 20px; }
+</style>

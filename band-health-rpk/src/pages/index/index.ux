@@ -1,0 +1,249 @@
+<template>
+  <div class="page">
+    <scroll class="scroller" scroll-y="true">
+      <div class="top-header">
+        <text class="app-title">个人健康</text>
+        <text class="app-sub">{{ connStatus }} · {{ data.updatedAt }}</text>
+      </div>
+
+      <!-- 1. 饮食大卡片 -->
+      <div class="menu-card card-diet" onclick="openPage('pages/diet')">
+        <div class="card-top">
+          <text class="card-name">饮食</text>
+          <text class="card-tag c-green">{{ data.diet.carb }}日</text>
+        </div>
+        <div class="kpi-row">
+          <text class="kpi-big">{{ data.diet.remKcal !== null ? data.diet.remKcal : '--' }}</text>
+          <text class="kpi-unit">余 kcal</text>
+        </div>
+      </div>
+
+      <!-- 2. 补剂大卡片 -->
+      <div class="menu-card card-supp" onclick="openPage('pages/supplements')">
+        <div class="card-top">
+          <text class="card-name">补剂</text>
+          <text class="card-tag c-amber">点进打卡</text>
+        </div>
+        <div class="kpi-row">
+          <text class="kpi-big">{{ suppDone }}/{{ suppTotal }}</text>
+          <text class="kpi-unit">今日已服</text>
+        </div>
+      </div>
+
+      <!-- 3. 睡眠大卡片 -->
+      <div class="menu-card card-sleep" onclick="openPage('pages/sleep')">
+        <div class="card-top">
+          <text class="card-name">睡眠</text>
+          <text class="card-tag c-purple">{{ data.sleep.rhr ? '静息 ' + data.sleep.rhr : (data.sleep.date || '--') }}</text>
+        </div>
+        <div class="kpi-row">
+          <text class="kpi-big">{{ data.sleep.hours !== null ? data.sleep.hours : '--' }}</text>
+          <text class="kpi-unit">小时</text>
+        </div>
+      </div>
+
+      <!-- 4. 菜谱大卡片 -->
+      <div class="menu-card card-recipe" onclick="openPage('pages/recipes')">
+        <div class="card-top">
+          <text class="card-name">菜谱</text>
+          <text class="card-tag c-blue">{{ recipeCount }} 道</text>
+        </div>
+        <text class="card-preview">{{ topRecipeName }}</text>
+      </div>
+
+      <!-- 底部大同步按钮 -->
+      <div class="btn-big" onclick="onSync">
+        <text class="btn-big-txt">同步 NAS</text>
+      </div>
+      <text class="toast" if="{{ toast }}">{{ toast }}</text>
+    </scroll>
+  </div>
+</template>
+
+<script>
+import router from "@system.router";
+import { DEFAULT_DATA, initStore, subscribe, requestSync } from "../../common/store";
+
+export default {
+  private: {
+    data: DEFAULT_DATA,
+    connStatus: "离线",
+    toast: "",
+    suppDone: 0,
+    suppTotal: 0,
+    recipeCount: 0,
+    topRecipeName: "查看菜谱库",
+    unsub: null
+  },
+
+  onInit() {
+    initStore();
+    this.unsub = subscribe((state, status, toast) => {
+      this.data = state;
+      this.connStatus = status;
+      this.recompute(state);
+      if (toast) this.showToast(toast);
+    });
+  },
+
+  onShow() {
+    if (this.connStatus === "在线") {
+      requestSync();
+    }
+  },
+
+  onDestroy() {
+    if (this.unsub) this.unsub();
+  },
+
+  recompute(s) {
+    const supps = (s && s.supplements) || [];
+    this.suppTotal = supps.length;
+    let done = 0;
+    for (let i = 0; i < supps.length; i++) {
+      if (supps[i].taken) done++;
+    }
+    this.suppDone = done;
+    const cb = (s && s.recipes && s.recipes.cookbook) || [];
+    this.recipeCount = cb.length;
+    this.topRecipeName = cb.length > 0 ? cb[0].name : "暂无菜谱";
+  },
+
+  showToast(msg) {
+    this.toast = msg;
+    setTimeout(() => {
+      this.toast = "";
+    }, 2200);
+  },
+
+  openPage(uri) {
+    router.push({ uri });
+  },
+
+  onSync() {
+    requestSync();
+  }
+};
+</script>
+
+<style>
+.page {
+  width: 212px;
+  height: 520px;
+  background-color: #000000;
+  flex-direction: column;
+}
+
+.scroller {
+  width: 212px;
+  height: 520px;
+  flex-direction: column;
+  align-items: center;
+  padding: 50px 10px 68px 10px;
+}
+
+.top-header {
+  width: 192px;
+  flex-direction: column;
+  align-items: center;
+  margin-bottom: 16px;
+}
+
+.app-title {
+  color: #ffffff;
+  font-size: 28px;
+  font-weight: bold;
+}
+
+.app-sub {
+  color: #94a3b8;
+  font-size: 20px;
+  margin-top: 4px;
+}
+
+.menu-card {
+  width: 192px;
+  min-height: 102px;
+  border-radius: 26px;
+  padding: 14px 16px;
+  margin-bottom: 12px;
+  flex-direction: column;
+  justify-content: space-between;
+}
+
+.card-diet { background-color: #0f2419; }
+.card-supp { background-color: #271b0c; }
+.card-sleep { background-color: #1e1430; }
+.card-recipe { background-color: #102038; }
+
+.card-top {
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.card-name {
+  color: #ffffff;
+  font-size: 26px;
+  font-weight: bold;
+}
+
+.card-tag {
+  font-size: 19px;
+}
+
+.c-green { color: #4ade80; }
+.c-amber { color: #fbbf24; }
+.c-purple { color: #c084fc; }
+.c-blue { color: #60a5fa; }
+
+.kpi-row {
+  flex-direction: row;
+  align-items: flex-end;
+  margin-top: 8px;
+}
+
+.kpi-big {
+  color: #ffffff;
+  font-size: 38px;
+  font-weight: bold;
+}
+
+.kpi-unit {
+  color: #cbd5e1;
+  font-size: 18px;
+  margin-left: 6px;
+  margin-bottom: 5px;
+}
+
+.card-preview {
+  color: #cbd5e1;
+  font-size: 21px;
+  margin-top: 10px;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+
+.btn-big {
+  width: 192px;
+  height: 70px;
+  border-radius: 35px;
+  background-color: #2563eb;
+  justify-content: center;
+  align-items: center;
+  margin-top: 6px;
+}
+
+.btn-big-txt {
+  color: #ffffff;
+  font-size: 24px;
+  font-weight: bold;
+}
+
+.toast {
+  color: #86efac;
+  font-size: 20px;
+  margin-top: 10px;
+  text-align: center;
+}
+</style>

@@ -1,0 +1,755 @@
+"""Xiaomi MiWear Activity File Fetcher & Binary Parsers (Sleep, Naps, Daily Summary, Daily Details).
+
+Byte-exact Python port of Gadgetbridge 2026.11.1:
+- XiaomiActivityFileId (7-byte descriptor)
+- XiaomiActivityFileFetcher (chunk reassembly + CRC-32 validation)
+- SleepDetailsParser (v1..v5, captures main sleep + daytime naps + sleep stages)
+- SleepStagesParser (v2)
+- DailySummaryParser (v2..v5, Mi Band 10/11 v5 32-slot bitmap)
+- DailyDetailsParser + XiaomiComplexActivityParser (v1..v4 minute-by-minute HR/SpO2/stress/steps)
+"""
+
+from __future__ import annotations
+
+import logging
+import struct
+import zlib
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from .raw_store import (
+    ActivityMinuteRow,
+    DailySummaryRow,
+    HealthRawStore,
+    SleepSessionRow,
+    SleepStageRow,
+)
+
+logger = logging.getLogger(__name__)
+
+TYPE_ACTIVITY = 0
+TYPE_SPORTS = 1
+
+SUBTYPE_ACTIVITY_DAILY = 0x00
+SUBTYPE_ACTIVITY_SLEEP_STAGES = 0x03
+SUBTYPE_ACTIVITY_MANUAL_SAMPLES = 0x06
+SUBTYPE_ACTIVITY_SLEEP = 0x08
+
+DETAIL_DETAILS = 0x00
+DETAIL_SUMMARY = 0x01
+DETAIL_GPS_TRACK = 0x02
+
+SLEEP_STAGE_NAMES = {
+    0: "NOT_SLEEP",
+    1: "UNKNOWN",
+    2: "DEEP",
+    3: "LIGHT",
+    4: "REM",
+    5: "AWAKE",
+}
+
+
+def _decode_sleep_details_stage(raw_stage: int) -> int:
+    return {
+        0: 5,  # AWAKE
+        1: 3,  # LIGHT_SLEEP
+        2: 2,  # DEEP_SLEEP
+        3: 4,  # REM_SLEEP
+        4: 0,  # NOT_SLEEP
+    }.get(raw_stage, 1)
+
+
+def _valid_bit(header: bytes, idx: int) -> bool:
+    byte_idx = idx // 8
+    if byte_idx >= len(header):
+        return False
+    return (header[byte_idx] & (1 << (7 - (idx % 8)))) != 0
+
+
+@dataclass(frozen=True)
+class ActivityFileId:
+    raw: bytes
+    ts_sec: int
+    tz_qtr: int
+    version: int
+    file_type: int
+    subtype: int
+    detail_type: int
+
+    @classmethod
+    def from_bytes(cls, raw: bytes) -> ActivityFileId:
+        if len(raw) < 7:
+            raise ValueError(f"ActivityFileId requires 7 bytes, got {len(raw)}")
+        ts_sec, tz_qtr, version, flags = struct.unpack_from("<IbBB", raw, 0)
+        file_type = (flags >> 7) & 1
+        subtype = (flags & 0x7F) >> 2
+        detail_type = flags & 0x03
+        return cls(
+            raw=bytes(raw[:7]),
+            ts_sec=ts_sec,
+            tz_qtr=tz_qtr,
+            version=version,
+            file_type=file_type,
+            subtype=subtype,
+            detail_type=detail_type,
+        )
+
+    @property
+    def is_valid(self) -> bool:
+        return not (self.ts_sec == 0 and self.version == 0)
+
+    @property
+    def label(self) -> str:
+        tname = "ACTIVITY" if self.file_type == TYPE_ACTIVITY else "SPORTS"
+        sname = {
+            (TYPE_ACTIVITY, SUBTYPE_ACTIVITY_DAILY): "DAILY",
+            (TYPE_ACTIVITY, SUBTYPE_ACTIVITY_SLEEP_STAGES): "SLEEP_STAGES",
+            (TYPE_ACTIVITY, SUBTYPE_ACTIVITY_MANUAL_SAMPLES): "MANUAL",
+            (TYPE_ACTIVITY, SUBTYPE_ACTIVITY_SLEEP): "SLEEP",
+        }.get((self.file_type, self.subtype), f"0x{self.subtype:02X}")
+        dname = {
+            DETAIL_DETAILS: "DETAILS",
+            DETAIL_SUMMARY: "SUMMARY",
+            DETAIL_GPS_TRACK: "GPS",
+        }.get(self.detail_type, f"0x{self.detail_type:02X}")
+        dt = datetime.fromtimestamp(self.ts_sec, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return f"{dt} {tname}/{sname}/{dname} v{self.version}"
+
+    @property
+    def filename(self) -> str:
+        dt = datetime.fromtimestamp(self.ts_sec, tz=timezone.utc).strftime("%Y%m%dT%H%M%S")
+        return f"{dt}_{self.file_type:02X}_{self.subtype:02X}_{self.detail_type:02X}_v{self.version}.bin"
+
+
+class ActivityChunkAssembler:
+    """Reassembles channel-5 activity chunks and validates trailing CRC-32."""
+
+    def __init__(self) -> None:
+        self._buf = bytearray()
+        self._expected_total = 0
+
+    def reset(self) -> None:
+        self._buf.clear()
+        self._expected_total = 0
+
+    def add_chunk(self, chunk: bytes) -> tuple[ActivityFileId, bytes] | None:
+        if len(chunk) < 4:
+            logger.warning("Ignoring short activity chunk (%d bytes)", len(chunk))
+            return None
+        total, num = struct.unpack_from("<HH", chunk, 0)
+        if num == 1:
+            self._buf.clear()
+            self._expected_total = total
+        self._buf.extend(chunk[4:])
+        logger.debug("Activity chunk %d/%d (+%dB, total_buf=%dB)", num, total, len(chunk) - 4, len(self._buf))
+        if num != total:
+            return None
+
+        data = bytes(self._buf)
+        self.reset()
+        if len(data) < 13:
+            logger.warning("Assembled activity file too short (%d bytes)", len(data))
+            return None
+        calc_crc = zlib.crc32(data[:-4]) & 0xFFFFFFFF
+        exp_crc = struct.unpack_from("<I", data, len(data) - 4)[0]
+        if calc_crc != exp_crc:
+            logger.warning("Activity CRC32 mismatch: got 0x%08X expected 0x%08X", calc_crc, exp_crc)
+            return None
+        fid = ActivityFileId.from_bytes(data[:7])
+        return fid, data
+
+
+@dataclass
+class ParsedActivityFile:
+    file_id: ActivityFileId
+    parser_name: str
+    sleep_sessions: list[SleepSessionRow] = field(default_factory=list)
+    sleep_stages: list[SleepStageRow] = field(default_factory=list)
+    daily_summaries: list[DailySummaryRow] = field(default_factory=list)
+    activity_minutes: list[ActivityMinuteRow] = field(default_factory=list)
+    raw_len: int = 0
+
+
+def _local_date_str(ts_ms: int, tz: ZoneInfo) -> str:
+    return datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).astimezone(tz).strftime("%Y-%m-%d")
+
+
+def parse_sleep_details(
+    file_id: ActivityFileId,
+    data: bytes,
+    *,
+    device_id: str,
+    tz: ZoneInfo,
+    source: str = "nas_ble",
+) -> tuple[list[SleepSessionRow], list[SleepStageRow]]:
+    """Port of SleepDetailsParser.java (versions 1..6, incl. Mi Band 11 v6). Captures main sleep & daytime naps."""
+    version = file_id.version
+    if version in (1, 2, 3, 4):
+        header_size = 1
+    elif version == 5:
+        header_size = 2
+    elif version == 6:
+        header_size = 3
+    else:
+        logger.warning("Unsupported SleepDetails version %d for %s", version, file_id.label)
+        return [], []
+
+    end_limit = len(data) - 4  # strip CRC-32
+    pos = 8  # 7B fileId + 1B padding
+    if pos + header_size + 9 > end_limit:
+        return [], []
+
+    header = data[pos : pos + header_size]
+    pos += header_size
+    header_idx = 0
+
+    is_awake = data[pos]
+    pos += 1
+    header_idx += 1
+
+    bed_time, wakeup_time = struct.unpack_from("<II", data, pos)
+    pos += 8
+    header_idx += 2
+
+    if version >= 4:
+        if _valid_bit(header, header_idx) and pos < end_limit:
+            pos += 1  # sleepQuality
+        header_idx += 1
+
+    into_bed_ts_ms: int | None = None
+    if version >= 5 and pos + 17 <= end_limit:
+        pos += 9  # 9B metadata
+        bed_time_2, _wakeup_time_2 = struct.unpack_from("<II", data, pos)
+        pos += 8
+        if bed_time_2 > 0:
+            into_bed_ts_ms = bed_time_2 * 1000
+        header_idx += 5
+
+    # For v1..v5 skip inline HR/SpO2/snore arrays; v6 adds 24B extra header metadata before
+    # inline arrays, so let the fb_fa_fc_ff packet scanner below jump cleanly past them.
+    if version <= 5:
+        # Skip inline HR samples (u8)
+        if _valid_bit(header, header_idx) and pos + 4 <= end_limit:
+            _unit, count = struct.unpack_from("<HH", data, pos)
+            pos += 4
+            if count > 0:
+                if version >= 2:
+                    pos += 4
+                pos += count
+        header_idx += 1
+
+        # Skip inline SpO2 samples (u8)
+        if _valid_bit(header, header_idx) and pos + 4 <= end_limit:
+            _unit, count = struct.unpack_from("<HH", data, pos)
+            pos += 4
+            if count > 0:
+                if version >= 2:
+                    pos += 4
+                pos += count
+        header_idx += 1
+
+        # Skip inline snore samples (f32)
+        if version >= 3:
+            if _valid_bit(header, header_idx) and pos + 4 <= end_limit:
+                _unit, count = struct.unpack_from("<HH", data, pos)
+                pos += 4
+                if count > 0:
+                    if version >= 2:
+                        pos += 4
+                    pos += count * 4
+            header_idx += 1
+
+    summaries_by_start: dict[int, SleepSessionRow] = {}
+    stages: list[SleepStageRow] = []
+
+    magic = b"\xfb\xfa\xfc\xff"  # 0xfffcfafb in little-endian
+    try:
+        while pos + 17 <= end_limit:
+            m_idx = data.find(magic, pos, end_limit)
+            if m_idx == -1 or m_idx + 17 > end_limit:
+                break
+            pos = m_idx + 4
+            _hdr_len = data[pos]
+            pos += 1
+            ts_val = struct.unpack_from("<q", data, pos)[0]
+            pos += 8
+            _parity = data[pos]
+            pkt_type = data[pos + 1]
+            data_len = (data[pos + 2] << 8) | data[pos + 3]
+            pos += 4
+
+            if pkt_type in (0x02, 0x03, 0x09, 0x0C, 0x0D, 0x0E, 0x0F, 0x12):
+                continue
+
+            if pos + data_len > end_limit:
+                break
+            pkt_data = data[pos : pos + data_len]
+            pos += data_len
+
+            if pkt_type == 16 and len(pkt_data) == 13:
+                # Summary packet (BIG ENDIAN inside pkt_data); skip multi-chunk intermediate records (len != 13)
+                sleep_dur, wake_dur, light_dur, rem_dur, deep_dur = struct.unpack_from(">HHHHH", pkt_data, 1)
+                start_ms = bed_time * 1000
+                wake_ms = wakeup_time * 1000 if wakeup_time > 0 else None
+                anchor_ms = wake_ms or start_ms
+                if start_ms > 0:
+                    cand = SleepSessionRow(
+                        device_id=device_id,
+                        start_ts_ms=start_ms,
+                        wakeup_ts_ms=wake_ms,
+                        into_bed_ts_ms=into_bed_ts_ms,
+                        wake_date=_local_date_str(anchor_ms, tz),
+                        is_awake=1 if is_awake == 1 else 0,
+                        total_min=sleep_dur,
+                        deep_min=deep_dur,
+                        light_min=light_dur,
+                        rem_min=rem_dur,
+                        awake_min=wake_dur,
+                        source=source,
+                    )
+                    prev = summaries_by_start.get(start_ms)
+                    # Prefer the final / most complete summary packet (deep+light+rem populated or larger duration)
+                    if prev is None or (sleep_dur or 0) >= (prev.total_min or 0):
+                        summaries_by_start[start_ms] = cand
+            elif pkt_type == 17 and len(pkt_data) >= 2:
+                # Sleep stages (BIG ENDIAN uint16 pairs); keep latest non-empty stage packet
+                parsed_stages: list[SleepStageRow] = []
+                cur_ms = ts_val * 1000
+                for off in range(0, len(pkt_data) - 1, 2):
+                    val = struct.unpack_from(">H", pkt_data, off)[0]
+                    raw_stage = val >> 12
+                    offset_min = val & 0x0FFF
+                    code = _decode_sleep_details_stage(raw_stage)
+                    parsed_stages.append(
+                        SleepStageRow(
+                            device_id=device_id,
+                            ts_ms=cur_ms,
+                            stage_code=code,
+                            stage_name=SLEEP_STAGE_NAMES.get(code, f"STAGE_{code}"),
+                            source=source,
+                        )
+                    )
+                    cur_ms += offset_min * 60_000
+                if parsed_stages:
+                    stages = parsed_stages
+    except struct.error as exc:
+        logger.warning("Partial SleepDetails parse on %s: %s", file_id.label, exc)
+
+    summaries = list(summaries_by_start.values())
+
+    # Fallback / daytime nap session when no type-16 summary packet was embedded
+    if not summaries and bed_time > 0:
+        start_ms = bed_time * 1000
+        wake_ms = wakeup_time * 1000 if wakeup_time > 0 else None
+        dur_min = None
+        if wake_ms and wake_ms > start_ms:
+            dur_min = int(round((wake_ms - start_ms) / 60_000.0))
+        anchor_ms = wake_ms or start_ms
+        summaries.append(
+            SleepSessionRow(
+                device_id=device_id,
+                start_ts_ms=start_ms,
+                wakeup_ts_ms=wake_ms,
+                into_bed_ts_ms=into_bed_ts_ms,
+                wake_date=_local_date_str(anchor_ms, tz),
+                is_awake=1 if is_awake == 1 else 0,
+                total_min=dur_min,
+                deep_min=None,
+                light_min=None,
+                rem_min=None,
+                awake_min=None,
+                source=source,
+            )
+        )
+
+    return summaries, stages
+
+
+def parse_sleep_stages(
+    file_id: ActivityFileId,
+    data: bytes,
+    *,
+    device_id: str,
+    tz: ZoneInfo,
+    source: str = "nas_ble",
+) -> tuple[list[SleepSessionRow], list[SleepStageRow]]:
+    """Port of SleepStagesParser.java (version 2)."""
+    if file_id.version != 2 or len(data) < 8 + 29 + 4:
+        return [], []
+    end_limit = len(data) - 4
+    pos = 8 + 7  # fileId(7) + pad(1) + unk1(7)
+    sleep_dur = struct.unpack_from("<H", data, pos)[0]
+    pos += 2
+    bed_time, wakeup_time = struct.unpack_from("<II", data, pos)
+    pos += 8
+    pos += 3  # unk2
+    deep_dur, light_dur, rem_dur, wake_dur = struct.unpack_from("<HHHH", data, pos)
+    pos += 8
+    if bed_time == 0 or wakeup_time == 0 or sleep_dur == 0:
+        return [], []
+
+    start_ms = bed_time * 1000
+    wake_ms = wakeup_time * 1000
+    session = SleepSessionRow(
+        device_id=device_id,
+        start_ts_ms=start_ms,
+        wakeup_ts_ms=wake_ms,
+        into_bed_ts_ms=None,
+        wake_date=_local_date_str(wake_ms, tz),
+        is_awake=0,
+        total_min=int(sleep_dur),
+        deep_min=int(deep_dur),
+        light_min=int(light_dur),
+        rem_min=int(rem_dur),
+        awake_min=int(wake_dur),
+        source=source,
+    )
+    stages: list[SleepStageRow] = []
+    if pos < end_limit:
+        pos += 1  # unk3
+        while pos + 5 <= end_limit:
+            t_sec, phase = struct.unpack_from("<IB", data, pos)
+            pos += 5
+            stages.append(
+                SleepStageRow(
+                    device_id=device_id,
+                    ts_ms=t_sec * 1000,
+                    stage_code=phase,
+                    stage_name=SLEEP_STAGE_NAMES.get(phase, f"STAGE_{phase}"),
+                    source=source,
+                )
+            )
+    return [session], stages
+
+
+def parse_daily_summary(
+    file_id: ActivityFileId,
+    data: bytes,
+    *,
+    device_id: str,
+    tz: ZoneInfo,
+    source: str = "nas_ble",
+) -> DailySummaryRow | None:
+    """Port of DailySummaryParser.java (versions 2, 3, 4, 5 — Mi Band 10/11 uses v5)."""
+    version = file_id.version
+    header_size = {2: 2, 3: 3, 4: 3, 5: 4}.get(version, 0)
+    if header_size == 0 or len(data) < 8 + header_size + 4:
+        return None
+    header = data[8 : 8 + header_size]
+    if not any(header):
+        return None
+
+    slot_count = 15 if version == 2 else (32 if version == 5 else 21)
+    pos = 8 + header_size
+    end_limit = len(data) - 4
+
+    # Slot byte sizes matching DailySummaryParser.SLOTS[0..31]
+    slot_specs = [
+        ("steps", "<I", 4),
+        ("active_calories", "<H", 2),
+        ("_res2", "B", 1),
+        ("hr_resting", "B", 1),
+        ("hr_max", "B", 1),
+        ("_hr_max_ts", "<I", 4),
+        ("hr_min", "B", 1),
+        ("_hr_min_ts", "<I", 4),
+        ("hr_avg", "B", 1),
+        ("stress_avg", "B", 1),
+        ("stress_max", "B", 1),
+        ("stress_min", "B", 1),
+        ("standing", "3B", 3),
+        ("calories", "<H", 2),
+        ("recovery_hours", "<H", 2),
+        ("_res15", "B", 1),
+        ("spo2_max", "B", 1),
+        ("_spo2_max_ts", "<I", 4),
+        ("spo2_min", "B", 1),
+        ("_spo2_min_ts", "<I", 4),
+        ("spo2_avg", "B", 1),
+        ("_tl_day", "<H", 2),
+        ("_tl_week", "<H", 2),
+        ("_tl_level", "B", 1),
+        ("_vit_light", "B", 1),
+        ("_vit_mod", "B", 1),
+        ("_vit_high", "B", 1),
+        ("vitality_current", "<H", 2),
+        ("_res28", "B", 1),
+        ("_res29", "B", 1),
+        ("_res30", "<H", 2),
+        ("_res31", "<H", 2),
+    ]
+
+    vals: dict[str, int | None] = {}
+    for idx in range(slot_count):
+        name, fmt, size = slot_specs[idx]
+        if pos + size > end_limit:
+            break
+        valid = _valid_bit(header, idx)
+        if fmt == "3B":
+            b0, b1, b2 = data[pos], data[pos + 1], data[pos + 2]
+            val = b0 | (b1 << 8) | (b2 << 16)
+        else:
+            val = struct.unpack_from(fmt, data, pos)[0]
+        pos += size
+        if valid and not name.startswith("_"):
+            vals[name] = int(val)
+
+    ts_ms = file_id.ts_sec * 1000
+    day_date = _local_date_str(ts_ms, tz)
+    return DailySummaryRow(
+        device_id=device_id,
+        day_date=day_date,
+        ts_ms=ts_ms,
+        steps=vals.get("steps"),
+        hr_resting=vals.get("hr_resting"),
+        hr_avg=vals.get("hr_avg"),
+        hr_min=vals.get("hr_min"),
+        hr_max=vals.get("hr_max"),
+        spo2_avg=vals.get("spo2_avg"),
+        spo2_min=vals.get("spo2_min"),
+        spo2_max=vals.get("spo2_max"),
+        stress_avg=vals.get("stress_avg"),
+        stress_min=vals.get("stress_min"),
+        stress_max=vals.get("stress_max"),
+        calories=vals.get("calories"),
+        active_calories=vals.get("active_calories"),
+        standing=vals.get("standing"),
+        recovery_hours=vals.get("recovery_hours"),
+        vitality_current=vals.get("vitality_current"),
+        source=source,
+    )
+
+
+class _ComplexActivityReader:
+    """Port of XiaomiComplexActivityParser.java."""
+
+    def __init__(self, header: bytes, data: bytes, pos: int, limit: int) -> None:
+        self.header = header
+        self.data = data
+        self.pos = pos
+        self.limit = limit
+        self.current_group = -1
+        self.current_bits = 0
+        self.current_val = 0
+
+    def reset(self) -> None:
+        self.current_group = -1
+        self.current_bits = 0
+        self.current_val = 0
+
+    def _nibble(self) -> int:
+        hb = self.current_group // 2
+        if hb >= len(self.header):
+            return 0
+        if self.current_group % 2 == 0:
+            return (self.header[hb] & 0xF0) >> 4
+        return self.header[hb] & 0x0F
+
+    def next_group(self, n_bits: int) -> bool:
+        self.current_group += 1
+        nib = self._nibble()
+        if (nib & 8) == 0:
+            return False
+        n_bytes = n_bits // 8
+        if self.pos + n_bytes > self.limit:
+            self.pos = self.limit
+            return False
+        if n_bits == 8:
+            self.current_val = self.data[self.pos]
+        elif n_bits == 16:
+            self.current_val = struct.unpack_from("<H", self.data, self.pos)[0]
+        elif n_bits == 32:
+            self.current_val = struct.unpack_from("<I", self.data, self.pos)[0]
+        self.pos += n_bytes
+        self.current_bits = n_bits
+        return True
+
+    def is_valid(self, idx: int) -> bool:
+        return (self._nibble() & (1 << (2 - idx))) != 0
+
+    def get(self, idx: int, n_bits: int) -> int:
+        shift = self.current_bits - idx - n_bits
+        return (self.current_val >> shift) & ((1 << n_bits) - 1)
+
+
+def parse_daily_details(
+    file_id: ActivityFileId,
+    data: bytes,
+    *,
+    device_id: str,
+    tz: ZoneInfo,
+    source: str = "nas_ble",
+) -> list[ActivityMinuteRow]:
+    """Port of DailyDetailsParser.java (versions 1..4)."""
+    version = file_id.version
+    header_size = {1: 4, 2: 4, 3: 5, 4: 6}.get(version, 0)
+    if header_size == 0 or len(data) < 8 + header_size + 4:
+        return []
+    end_limit = len(data) - 4
+    header = data[8 : 8 + header_size]
+    reader = _ComplexActivityReader(header, data, 8 + header_size, end_limit)
+
+    rows: list[ActivityMinuteRow] = []
+    cur_sec = file_id.ts_sec
+    while reader.pos < end_limit:
+        reader.reset()
+        steps = None
+        active_cal = None
+        dist_cm = None
+        hr = None
+        energy = None
+        spo2 = None
+        stress = None
+        extra_entry = 0
+
+        if reader.next_group(16):
+            if reader.is_valid(1):
+                extra_entry = reader.get(1, 1)
+            if reader.is_valid(2):
+                steps = reader.get(2, 14)
+
+        if reader.next_group(8):
+            if reader.is_valid(1):
+                active_cal = reader.get(2, 6)
+
+        reader.next_group(8)
+
+        if reader.next_group(16):
+            if reader.is_valid(0):
+                dist_cm = reader.get(0, 16) * 100
+
+        if reader.next_group(8):
+            if reader.is_valid(0):
+                v = reader.get(0, 8)
+                hr = v if 20 <= v <= 240 else None
+
+        if reader.next_group(8):
+            if reader.is_valid(0):
+                energy = reader.get(0, 8)
+
+        reader.next_group(16)
+
+        if version >= 3:
+            if reader.next_group(8):
+                if reader.is_valid(0):
+                    v = reader.get(0, 8)
+                    spo2 = v if 50 <= v <= 100 else None
+            if reader.next_group(8):
+                if reader.is_valid(0):
+                    v = reader.get(0, 8)
+                    stress = v if 0 < v < 255 else None
+
+        if extra_entry == 1 and reader.pos < end_limit:
+            reader.pos += 1
+
+        if version >= 4:
+            reader.next_group(16)
+            reader.next_group(16)
+
+        ts_ms = cur_sec * 1000
+        rows.append(
+            ActivityMinuteRow(
+                device_id=device_id,
+                ts_ms=ts_ms,
+                local_date=_local_date_str(ts_ms, tz),
+                steps=steps,
+                heart_rate=hr,
+                spo2=spo2,
+                stress=stress,
+                distance_cm=dist_cm,
+                active_calories=active_cal,
+                energy=energy,
+                raw_intensity=None,
+                raw_kind=None,
+                source=source,
+            )
+        )
+        cur_sec += 60
+    return rows
+
+
+def parse_activity_file(
+    file_id: ActivityFileId,
+    data: bytes,
+    *,
+    device_id: str,
+    tz: ZoneInfo,
+    source: str = "nas_ble",
+) -> ParsedActivityFile:
+    out = ParsedActivityFile(file_id=file_id, parser_name="unhandled", raw_len=len(data))
+    if file_id.file_type != TYPE_ACTIVITY:
+        out.parser_name = "sports_archived"
+        return out
+
+    if file_id.subtype == SUBTYPE_ACTIVITY_SLEEP:
+        out.parser_name = "SleepDetailsParser"
+        out.sleep_sessions, out.sleep_stages = parse_sleep_details(
+            file_id, data, device_id=device_id, tz=tz, source=source
+        )
+    elif file_id.subtype == SUBTYPE_ACTIVITY_SLEEP_STAGES and file_id.detail_type == DETAIL_DETAILS:
+        out.parser_name = "SleepStagesParser"
+        out.sleep_sessions, out.sleep_stages = parse_sleep_stages(
+            file_id, data, device_id=device_id, tz=tz, source=source
+        )
+    elif file_id.subtype == SUBTYPE_ACTIVITY_DAILY and file_id.detail_type == DETAIL_SUMMARY:
+        out.parser_name = "DailySummaryParser"
+        row = parse_daily_summary(file_id, data, device_id=device_id, tz=tz, source=source)
+        if row is not None:
+            out.daily_summaries.append(row)
+    elif file_id.subtype == SUBTYPE_ACTIVITY_DAILY and file_id.detail_type == DETAIL_DETAILS:
+        out.parser_name = "DailyDetailsParser"
+        out.activity_minutes = parse_daily_details(
+            file_id, data, device_id=device_id, tz=tz, source=source
+        )
+    return out
+
+
+def commit_parsed_files(
+    store: HealthRawStore,
+    parsed_files: list[ParsedActivityFile],
+    *,
+    source: str = "nas_ble",
+) -> dict[str, Any]:
+    sleep_rows: list[SleepSessionRow] = []
+    stage_rows: list[SleepStageRow] = []
+    summary_rows: list[DailySummaryRow] = []
+    minute_rows: list[ActivityMinuteRow] = []
+    affected: set[str] = set()
+
+    for pf in parsed_files:
+        sleep_rows.extend(pf.sleep_sessions)
+        stage_rows.extend(pf.sleep_stages)
+        summary_rows.extend(pf.daily_summaries)
+        minute_rows.extend(pf.activity_minutes)
+
+    for s in sleep_rows:
+        affected.add(s.wake_date)
+    for d in summary_rows:
+        affected.add(d.day_date)
+    for m in minute_rows:
+        affected.add(m.local_date)
+
+    c_sleep = store.upsert_sleep_sessions(sleep_rows)
+    c_stage = store.upsert_sleep_stages(stage_rows)
+    c_sum = store.upsert_daily_summaries(summary_rows)
+    c_min = store.upsert_activity_minutes(minute_rows)
+
+    counts = {
+        "files": len(parsed_files),
+        "sleep_sessions": c_sleep,
+        "sleep_stages": c_stage,
+        "daily_summaries": c_sum,
+        "activity_minutes": c_min,
+        "affected_dates": sorted(affected),
+    }
+    store.record_ingest_run(
+        source=source,
+        origin_ref=f"spp-sync:{len(parsed_files)}files",
+        file_sha256=None,
+        counts=counts,
+        status="ok",
+    )
+    return counts

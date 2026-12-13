@@ -1,0 +1,135 @@
+"""Configuration loader for miband-sync (env-first, zero external deps)."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return int(raw.strip())
+
+
+@dataclass(frozen=True)
+class Config:
+    # Storage & inbox paths
+    data_dir: Path
+    raw_db_path: Path
+    inbox_dir: Path
+    archive_dir: Path
+
+    # Timezone & identity
+    timezone: str
+    device_id: str
+
+    # HTTP server & watcher
+    listen_host: str
+    listen_port: int
+    ingest_token: str
+    max_upload_bytes: int
+    watch_interval_sec: int
+
+    # Nutrition Tracker MCP webhook
+    nutrition_webhook_url: str
+    nutrition_webhook_token: str
+    nutrition_member_id: str
+    nutrition_source: str
+    nutrition_push_enabled: bool
+
+    # Optional Statebar webhook (off by default until verified on real data)
+    statebar_url: str
+    statebar_token: str
+    statebar_subject_id: str
+    statebar_push_enabled: bool
+
+    # Phase 2: NAS direct BLE
+    ble_adapter: str
+    ble_mac: str
+    ble_mac_suffix: str
+    ble_authkey_file: Path | None
+    ble_authkey_hex: str
+
+    # Optional WorkBench integration (http://127.0.0.1:8790)
+    workbench_url: str = "http://127.0.0.1:8790"
+    workbench_owner_token: str = ""
+    workbench_db_path: Path | None = None
+
+    @property
+    def tzinfo(self) -> ZoneInfo:
+        return ZoneInfo(self.timezone)
+
+    @classmethod
+    def from_env(cls, base_dir: Path | None = None) -> "Config":
+        data_dir = Path(os.getenv("MIBAND_DATA_DIR") or (base_dir or Path("./data")))
+        raw_db_path = Path(os.getenv("MIBAND_RAW_DB") or (data_dir / "health_raw.db"))
+        inbox_dir = Path(os.getenv("MIBAND_INBOX_DIR") or (data_dir / "inbox"))
+        archive_dir = Path(os.getenv("MIBAND_ARCHIVE_DIR") or (data_dir / "archive"))
+
+        authkey_file_raw = os.getenv("MIBAND_BLE_AUTHKEY_FILE", "").strip()
+        authkey_file = Path(authkey_file_raw) if authkey_file_raw else None
+
+        wb_token = os.getenv("WORKBENCH_OWNER_TOKEN", "").strip()
+        wb_env_file = os.getenv("WORKBENCH_ENV_FILE", "").strip()
+        if not wb_token and wb_env_file:
+            p = Path(wb_env_file)
+            if p.is_file():
+                for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if line.startswith("WORKBENCH_OWNER_TOKEN="):
+                        wb_token = line.split("=", 1)[1].strip().strip('"').strip("'")
+                        break
+
+        wb_db_raw = os.getenv("WORKBENCH_DB_PATH", "").strip()
+        if wb_db_raw:
+            wb_db_path: Path | None = Path(wb_db_raw)
+        elif wb_env_file:
+            candidate = Path(wb_env_file).parent / "data" / "workbench.sqlite"
+            wb_db_path = candidate if candidate.is_file() else None
+        else:
+            wb_db_path = None
+
+        return cls(
+            data_dir=data_dir,
+            raw_db_path=raw_db_path,
+            inbox_dir=inbox_dir,
+            archive_dir=archive_dir,
+            timezone=os.getenv("TZ", "Asia/Shanghai").strip() or "Asia/Shanghai",
+            device_id=os.getenv("MIBAND_DEVICE_ID", "miband11-eeff").strip() or "miband11-eeff",
+            listen_host=os.getenv("MIBAND_LISTEN_HOST", "127.0.0.1").strip() or "127.0.0.1",
+            listen_port=_env_int("MIBAND_LISTEN_PORT", 8778),
+            ingest_token=os.getenv("MIBAND_INGEST_TOKEN", "").strip(),
+            max_upload_bytes=_env_int("MIBAND_MAX_UPLOAD_BYTES", 64 * 1024 * 1024),
+            watch_interval_sec=_env_int("MIBAND_WATCH_INTERVAL_SEC", 30),
+            nutrition_webhook_url=os.getenv(
+                "NUTRITION_WEBHOOK_URL", "http://127.0.0.1:3456/api/health-webhook"
+            ).strip(),
+            nutrition_webhook_token=os.getenv("HEALTH_WEBHOOK_TOKEN", "").strip(),
+            nutrition_member_id=os.getenv("NUTRITION_MEMBER_ID", "owner").strip() or "owner",
+            nutrition_source=os.getenv("NUTRITION_SOURCE", "miband11").strip() or "miband11",
+            nutrition_push_enabled=_env_bool("NUTRITION_PUSH_ENABLED", True),
+            statebar_url=os.getenv("STATEBAR_URL", "http://127.0.0.1:8765/v1/observe").strip(),
+            statebar_token=os.getenv("STATEBAR_SERVE_TOKEN", "").strip(),
+            statebar_subject_id=os.getenv("STATEBAR_HEALTH_SUBJECT", "xiyue-user").strip()
+            or "xiyue-user",
+            statebar_push_enabled=_env_bool("STATEBAR_PUSH_ENABLED", False),
+            workbench_url=os.getenv("WORKBENCH_URL", "http://127.0.0.1:8790").strip().rstrip("/")
+            or "http://127.0.0.1:8790",
+            workbench_owner_token=wb_token,
+            workbench_db_path=wb_db_path,
+            ble_adapter=os.getenv("MIBAND_BLE_ADAPTER", "hci0").strip() or "hci0",
+            ble_mac=os.getenv("MIBAND_BLE_MAC", "").strip(),
+            ble_mac_suffix=os.getenv("MIBAND_BLE_MAC_SUFFIX", "EE:FF").strip().upper(),
+            ble_authkey_file=authkey_file,
+            ble_authkey_hex=os.getenv("MIBAND_BLE_AUTHKEY", "").strip(),
+        )

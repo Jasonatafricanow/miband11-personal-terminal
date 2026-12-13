@@ -1,0 +1,13 @@
+<script>
+import { initStore } from "./common/store";
+
+export default {
+  onCreate() {
+    initStore();
+    console.info("[healthband] app created");
+  },
+  onDestroy() {
+    console.info("[healthband] app destroyed");
+  }
+};
+</script>

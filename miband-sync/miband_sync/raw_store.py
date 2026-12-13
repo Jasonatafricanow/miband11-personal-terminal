@@ -1,0 +1,645 @@
+"""Layer 1 high-granularity SQLite store (health_raw.db).
+
+Unifies data collected via NAS direct BLE (`nas_ble`) and phone Gadgetbridge
+fallback exports (`gadgetbridge_db`) into one deduplicated timeline.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable, Sequence
+
+
+SCHEMA_SQL = """
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS sleep_sessions (
+    device_id           TEXT NOT NULL,
+    start_ts_ms         INTEGER NOT NULL,
+    wakeup_ts_ms        INTEGER,
+    into_bed_ts_ms      INTEGER,
+    wake_date           TEXT NOT NULL,
+    is_awake            INTEGER NOT NULL DEFAULT 0,
+    total_min           INTEGER,
+    deep_min            INTEGER,
+    light_min           INTEGER,
+    rem_min             INTEGER,
+    awake_min           INTEGER,
+    source              TEXT NOT NULL,
+    updated_at          TEXT NOT NULL,
+    PRIMARY KEY (device_id, start_ts_ms)
+);
+CREATE INDEX IF NOT EXISTS idx_sleep_sessions_wake_date
+    ON sleep_sessions (wake_date, start_ts_ms);
+
+CREATE TABLE IF NOT EXISTS sleep_stages (
+    device_id           TEXT NOT NULL,
+    ts_ms               INTEGER NOT NULL,
+    stage_code          INTEGER NOT NULL,
+    stage_name          TEXT NOT NULL,
+    source              TEXT NOT NULL,
+    updated_at          TEXT NOT NULL,
+    PRIMARY KEY (device_id, ts_ms)
+);
+CREATE INDEX IF NOT EXISTS idx_sleep_stages_ts
+    ON sleep_stages (ts_ms);
+
+CREATE TABLE IF NOT EXISTS activity_minutes (
+    device_id           TEXT NOT NULL,
+    ts_ms               INTEGER NOT NULL,
+    local_date          TEXT NOT NULL,
+    steps               INTEGER,
+    heart_rate          INTEGER,
+    spo2                INTEGER,
+    stress              INTEGER,
+    distance_cm         INTEGER,
+    active_calories     INTEGER,
+    energy              INTEGER,
+    raw_intensity       INTEGER,
+    raw_kind            INTEGER,
+    source              TEXT NOT NULL,
+    updated_at          TEXT NOT NULL,
+    PRIMARY KEY (device_id, ts_ms)
+);
+CREATE INDEX IF NOT EXISTS idx_activity_minutes_date
+    ON activity_minutes (local_date, ts_ms);
+
+CREATE TABLE IF NOT EXISTS daily_summaries (
+    device_id           TEXT NOT NULL,
+    day_date            TEXT NOT NULL,
+    ts_ms               INTEGER NOT NULL,
+    steps               INTEGER,
+    hr_resting          INTEGER,
+    hr_avg              INTEGER,
+    hr_min              INTEGER,
+    hr_max              INTEGER,
+    spo2_avg            INTEGER,
+    spo2_min            INTEGER,
+    spo2_max            INTEGER,
+    stress_avg          INTEGER,
+    stress_min          INTEGER,
+    stress_max          INTEGER,
+    calories            INTEGER,
+    active_calories     INTEGER,
+    standing            INTEGER,
+    recovery_hours      INTEGER,
+    vitality_current    INTEGER,
+    source              TEXT NOT NULL,
+    updated_at          TEXT NOT NULL,
+    PRIMARY KEY (device_id, day_date)
+);
+
+CREATE TABLE IF NOT EXISTS manual_samples (
+    device_id           TEXT NOT NULL,
+    ts_ms               INTEGER NOT NULL,
+    sample_type         INTEGER NOT NULL,
+    value               INTEGER,
+    source              TEXT NOT NULL,
+    updated_at          TEXT NOT NULL,
+    PRIMARY KEY (device_id, ts_ms, sample_type)
+);
+
+CREATE TABLE IF NOT EXISTS ingest_runs (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    received_at         TEXT NOT NULL,
+    source              TEXT NOT NULL,
+    origin_ref          TEXT,
+    file_sha256         TEXT,
+    counts_json         TEXT NOT NULL,
+    status              TEXT NOT NULL,
+    error_message       TEXT
+);
+
+CREATE TABLE IF NOT EXISTS webhook_pushes (
+    target              TEXT NOT NULL,
+    day_date            TEXT NOT NULL,
+    source_event_id     TEXT NOT NULL,
+    payload_hash        TEXT NOT NULL,
+    pushed_at           TEXT NOT NULL,
+    http_status         INTEGER,
+    response_json       TEXT,
+    PRIMARY KEY (target, day_date, payload_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_webhook_pushes_day
+    ON webhook_pushes (target, day_date, pushed_at);
+"""
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+@dataclass(frozen=True)
+class SleepSessionRow:
+    device_id: str
+    start_ts_ms: int
+    wakeup_ts_ms: int | None
+    into_bed_ts_ms: int | None
+    wake_date: str
+    is_awake: int
+    total_min: int | None
+    deep_min: int | None
+    light_min: int | None
+    rem_min: int | None
+    awake_min: int | None
+    source: str
+
+
+@dataclass(frozen=True)
+class SleepStageRow:
+    device_id: str
+    ts_ms: int
+    stage_code: int
+    stage_name: str
+    source: str
+
+
+@dataclass(frozen=True)
+class ActivityMinuteRow:
+    device_id: str
+    ts_ms: int
+    local_date: str
+    steps: int | None
+    heart_rate: int | None
+    spo2: int | None
+    stress: int | None
+    distance_cm: int | None
+    active_calories: int | None
+    energy: int | None
+    raw_intensity: int | None
+    raw_kind: int | None
+    source: str
+
+
+@dataclass(frozen=True)
+class DailySummaryRow:
+    device_id: str
+    day_date: str
+    ts_ms: int
+    steps: int | None
+    hr_resting: int | None
+    hr_avg: int | None
+    hr_min: int | None
+    hr_max: int | None
+    spo2_avg: int | None
+    spo2_min: int | None
+    spo2_max: int | None
+    stress_avg: int | None
+    stress_min: int | None
+    stress_max: int | None
+    calories: int | None
+    active_calories: int | None
+    standing: int | None
+    recovery_hours: int | None
+    vitality_current: int | None
+    source: str
+
+
+@dataclass(frozen=True)
+class ManualSampleRow:
+    device_id: str
+    ts_ms: int
+    sample_type: int
+    value: int | None
+    source: str
+
+
+class HealthRawStore:
+    def __init__(self, db_path: Path | str):
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_db(self) -> None:
+        with self._connect() as conn:
+            conn.executescript(SCHEMA_SQL)
+
+    def upsert_sleep_sessions(self, rows: Iterable[SleepSessionRow]) -> int:
+        now = utc_now_iso()
+        batch = [
+            (
+                r.device_id,
+                r.start_ts_ms,
+                r.wakeup_ts_ms,
+                r.into_bed_ts_ms,
+                r.wake_date,
+                r.is_awake,
+                r.total_min,
+                r.deep_min,
+                r.light_min,
+                r.rem_min,
+                r.awake_min,
+                r.source,
+                now,
+            )
+            for r in rows
+        ]
+        if not batch:
+            return 0
+        sql = """
+        INSERT INTO sleep_sessions (
+            device_id, start_ts_ms, wakeup_ts_ms, into_bed_ts_ms, wake_date,
+            is_awake, total_min, deep_min, light_min, rem_min, awake_min, source, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(device_id, start_ts_ms) DO UPDATE SET
+            wakeup_ts_ms   = COALESCE(excluded.wakeup_ts_ms, sleep_sessions.wakeup_ts_ms),
+            into_bed_ts_ms = COALESCE(excluded.into_bed_ts_ms, sleep_sessions.into_bed_ts_ms),
+            wake_date      = excluded.wake_date,
+            is_awake       = excluded.is_awake,
+            total_min      = COALESCE(excluded.total_min, sleep_sessions.total_min),
+            deep_min       = COALESCE(excluded.deep_min, sleep_sessions.deep_min),
+            light_min      = COALESCE(excluded.light_min, sleep_sessions.light_min),
+            rem_min        = COALESCE(excluded.rem_min, sleep_sessions.rem_min),
+            awake_min      = COALESCE(excluded.awake_min, sleep_sessions.awake_min),
+            source         = excluded.source,
+            updated_at     = excluded.updated_at
+        """
+        with self._connect() as conn:
+            conn.executemany(sql, batch)
+        return len(batch)
+
+    def upsert_sleep_stages(self, rows: Iterable[SleepStageRow]) -> int:
+        now = utc_now_iso()
+        batch = [
+            (r.device_id, r.ts_ms, r.stage_code, r.stage_name, r.source, now)
+            for r in rows
+        ]
+        if not batch:
+            return 0
+        sql = """
+        INSERT INTO sleep_stages (device_id, ts_ms, stage_code, stage_name, source, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(device_id, ts_ms) DO UPDATE SET
+            stage_code = excluded.stage_code,
+            stage_name = excluded.stage_name,
+            source     = excluded.source,
+            updated_at = excluded.updated_at
+        """
+        with self._connect() as conn:
+            conn.executemany(sql, batch)
+        return len(batch)
+
+    def upsert_activity_minutes(self, rows: Iterable[ActivityMinuteRow]) -> int:
+        now = utc_now_iso()
+        batch = [
+            (
+                r.device_id,
+                r.ts_ms,
+                r.local_date,
+                r.steps,
+                r.heart_rate,
+                r.spo2,
+                r.stress,
+                r.distance_cm,
+                r.active_calories,
+                r.energy,
+                r.raw_intensity,
+                r.raw_kind,
+                r.source,
+                now,
+            )
+            for r in rows
+        ]
+        if not batch:
+            return 0
+        sql = """
+        INSERT INTO activity_minutes (
+            device_id, ts_ms, local_date, steps, heart_rate, spo2, stress,
+            distance_cm, active_calories, energy, raw_intensity, raw_kind, source, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(device_id, ts_ms) DO UPDATE SET
+            local_date      = excluded.local_date,
+            steps           = COALESCE(excluded.steps, activity_minutes.steps),
+            heart_rate      = COALESCE(excluded.heart_rate, activity_minutes.heart_rate),
+            spo2            = COALESCE(excluded.spo2, activity_minutes.spo2),
+            stress          = COALESCE(excluded.stress, activity_minutes.stress),
+            distance_cm     = COALESCE(excluded.distance_cm, activity_minutes.distance_cm),
+            active_calories = COALESCE(excluded.active_calories, activity_minutes.active_calories),
+            energy          = COALESCE(excluded.energy, activity_minutes.energy),
+            raw_intensity   = COALESCE(excluded.raw_intensity, activity_minutes.raw_intensity),
+            raw_kind        = COALESCE(excluded.raw_kind, activity_minutes.raw_kind),
+            source          = excluded.source,
+            updated_at      = excluded.updated_at
+        """
+        with self._connect() as conn:
+            conn.executemany(sql, batch)
+        return len(batch)
+
+    def upsert_daily_summaries(self, rows: Iterable[DailySummaryRow]) -> int:
+        now = utc_now_iso()
+        batch = [
+            (
+                r.device_id,
+                r.day_date,
+                r.ts_ms,
+                r.steps,
+                r.hr_resting,
+                r.hr_avg,
+                r.hr_min,
+                r.hr_max,
+                r.spo2_avg,
+                r.spo2_min,
+                r.spo2_max,
+                r.stress_avg,
+                r.stress_min,
+                r.stress_max,
+                r.calories,
+                r.active_calories,
+                r.standing,
+                r.recovery_hours,
+                r.vitality_current,
+                r.source,
+                now,
+            )
+            for r in rows
+        ]
+        if not batch:
+            return 0
+        sql = """
+        INSERT INTO daily_summaries (
+            device_id, day_date, ts_ms, steps, hr_resting, hr_avg, hr_min, hr_max,
+            spo2_avg, spo2_min, spo2_max, stress_avg, stress_min, stress_max,
+            calories, active_calories, standing, recovery_hours, vitality_current,
+            source, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(device_id, day_date) DO UPDATE SET
+            ts_ms            = MAX(daily_summaries.ts_ms, excluded.ts_ms),
+            steps            = COALESCE(MAX(daily_summaries.steps, excluded.steps), excluded.steps, daily_summaries.steps),
+            hr_resting       = COALESCE(excluded.hr_resting, daily_summaries.hr_resting),
+            hr_avg           = COALESCE(excluded.hr_avg, daily_summaries.hr_avg),
+            hr_min           = COALESCE(excluded.hr_min, daily_summaries.hr_min),
+            hr_max           = COALESCE(excluded.hr_max, daily_summaries.hr_max),
+            spo2_avg         = COALESCE(excluded.spo2_avg, daily_summaries.spo2_avg),
+            spo2_min         = COALESCE(excluded.spo2_min, daily_summaries.spo2_min),
+            spo2_max         = COALESCE(excluded.spo2_max, daily_summaries.spo2_max),
+            stress_avg       = COALESCE(excluded.stress_avg, daily_summaries.stress_avg),
+            stress_min       = COALESCE(excluded.stress_min, daily_summaries.stress_min),
+            stress_max       = COALESCE(excluded.stress_max, daily_summaries.stress_max),
+            calories         = COALESCE(MAX(daily_summaries.calories, excluded.calories), excluded.calories, daily_summaries.calories),
+            active_calories  = COALESCE(MAX(daily_summaries.active_calories, excluded.active_calories), excluded.active_calories, daily_summaries.active_calories),
+            standing         = COALESCE(MAX(daily_summaries.standing, excluded.standing), excluded.standing, daily_summaries.standing),
+            recovery_hours   = COALESCE(excluded.recovery_hours, daily_summaries.recovery_hours),
+            vitality_current = COALESCE(excluded.vitality_current, daily_summaries.vitality_current),
+            source           = excluded.source,
+            updated_at       = excluded.updated_at
+        """
+        with self._connect() as conn:
+            conn.executemany(sql, batch)
+        return len(batch)
+
+    def upsert_manual_samples(self, rows: Iterable[ManualSampleRow]) -> int:
+        now = utc_now_iso()
+        batch = [
+            (r.device_id, r.ts_ms, r.sample_type, r.value, r.source, now)
+            for r in rows
+        ]
+        if not batch:
+            return 0
+        sql = """
+        INSERT INTO manual_samples (device_id, ts_ms, sample_type, value, source, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(device_id, ts_ms, sample_type) DO UPDATE SET
+            value      = COALESCE(excluded.value, manual_samples.value),
+            source     = excluded.source,
+            updated_at = excluded.updated_at
+        """
+        with self._connect() as conn:
+            conn.executemany(sql, batch)
+        return len(batch)
+
+    def record_ingest_run(
+        self,
+        source: str,
+        origin_ref: str | None,
+        file_sha256: str | None,
+        counts: dict[str, int],
+        status: str = "ok",
+        error_message: str | None = None,
+    ) -> int:
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO ingest_runs (received_at, source, origin_ref, file_sha256, counts_json, status, error_message)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    utc_now_iso(),
+                    source,
+                    origin_ref,
+                    file_sha256,
+                    json.dumps(counts, ensure_ascii=False),
+                    status,
+                    error_message,
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def has_pushed_payload(self, target: str, day_date: str, payload_hash: str) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM webhook_pushes
+                WHERE target = ? AND day_date = ? AND payload_hash = ?
+                  AND http_status BETWEEN 200 AND 299
+                LIMIT 1
+                """,
+                (target, day_date, payload_hash),
+            ).fetchone()
+            return row is not None
+
+    def record_webhook_push(
+        self,
+        target: str,
+        day_date: str,
+        source_event_id: str,
+        payload_hash: str,
+        http_status: int | None,
+        response_obj: Any,
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO webhook_pushes (
+                    target, day_date, source_event_id, payload_hash, pushed_at, http_status, response_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    target,
+                    day_date,
+                    source_event_id,
+                    payload_hash,
+                    utc_now_iso(),
+                    http_status,
+                    json.dumps(response_obj, ensure_ascii=False),
+                ),
+            )
+
+    def list_all_dates(self, device_id: str | None = None, since: str | None = None) -> list[str]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if device_id:
+            clauses.append("device_id = ?")
+            params.append(device_id)
+        if since:
+            clauses.append("d >= ?")
+            params.append(since)
+
+        def sub(table: str, col: str) -> str:
+            if device_id:
+                return f"SELECT DISTINCT {col} AS d FROM {table} WHERE device_id = ?"
+            return f"SELECT DISTINCT {col} AS d FROM {table}"
+
+        union_params: list[Any] = []
+        if device_id:
+            union_params.extend([device_id, device_id, device_id])
+        sql = f"""
+        SELECT DISTINCT d FROM (
+            {sub('sleep_sessions', 'wake_date')}
+            UNION
+            {sub('daily_summaries', 'day_date')}
+            UNION
+            {sub('activity_minutes', 'local_date')}
+        )
+        """
+        if since:
+            sql += " WHERE d >= ?"
+            union_params.append(since)
+        sql += " ORDER BY d ASC"
+        with self._connect() as conn:
+            return [row["d"] for row in conn.execute(sql, union_params).fetchall()]
+
+    def query_sleep_sessions(
+        self, since: str | None = None, limit: int = 60, device_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        where = []
+        params: list[Any] = []
+        if device_id:
+            where.append("device_id = ?")
+            params.append(device_id)
+        if since:
+            where.append("wake_date >= ?")
+            params.append(since)
+        sql = "SELECT * FROM sleep_sessions"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY start_ts_ms DESC LIMIT ?"
+        params.append(limit)
+        with self._connect() as conn:
+            return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    def query_sleep_stages(
+        self, start_ts_ms: int, end_ts_ms: int, device_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        where = ["ts_ms >= ?", "ts_ms <= ?"]
+        params: list[Any] = [start_ts_ms, end_ts_ms]
+        if device_id:
+            where.append("device_id = ?")
+            params.append(device_id)
+        sql = (
+            "SELECT device_id, ts_ms, stage_code, stage_name, source FROM sleep_stages "
+            "WHERE " + " AND ".join(where) + " ORDER BY ts_ms ASC"
+        )
+        with self._connect() as conn:
+            return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    def query_day_raw(self, day_date: str, device_id: str | None = None) -> dict[str, Any]:
+        with self._connect() as conn:
+            if device_id:
+                sleeps = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT * FROM sleep_sessions WHERE device_id = ? AND wake_date = ? ORDER BY start_ts_ms ASC",
+                        (device_id, day_date),
+                    ).fetchall()
+                ]
+                summary_row = conn.execute(
+                    "SELECT * FROM daily_summaries WHERE device_id = ? AND day_date = ?",
+                    (device_id, day_date),
+                ).fetchone()
+                act_agg = conn.execute(
+                    """
+                    SELECT
+                        COUNT(*) AS sample_count,
+                        SUM(COALESCE(steps, 0)) AS steps_sum,
+                        SUM(COALESCE(active_calories, 0)) AS active_kcal_sum,
+                        ROUND(AVG(heart_rate), 1) AS hr_avg,
+                        MIN(heart_rate) AS hr_min,
+                        MAX(heart_rate) AS hr_max,
+                        ROUND(AVG(spo2), 1) AS spo2_avg,
+                        MIN(spo2) AS spo2_min,
+                        ROUND(AVG(stress), 1) AS stress_avg,
+                        MAX(ts_ms) AS last_ts_ms
+                    FROM activity_minutes
+                    WHERE device_id = ? AND local_date = ?
+                    """,
+                    (device_id, day_date),
+                ).fetchone()
+            else:
+                sleeps = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT * FROM sleep_sessions WHERE wake_date = ? ORDER BY start_ts_ms ASC",
+                        (day_date,),
+                    ).fetchall()
+                ]
+                summary_row = conn.execute(
+                    "SELECT * FROM daily_summaries WHERE day_date = ? ORDER BY updated_at DESC LIMIT 1",
+                    (day_date,),
+                ).fetchone()
+                act_agg = conn.execute(
+                    """
+                    SELECT
+                        COUNT(*) AS sample_count,
+                        SUM(COALESCE(steps, 0)) AS steps_sum,
+                        SUM(COALESCE(active_calories, 0)) AS active_kcal_sum,
+                        ROUND(AVG(heart_rate), 1) AS hr_avg,
+                        MIN(heart_rate) AS hr_min,
+                        MAX(heart_rate) AS hr_max,
+                        ROUND(AVG(spo2), 1) AS spo2_avg,
+                        MIN(spo2) AS spo2_min,
+                        ROUND(AVG(stress), 1) AS stress_avg,
+                        MAX(ts_ms) AS last_ts_ms
+                    FROM activity_minutes
+                    WHERE local_date = ?
+                    """,
+                    (day_date,),
+                ).fetchone()
+
+        return {
+            "day_date": day_date,
+            "sleep_sessions": sleeps,
+            "daily_summary": dict(summary_row) if summary_row else None,
+            "activity_aggregate": dict(act_agg) if act_agg else None,
+        }
+
+    def stats(self) -> dict[str, Any]:
+        with self._connect() as conn:
+            counts = {}
+            for tbl in (
+                "sleep_sessions",
+                "sleep_stages",
+                "activity_minutes",
+                "daily_summaries",
+                "manual_samples",
+                "ingest_runs",
+                "webhook_pushes",
+            ):
+                counts[tbl] = int(conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0])
+            last_run = conn.execute(
+                "SELECT received_at, source, origin_ref, status, counts_json FROM ingest_runs ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            return {
+                "counts": counts,
+                "last_ingest": dict(last_run) if last_run else None,
+            }

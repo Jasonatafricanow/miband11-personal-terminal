@@ -1,0 +1,9 @@
+<script>
+import { initStore } from "./common/store";
+
+export default {
+  onCreate() {
+    initStore();
+  }
+};
+</script>

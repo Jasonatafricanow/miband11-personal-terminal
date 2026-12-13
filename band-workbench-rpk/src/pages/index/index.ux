@@ -1,0 +1,404 @@
+<template>
+  <div class="page">
+    <scroll class="scroller" scroll-y="true">
+      <div class="top-header">
+        <text class="app-title">WorkBench</text>
+        <text class="app-sub">{{ connStatus }} · {{ data.updatedAt }}</text>
+      </div>
+
+      <!-- 待我处理（精简解读，点开可直接拍板） -->
+      <div
+        class="nm-card"
+        for="{{ (idx, nm) in data.visibleNeedsMe }}"
+        if="{{ data.visibleNeedsMe && data.visibleNeedsMe.length > 0 }}"
+        onclick="openNeedsMe(nm)"
+      >
+        <div class="row-between">
+          <text class="badge-nm">待我 · {{ nm.kind }}</text>
+          <text class="due-txt" if="{{ nm.due }}">{{ nm.due }}</text>
+        </div>
+        <text class="nm-title">{{ nm.title }}</text>
+        <text class="nm-digest" if="{{ nm.rec || nm.digest }}">{{ nm.rec || nm.digest }}</text>
+        <text class="nm-hint">点按去拍板 ›</text>
+      </div>
+
+      <!-- NOW 焦点大卡 -->
+      <div class="now-card" if="{{ data.nowSlot }}" onclick="openTask(data.nowSlot, true)">
+        <div class="row-between">
+          <text class="badge-now">NOW 焦点</text>
+          <text class="due-txt" if="{{ data.nowSlot.due }}">{{ data.nowSlot.due }}</text>
+        </div>
+        <text class="now-title">{{ data.nowSlot.title }}</text>
+        <text class="now-hint">点开可完成 / 清空</text>
+      </div>
+
+      <div class="now-empty" if="{{ !data.nowSlot }}">
+        <text class="badge-now">NOW 焦点</text>
+        <text class="empty-txt">当前未设定焦点</text>
+        <text class="now-hint">点下方任务可设为 NOW</text>
+      </div>
+
+      <!-- 3 格状态计数 -->
+      <div class="stat-row">
+        <div class="stat-box s-blue">
+          <text class="stat-num">{{ data.counts.doing }}</text>
+          <text class="stat-lbl">进行中</text>
+        </div>
+        <div class="stat-box s-red">
+          <text class="stat-num">{{ data.counts.needsMe }}</text>
+          <text class="stat-lbl">待我</text>
+        </div>
+        <div class="stat-box s-slate">
+          <text class="stat-num">{{ data.counts.activeNext }}</text>
+          <text class="stat-lbl">待办</text>
+        </div>
+      </div>
+
+      <!-- 优先任务列表 -->
+      <text class="sec-title">高优待办</text>
+
+      <div
+        class="task-card"
+        for="{{ (idx, item) in data.items }}"
+        onclick="openTask(item, false)"
+      >
+        <div class="row-between">
+          <text class="{{ item.prio === 1 ? 'p1' : 'p2' }}">P{{ item.prio }}</text>
+          <text class="due-txt" if="{{ item.due }}">{{ item.due }}</text>
+          <text class="state-txt" if="{{ !item.due }}">{{ item.state }}</text>
+        </div>
+        <text class="task-title">{{ item.title }}</text>
+      </div>
+
+      <div class="btn-restore" if="{{ data.snoozedCount > 0 }}" onclick="onRestoreSnoozed">
+        <text class="btn-restore-txt">恢复已暂缓的 {{ data.snoozedCount }} 项待我</text>
+      </div>
+
+      <div class="btn-big" onclick="onSync">
+        <text class="btn-big-txt">同步 NAS</text>
+      </div>
+      <text class="toast" if="{{ toast }}">{{ toast }}</text>
+    </scroll>
+  </div>
+</template>
+
+<script>
+import router from "@system.router";
+import {
+  DEFAULT_WB,
+  initStore,
+  reloadFromStorage,
+  subscribe,
+  requestSync,
+  setSelectedTask,
+  setSelectedNeedsMe,
+  restoreSnoozedNeedsMe
+} from "../../common/store";
+
+export default {
+  private: {
+    data: DEFAULT_WB,
+    connStatus: "离线",
+    toast: "",
+    unsub: null
+  },
+
+  onInit() {
+    initStore();
+    this.unsub = subscribe((state, status, toast) => {
+      this.data = state;
+      this.connStatus = status;
+      if (toast) this.showToast(toast);
+    });
+  },
+
+  onShow() {
+    initStore();
+    reloadFromStorage();
+    requestSync();
+  },
+
+  onDestroy() {
+    if (this.unsub) this.unsub();
+  },
+
+  showToast(msg) {
+    this.toast = msg;
+    setTimeout(() => {
+      this.toast = "";
+    }, 2400);
+  },
+
+  openNeedsMe(nm) {
+    if (!nm) return;
+    setSelectedNeedsMe(nm);
+    router.push({
+      uri: "pages/needsme",
+      params: { itemJson: JSON.stringify(nm) }
+    });
+  },
+
+  onRestoreSnoozed() {
+    restoreSnoozedNeedsMe();
+  },
+
+  openTask(item, isNow) {
+    if (!item) return;
+    const copy = JSON.parse(JSON.stringify(item));
+    copy.isNow = !!isNow;
+    setSelectedTask(copy);
+    router.push({
+      uri: "pages/task",
+      params: { taskJson: JSON.stringify(copy) }
+    });
+  },
+
+  onSync() {
+    requestSync();
+  }
+};
+</script>
+
+<style>
+.page {
+  width: 212px;
+  height: 520px;
+  background-color: #000000;
+  flex-direction: column;
+}
+
+.scroller {
+  width: 212px;
+  height: 520px;
+  flex-direction: column;
+  align-items: center;
+  padding: 50px 10px 68px 10px;
+}
+
+.top-header {
+  width: 192px;
+  flex-direction: column;
+  align-items: center;
+  margin-bottom: 14px;
+}
+
+.app-title {
+  color: #ffffff;
+  font-size: 26px;
+  font-weight: bold;
+}
+
+.app-sub {
+  color: #94a3b8;
+  font-size: 19px;
+  margin-top: 4px;
+}
+
+.nm-card {
+  width: 192px;
+  border-radius: 24px;
+  background-color: #3a1720;
+  padding: 14px 14px;
+  margin-bottom: 12px;
+  flex-direction: column;
+}
+
+.badge-nm {
+  color: #fda4af;
+  font-size: 18px;
+  font-weight: bold;
+}
+
+.nm-title {
+  color: #ffffff;
+  font-size: 21px;
+  font-weight: bold;
+  margin-top: 6px;
+  lines: 2;
+  text-overflow: ellipsis;
+}
+
+.nm-digest {
+  color: #fde68a;
+  font-size: 17px;
+  margin-top: 6px;
+  lines: 2;
+  text-overflow: ellipsis;
+}
+
+.nm-hint {
+  color: #fecdd3;
+  font-size: 16px;
+  margin-top: 8px;
+}
+
+.btn-restore {
+  width: 192px;
+  height: 54px;
+  border-radius: 27px;
+  background-color: #292524;
+  justify-content: center;
+  align-items: center;
+  margin-top: 4px;
+  margin-bottom: 6px;
+}
+
+.btn-restore-txt {
+  color: #fde68a;
+  font-size: 18px;
+  font-weight: bold;
+}
+
+.now-card {
+  width: 192px;
+  border-radius: 24px;
+  background-color: #162a4d;
+  padding: 14px 14px;
+  margin-bottom: 12px;
+  flex-direction: column;
+}
+
+.now-empty {
+  width: 192px;
+  border-radius: 24px;
+  background-color: #141926;
+  padding: 14px 14px;
+  margin-bottom: 12px;
+  flex-direction: column;
+}
+
+.badge-now {
+  color: #60a5fa;
+  font-size: 18px;
+  font-weight: bold;
+}
+
+.now-title {
+  color: #ffffff;
+  font-size: 22px;
+  font-weight: bold;
+  margin-top: 8px;
+  lines: 3;
+  text-overflow: ellipsis;
+}
+
+.empty-txt {
+  color: #cbd5e1;
+  font-size: 21px;
+  margin-top: 8px;
+}
+
+.now-hint {
+  color: #94a3b8;
+  font-size: 17px;
+  margin-top: 8px;
+}
+
+.stat-row {
+  width: 192px;
+  flex-direction: row;
+  justify-content: space-between;
+  margin-bottom: 14px;
+}
+
+.stat-box {
+  width: 60px;
+  height: 76px;
+  border-radius: 18px;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+}
+
+.s-blue { background-color: #13223a; }
+.s-red { background-color: #33161a; }
+.s-slate { background-color: #1a202c; }
+
+.stat-num {
+  color: #ffffff;
+  font-size: 26px;
+  font-weight: bold;
+}
+
+.stat-lbl {
+  color: #cbd5e1;
+  font-size: 16px;
+  margin-top: 2px;
+}
+
+.sec-title {
+  width: 192px;
+  color: #94a3b8;
+  font-size: 19px;
+  margin-bottom: 8px;
+  padding-left: 6px;
+}
+
+.task-card {
+  width: 192px;
+  border-radius: 22px;
+  background-color: #151922;
+  padding: 12px 14px;
+  margin-bottom: 10px;
+  flex-direction: column;
+}
+
+.row-between {
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.p1 {
+  color: #f87171;
+  font-size: 18px;
+  font-weight: bold;
+}
+
+.p2 {
+  color: #fbbf24;
+  font-size: 18px;
+  font-weight: bold;
+}
+
+.due-txt {
+  color: #93c5fd;
+  font-size: 17px;
+}
+
+.state-txt {
+  color: #94a3b8;
+  font-size: 16px;
+}
+
+.task-title {
+  color: #f8fafc;
+  font-size: 21px;
+  margin-top: 6px;
+  lines: 2;
+  text-overflow: ellipsis;
+}
+
+.btn-big {
+  width: 192px;
+  height: 68px;
+  border-radius: 34px;
+  background-color: #2563eb;
+  justify-content: center;
+  align-items: center;
+  margin-top: 6px;
+}
+
+.btn-big-txt {
+  color: #ffffff;
+  font-size: 23px;
+  font-weight: bold;
+}
+
+.toast {
+  color: #86efac;
+  font-size: 20px;
+  margin-top: 10px;
+  text-align: center;
+}
+</style>

@@ -1,0 +1,23 @@
+services:
+  miband-sync:
+    build:
+      context: .
+      args:
+        INSTALL_BLE: "1"
+    image: miband-sync:local
+    container_name: miband-sync
+    restart: unless-stopped
+    # Host network lets the container reach 127.0.0.1:3456 (nutrition-tracker-mcp),
+    # 127.0.0.1:8765 (statebar), and host BlueZ D-Bus for Phase 2 direct BLE.
+    network_mode: host
+    env_file:
+      - .env
+    volumes:
+      - /opt/personal-apps/data/miband:/data
+      # Phase 2 (uncomment after `sudo apt install -y bluez` on NAS host):
+      # - /var/run/dbus:/var/run/dbus
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8778/health', timeout=3).close()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3

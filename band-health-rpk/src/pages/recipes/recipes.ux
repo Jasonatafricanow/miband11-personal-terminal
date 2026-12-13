@@ -1,0 +1,79 @@
+<template>
+  <div class="page">
+    <scroll class="scroller" scroll-y="true">
+      <div class="nav-back" onclick="goBack">
+        <text class="nav-back-txt">‹ 菜谱</text>
+      </div>
+
+      <div class="block-card" if="{{ data.recipes.menus && data.recipes.menus.length > 0 }}">
+        <text class="sec-title">待做菜单</text>
+        <div class="recipe-item" for="{{ data.recipes.menus }}">
+          <text class="recipe-name">{{ $item.title }}</text>
+          <text class="recipe-sub">{{ ($item.dishes || []).join('、') }}</text>
+        </div>
+      </div>
+
+      <div class="block-card">
+        <text class="sec-title">菜谱库</text>
+        <div class="recipe-item" for="{{ data.recipes.cookbook }}">
+          <text class="recipe-name">{{ $item.name }}</text>
+          <text class="recipe-kind">{{ $item.kind || '家常' }}</text>
+        </div>
+        <text class="empty" if="{{ !data.recipes.cookbook || data.recipes.cookbook.length === 0 }}">暂无菜谱</text>
+      </div>
+
+      <div class="block-card">
+        <text class="sec-title">最近做过</text>
+        <div class="recipe-item" for="{{ data.recipes.recent }}">
+          <text class="recipe-name">{{ $item.name }}</text>
+          <text class="recipe-sub">{{ $item.date }}</text>
+        </div>
+      </div>
+    </scroll>
+  </div>
+</template>
+
+<script>
+import router from "@system.router";
+import { DEFAULT_DATA, subscribe } from "../../common/store";
+
+export default {
+  private: { data: DEFAULT_DATA, unsub: null },
+  onInit() {
+    this.unsub = subscribe((state) => { this.data = state; });
+  },
+  onDestroy() {
+    if (this.unsub) this.unsub();
+  },
+  goBack() {
+    router.back();
+  }
+};
+</script>
+
+<style>
+.page { width: 212px; height: 520px; background-color: #000000; }
+.scroller { width: 212px; height: 520px; flex-direction: column; align-items: center; padding: 48px 10px 68px 10px; }
+
+.nav-back {
+  width: 192px; height: 54px; border-radius: 27px;
+  background-color: #18181b; justify-content: center; align-items: center;
+  margin-bottom: 12px;
+}
+.nav-back-txt { color: #ffffff; font-size: 25px; font-weight: bold; }
+
+.block-card {
+  width: 192px; border-radius: 24px; background-color: #102038;
+  padding: 14px; margin-bottom: 12px; flex-direction: column;
+}
+.sec-title { color: #93c5fd; font-size: 22px; font-weight: bold; margin-bottom: 10px; }
+
+.recipe-item {
+  flex-direction: column; padding: 10px 0;
+  border-bottom-width: 1px; border-bottom-color: #1e3a5f;
+}
+.recipe-name { color: #ffffff; font-size: 23px; font-weight: bold; }
+.recipe-kind { color: #fde68a; font-size: 19px; margin-top: 3px; }
+.recipe-sub { color: #cbd5e1; font-size: 19px; margin-top: 3px; }
+.empty { color: #9ca3af; font-size: 20px; }
+</style>

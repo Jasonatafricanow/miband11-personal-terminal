@@ -1,0 +1,183 @@
+<template>
+  <div class="page">
+    <scroll class="scroller" scroll-y="true">
+      <div class="top-bar" onclick="goBack">
+        <text class="back-txt">‹ 返回</text>
+        <text class="prio-tag">P{{ task.prio }}</text>
+      </div>
+
+      <div class="detail-card">
+        <text class="full-title">{{ task.fullTitle || task.title }}</text>
+        <text class="meta-txt" if="{{ task.due }}">截止 {{ task.due }}</text>
+        <text class="next-txt" if="{{ task.next }}">{{ task.next }}</text>
+      </div>
+
+      <div class="act-btn btn-blue" if="{{ !task.isNow }}" onclick="doAction('set_now')">
+        <text class="act-txt">设为 NOW</text>
+      </div>
+
+      <div class="act-btn btn-slate" if="{{ task.isNow }}" onclick="doAction('clear_now')">
+        <text class="act-txt">清空 NOW</text>
+      </div>
+
+      <div class="act-btn btn-green" onclick="doAction('done')">
+        <text class="act-txt">标记完成</text>
+      </div>
+
+      <div class="act-btn btn-amber" onclick="doAction('defer_later')">
+        <text class="act-txt">之后再做</text>
+      </div>
+
+      <text class="toast" if="{{ toast }}">{{ toast }}</text>
+    </scroll>
+  </div>
+</template>
+
+<script>
+import router from "@system.router";
+import { initStore, getSelectedTask, sendWbAction, subscribe } from "../../common/store";
+
+export default {
+  protected: {
+    taskJson: ""
+  },
+  private: {
+    task: { id: "", title: "", fullTitle: "", prio: 2, due: "", next: "", isNow: false },
+    toast: "",
+    unsub: null
+  },
+
+  onInit() {
+    initStore();
+    let t = null;
+    if (this.taskJson) {
+      try {
+        t = JSON.parse(this.taskJson);
+      } catch (e) {}
+    }
+    if (!t) t = getSelectedTask();
+    if (t) this.task = t;
+    this.unsub = subscribe((_state, _status, toast) => {
+      if (toast) {
+        this.toast = toast;
+        if (
+          toast === "已设为 NOW" ||
+          toast === "已标记完成" ||
+          toast === "已推迟" ||
+          toast === "已清空 NOW" ||
+          toast === "已恢复"
+        ) {
+          setTimeout(() => {
+            router.back();
+          }, 800);
+        }
+      }
+    });
+  },
+
+  onDestroy() {
+    if (this.unsub) this.unsub();
+  },
+
+  doAction(act) {
+    sendWbAction(act, this.task.id);
+  },
+
+  goBack() {
+    router.back();
+  }
+};
+</script>
+
+<style>
+.page {
+  width: 212px;
+  height: 520px;
+  background-color: #000000;
+  flex-direction: column;
+}
+
+.scroller {
+  width: 212px;
+  height: 520px;
+  flex-direction: column;
+  align-items: center;
+  padding: 50px 10px 68px 10px;
+}
+
+.top-bar {
+  width: 192px;
+  height: 46px;
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 10px;
+  padding: 0 6px;
+}
+
+.back-txt {
+  color: #60a5fa;
+  font-size: 22px;
+  font-weight: bold;
+}
+
+.prio-tag {
+  color: #f87171;
+  font-size: 20px;
+  font-weight: bold;
+}
+
+.detail-card {
+  width: 192px;
+  border-radius: 22px;
+  background-color: #151922;
+  padding: 14px;
+  margin-bottom: 14px;
+  flex-direction: column;
+}
+
+.full-title {
+  color: #ffffff;
+  font-size: 22px;
+  font-weight: bold;
+}
+
+.meta-txt {
+  color: #93c5fd;
+  font-size: 18px;
+  margin-top: 8px;
+}
+
+.next-txt {
+  color: #cbd5e1;
+  font-size: 18px;
+  margin-top: 8px;
+}
+
+.act-btn {
+  width: 192px;
+  height: 66px;
+  border-radius: 33px;
+  justify-content: center;
+  align-items: center;
+  margin-bottom: 10px;
+}
+
+.btn-blue { background-color: #2563eb; }
+.btn-green { background-color: #16a34a; }
+.btn-amber { background-color: #d97706; }
+.btn-slate { background-color: #475569; }
+
+.act-txt {
+  color: #ffffff;
+  font-size: 23px;
+  font-weight: bold;
+}
+
+.toast {
+  color: #86efac;
+  font-size: 20px;
+  margin-top: 6px;
+  text-align: center;
+}
+</style>

@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "miband-sync"
+version = "0.1.0"
+description = "Dual-path Mi Band 11 local health data collector (NAS BLE + Gadgetbridge DB fallback) for nutrition-tracker-mcp and Statebar."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+ble = [
+    "bleak>=0.22.0",
+    "cryptography>=42.0.0",
+]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+miband-sync = "miband_sync.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["miband_sync*"]
+
+[tool.setuptools.package-data]
+miband_sync = ["wf_assets/*.png", "wf_assets/*.zlib"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

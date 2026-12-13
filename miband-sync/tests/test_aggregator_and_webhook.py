@@ -1,0 +1,207 @@
+"""Tests for daily aggregation and nutrition-tracker-mcp webhook contract compatibility."""
+
+from __future__ import annotations
+
+import json
+import threading
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from miband_sync.aggregator import aggregate_day
+from miband_sync.config import Config
+from miband_sync.raw_store import DailySummaryRow, HealthRawStore, SleepSessionRow
+from miband_sync.webhook_pusher import push_days_to_nutrition
+
+TZ = ZoneInfo("Asia/Shanghai")
+
+
+def _start_mock_nutrition_server():
+    """Mimic nutrition-tracker-mcp /api/health-webhook auth + payload-hash dedup rules."""
+    received: list[dict] = []
+    seen_events: dict[tuple[str, str], str] = {}
+
+    class MockNutrition(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_POST(self):
+            if self.path != "/api/health-webhook":
+                self.send_response(404)
+                self.end_headers()
+                return
+            if self.headers.get("Authorization") != "Bearer test-secret-token":
+                self.send_response(401)
+                self.end_headers()
+                self.wfile.write(b'{"ok":false,"error":"unauthorized"}')
+                return
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            received.append(body)
+            src = f"HEALTH_WEBHOOK:{body.get('source', '')}"
+            results = []
+            for idx, ev in enumerate(body["events"]):
+                key = (src, ev["sourceEventId"])
+                sig = json.dumps(ev, sort_keys=True)
+                if key in seen_events:
+                    if seen_events[key] != sig:
+                        results.append({"index": idx, "ok": False, "error": "sourceEventId conflict"})
+                    else:
+                        results.append({"index": idx, "ok": True, "duplicate": True})
+                else:
+                    seen_events[key] = sig
+                    results.append({"index": idx, "ok": True, "ledgerDate": ev["measuredAt"][:10]})
+            out = json.dumps({"ok": True, "succeeded": len(results), "failed": 0, "results": results}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+    srv = HTTPServer(("127.0.0.1", 0), MockNutrition)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    return srv, f"http://127.0.0.1:{port}/api/health-webhook", received
+
+
+def test_aggregate_and_idempotent_webhook_push(tmp_path: Path) -> None:
+    store = HealthRawStore(tmp_path / "health_raw.db")
+    start_ms = int(datetime(2026, 12, 11, 23, 40, tzinfo=TZ).timestamp() * 1000)
+    wake_ms = int(datetime(2026, 12, 12, 7, 10, tzinfo=TZ).timestamp() * 1000)
+    store.upsert_sleep_sessions(
+        [
+            SleepSessionRow(
+                device_id="miband11-eeff",
+                start_ts_ms=start_ms,
+                wakeup_ts_ms=wake_ms,
+                into_bed_ts_ms=start_ms,
+                wake_date="2026-12-12",
+                is_awake=0,
+                total_min=450,
+                deep_min=108,
+                light_min=252,
+                rem_min=90,
+                awake_min=10,
+                source="gadgetbridge_db",
+            )
+        ]
+    )
+    store.upsert_daily_summaries(
+        [
+            DailySummaryRow(
+                device_id="miband11-eeff",
+                day_date="2026-12-12",
+                ts_ms=wake_ms + 3600_000,
+                steps=3200,
+                hr_resting=54,
+                hr_avg=65,
+                hr_min=48,
+                hr_max=110,
+                spo2_avg=98,
+                spo2_min=95,
+                spo2_max=99,
+                stress_avg=30,
+                stress_min=18,
+                stress_max=55,
+                calories=1700,
+                active_calories=180,
+                standing=6,
+                recovery_hours=10,
+                vitality_current=50,
+                source="gadgetbridge_db",
+            )
+        ]
+    )
+
+    now_dt = datetime(2026, 12, 12, 10, 0, tzinfo=TZ)
+    rec = aggregate_day(store, "2026-12-12", device_id="miband11-eeff", tz=TZ, now_dt=now_dt)
+    assert rec.sleep_hours == 7.5
+    assert rec.deep_sleep_pct == 24.0
+    assert rec.rhr_bpm == 54
+    assert rec.steps == 3200
+    assert rec.active_kcal == 180
+    # Today's measuredAt must never be in the future
+    assert datetime.fromisoformat(rec.measured_at) <= now_dt
+
+    srv, url, received = _start_mock_nutrition_server()
+    try:
+        cfg = Config(
+            data_dir=tmp_path,
+            raw_db_path=tmp_path / "health_raw.db",
+            inbox_dir=tmp_path / "inbox",
+            archive_dir=tmp_path / "archive",
+            timezone="Asia/Shanghai",
+            device_id="miband11-eeff",
+            listen_host="127.0.0.1",
+            listen_port=0,
+            ingest_token="",
+            max_upload_bytes=1024 * 1024,
+            watch_interval_sec=30,
+            nutrition_webhook_url=url,
+            nutrition_webhook_token="test-secret-token",
+            nutrition_member_id="owner",
+            nutrition_source="miband11",
+            nutrition_push_enabled=True,
+            statebar_url="http://127.0.0.1:8765/v1/observe",
+            statebar_token="",
+            statebar_subject_id="xiyue-user",
+            statebar_push_enabled=False,
+            ble_adapter="hci0",
+            ble_mac="",
+            ble_mac_suffix="EE:FF",
+            ble_authkey_file=None,
+            ble_authkey_hex="",
+        )
+
+        # 1st push sends 1 event
+        p1 = push_days_to_nutrition(store, cfg, now_dt=now_dt)
+        assert p1.pushed_ok == 1
+        assert p1.pushed_failed == 0
+        assert len(received) == 1
+        assert received[0]["memberId"] == "owner"
+        assert received[0]["source"] == "miband11"
+        first_event_id = received[0]["events"][0]["sourceEventId"]
+
+        # 2nd push with no changes is skipped locally (zero redundant HTTP calls)
+        p2 = push_days_to_nutrition(store, cfg, now_dt=now_dt)
+        assert p2.skipped_unchanged == 1
+        assert p2.pushed_ok == 0
+        assert len(received) == 1
+
+        # Later in the day, steps grow from 3200 -> 7800: must produce NEW content-addressed sourceEventId
+        store.upsert_daily_summaries(
+            [
+                DailySummaryRow(
+                    device_id="miband11-eeff",
+                    day_date="2026-12-12",
+                    ts_ms=wake_ms + 8 * 3600_000,
+                    steps=7800,
+                    hr_resting=54,
+                    hr_avg=67,
+                    hr_min=48,
+                    hr_max=124,
+                    spo2_avg=98,
+                    spo2_min=95,
+                    spo2_max=99,
+                    stress_avg=31,
+                    stress_min=18,
+                    stress_max=55,
+                    calories=2100,
+                    active_calories=340,
+                    standing=11,
+                    recovery_hours=10,
+                    vitality_current=70,
+                    source="nas_ble",
+                )
+            ]
+        )
+        p3 = push_days_to_nutrition(store, cfg, now_dt=datetime(2026, 12, 12, 18, 0, tzinfo=TZ))
+        assert p3.pushed_ok == 1
+        assert p3.pushed_failed == 0
+        second_event_id = received[1]["events"][0]["sourceEventId"]
+        assert second_event_id != first_event_id
+        assert received[1]["events"][0]["steps"] == 7800
+    finally:
+        srv.shutdown()

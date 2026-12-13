@@ -1,0 +1,52 @@
+{
+  "package": "com.jason.healthband",
+  "name": "个人健康",
+  "versionName": "0.3.4",
+  "versionCode": 8,
+  "minPlatformVersion": 1000,
+  "icon": "/common/logo.png",
+  "deviceTypeList": [
+    "watch"
+  ],
+  "features": [
+    {
+      "name": "system.interconnect"
+    },
+    {
+      "name": "system.storage"
+    },
+    {
+      "name": "system.file"
+    },
+    {
+      "name": "system.router"
+    },
+    {
+      "name": "system.app"
+    }
+  ],
+  "config": {
+    "logLevel": "log",
+    "designWidth": 212
+  },
+  "router": {
+    "entry": "pages/index",
+    "pages": {
+      "pages/index": {
+        "component": "index"
+      },
+      "pages/diet": {
+        "component": "diet"
+      },
+      "pages/recipes": {
+        "component": "recipes"
+      },
+      "pages/supplements": {
+        "component": "supplements"
+      },
+      "pages/sleep": {
+        "component": "sleep"
+      }
+    }
+  }
+}

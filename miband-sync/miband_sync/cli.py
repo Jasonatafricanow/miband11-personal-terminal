@@ -1,0 +1,687 @@
+"""Command-line entrypoint for miband-sync."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import sys
+from dataclasses import asdict
+from pathlib import Path
+
+from . import ble_probe
+from .aggregator import aggregate_day
+from .band_bridge import build_band_summary, forward_band_dose_action
+from .config import Config
+from .gb_importer import import_gadgetbridge_file
+from .miwear_ble import load_auth_key, redact_auth_key
+from .raw_store import HealthRawStore
+from .server import IngestPipeline, run_server
+from .webhook_pusher import push_days_to_nutrition
+from .watchface_builder import build_dashboard_watchface
+from .workbench_bridge import build_workbench_summary, forward_workbench_action, forward_workbench_decision
+from .xiaomi_health import commit_parsed_files, parse_activity_file
+from .xiaomi_v2 import XiaomiBleV2Client, build_health_calendar_events
+
+
+def main(argv: list[str] | None = None) -> int:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+    )
+    parser = argparse.ArgumentParser(
+        prog="miband-sync",
+        description="Mi Band 11 dual-path local health sync (NAS BLE + Gadgetbridge DB fallback)",
+    )
+    parser.add_argument("--data-dir", default="", help="Override MIBAND_DATA_DIR")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_import = sub.add_parser("import-db", help="Import a Gadgetbridge .db or .zip export into health_raw.db")
+    p_import.add_argument("path", help="Path to Gadgetbridge.db or Gadgetbridge.zip")
+    p_import.add_argument("--push", action="store_true", help="Also push affected days to nutrition-tracker-mcp")
+    p_import.add_argument("--dry-run", action="store_true", help="Preview webhook payloads without POSTing")
+    p_import.add_argument("--no-archive", action="store_true", help="Do not copy input file into archive_dir")
+
+    p_push = sub.add_parser("push-nutrition", help="Push pending daily records to nutrition-tracker-mcp webhook")
+    p_push.add_argument("--since", default=None, help="Only consider dates >= YYYY-MM-DD")
+    p_push.add_argument("--force", action="store_true", help="Re-send even if identical payload was pushed")
+    p_push.add_argument("--dry-run", action="store_true", help="Print events without sending HTTP requests")
+
+    p_daily = sub.add_parser("daily", help="Print aggregated daily health records from health_raw.db")
+    p_daily.add_argument("--since", default=None, help="Filter dates >= YYYY-MM-DD")
+
+    sub.add_parser("status", help="Show raw store counts and last ingest status")
+    sub.add_parser("band-summary", help="Print compact 4-module JSON payload for Mi Band 11 UI")
+    sub.add_parser("wb-summary", help="Print compact WorkBench JSON payload for Mi Band 11 UI")
+    sub.add_parser("scan-inbox", help="Run one-shot scan of inbox directory (SMB / Feiniu Sync)")
+    sub.add_parser("serve", help="Run HTTP ingest/query server + inbox folder watcher")
+
+    p_ble = sub.add_parser("ble-probe", help="Phase 2: safe read-only BLE scan & GATT inspector on NAS hci0")
+    p_ble.add_argument("--adapter", default="", help="BlueZ adapter (default from MIBAND_BLE_ADAPTER / hci0)")
+    p_ble.add_argument("--mac", default="", help="Exact MAC address")
+    p_ble.add_argument("--mac-suffix", default="", help="MAC suffix filter (default: EE:FF)")
+    p_ble.add_argument("--timeout", type=float, default=12.0, help="Scan timeout seconds")
+    p_ble.add_argument("--inspect-gatt", action="store_true", help="Connect read-only and list GATT characteristics")
+
+    p_hs = sub.add_parser("ble-handshake", help="Connect to Mi Band 11 via V2 encrypted SPP/BLE and read info/battery/RPKs")
+    p_hs.add_argument("--mac", default="", help="Override MIBAND_BLE_MAC")
+    p_hs.add_argument("--transport", choices=["spp", "ble"], default="spp", help="Transport: spp (BT Classic RFCOMM ch5, default) or ble")
+    p_hs.add_argument("--timeout", type=float, default=15.0, help="Connect timeout seconds")
+    p_hs.add_argument("--sync-calendar", action="store_true", help="Also push 4-module health summary to Calendar widget")
+    p_hs.add_argument("--sync-rpk", default="", help="Also push 4-module JSON to installed RPK package (e.g. com.jason.healthband)")
+
+    p_sb = sub.add_parser("sync-band", help="One-shot direct SPP sync: pull sleep/naps/vitals -> raw DB -> nutrition-tracker -> Calendar/RPK")
+    p_sb.add_argument("--mac", default="", help="Override MIBAND_BLE_MAC")
+    p_sb.add_argument("--timeout", type=float, default=15.0, help="Connect timeout seconds")
+    p_sb.add_argument("--no-push", action="store_true", help="Do not push to nutrition-tracker-mcp webhook")
+    p_sb.add_argument("--sync-calendar", action="store_true", help="Also refresh Calendar widget after sync")
+    p_sb.add_argument("--sync-rpk", default="", help="Also push updated summary JSON to RPK package")
+    p_sb.add_argument("--ack-on-device", action="store_true", help="Ack/clear fetched files on band (default: keep intact)")
+
+    p_dm = sub.add_parser("ble-daemon", help="Continuous study daemon: SPP auto-reconnect, sleep/vitals sync, live RPK bridge")
+    p_dm.add_argument("--mac", default="", help="Override MIBAND_BLE_MAC")
+    p_dm.add_argument("--health-interval", type=int, default=600, help="Seconds between activity/sleep pulls (default 600)")
+    p_dm.add_argument("--ui-interval", type=int, default=120, help="Seconds between Calendar widget refresh checks (default 120)")
+    p_dm.add_argument("--sync-calendar", action="store_true", help="Also push summary cards to native Calendar widget")
+    p_dm.add_argument(
+        "--no-auto-push-rpk",
+        action="store_true",
+        help="Disable change-triggered auto-launch sync for Health/WorkBench QuickApps",
+    )
+    p_dm.add_argument(
+        "--auto-push-interval",
+        type=int,
+        default=60,
+        help="Seconds between checking Health/WorkBench data changes for auto-push (default 60)",
+    )
+    p_dm.add_argument(
+        "--auto-push-cooldown",
+        type=int,
+        default=180,
+        help="Minimum seconds between auto-push launches per QuickApp (default 180)",
+    )
+    p_dm.add_argument(
+        "--rpk-packages",
+        default="com.jason.healthband,com.jason.workbench",
+        help="Comma-separated Vela QuickApp package IDs to keep CONNECTED",
+    )
+
+    p_inst = sub.add_parser("install-rpk", help="Install/update a Vela .rpk directly onto Mi Band 11 over SPP")
+    p_inst.add_argument("rpk_path", help="Path to compiled .rpk file")
+    p_inst.add_argument("--mac", default="", help="Override MIBAND_BLE_MAC")
+    p_inst.add_argument("--timeout", type=float, default=20.0, help="Connect timeout seconds")
+
+    p_wf = sub.add_parser("watchface-list", help="List installed watchfaces on Mi Band 11")
+    p_wf.add_argument("--mac", default="", help="Override MIBAND_BLE_MAC")
+    p_wf.add_argument("--timeout", type=float, default=15.0, help="Connect timeout seconds")
+
+    p_wfi = sub.add_parser("install-watchface", help="Install a WatchFace V2 (.face/.bin) directly onto Mi Band 11")
+    p_wfi.add_argument("face_path", help="Path to .face/.bin file")
+    p_wfi.add_argument("--mac", default="", help="Override MIBAND_BLE_MAC")
+    p_wfi.add_argument("--activate", action="store_true", help="Immediately activate after install")
+    p_wfi.add_argument("--timeout", type=float, default=20.0, help="Connect timeout seconds")
+
+    p_wfb = sub.add_parser("build-watchface", help="Build live JasonHub Lua watchface seeded with current Health + WorkBench data")
+    p_wfb.add_argument("--out", default="", help="Output .face path (default: <data_dir>/rpk/jason_hub_v1.face)")
+    p_wfb.add_argument("--id", default="167299100", help="Numeric watchface ID")
+    p_wfb.add_argument("--name", default="个人中枢", help="Watchface display name")
+    p_wfb.add_argument("--install", action="store_true", help="Also OTA-install directly onto Mi Band 11")
+    p_wfb.add_argument("--activate", action="store_true", help="Also activate after install")
+
+    args = parser.parse_args(argv)
+    config = Config.from_env(Path(args.data_dir) if args.data_dir else None)
+    store = HealthRawStore(config.raw_db_path)
+
+    if args.cmd == "import-db":
+        if args.push and not args.dry_run:
+            pipeline = IngestPipeline(config, store)
+            out = pipeline.ingest_file(Path(args.path), push=True, archive=not args.no_archive)
+        else:
+            report = import_gadgetbridge_file(
+                Path(args.path),
+                store,
+                device_id=config.device_id,
+                tz=config.tzinfo,
+                mac_suffix=config.ble_mac_suffix,
+            )
+            out = {"ok": True, "import": asdict(report)}
+            if args.dry_run and report.affected_dates:
+                ps = push_days_to_nutrition(store, config, dates=report.affected_dates, dry_run=True)
+                out["nutritionPush"] = asdict(ps)
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "push-nutrition":
+        ps = push_days_to_nutrition(
+            store, config, since=args.since, force=args.force, dry_run=args.dry_run
+        )
+        print(json.dumps(asdict(ps), ensure_ascii=False, indent=2))
+        return 0 if ps.pushed_failed == 0 else 1
+
+    if args.cmd == "daily":
+        dates = store.list_all_dates(device_id=config.device_id, since=args.since)
+        days = [aggregate_day(store, d, device_id=config.device_id, tz=config.tzinfo).to_dict() for d in dates]
+        print(json.dumps({"ok": True, "count": len(days), "days": days}, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "status":
+        print(json.dumps({"ok": True, "dbPath": str(config.raw_db_path), **store.stats()}, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "band-summary":
+        print(json.dumps(build_band_summary(store, config), ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "wb-summary":
+        print(json.dumps(build_workbench_summary(config), ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "scan-inbox":
+        pipeline = IngestPipeline(config, store)
+        results = pipeline.scan_inbox_once()
+        print(json.dumps({"ok": True, "processed": len(results), "results": results}, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "serve":
+        run_server(config, store)
+        return 0
+
+    if args.cmd == "ble-probe":
+        ble_args = [
+            "--adapter",
+            args.adapter or config.ble_adapter,
+            "--mac",
+            args.mac or config.ble_mac,
+            "--mac-suffix",
+            args.mac_suffix or config.ble_mac_suffix,
+            "--timeout",
+            str(args.timeout),
+        ]
+        if args.inspect_gatt:
+            ble_args.append("--inspect-gatt")
+        return ble_probe.main(ble_args)
+
+    if args.cmd == "ble-handshake":
+        mac = (args.mac or config.ble_mac).strip()
+        if not mac:
+            print(json.dumps({"ok": False, "error": "MIBAND_BLE_MAC is required"}, ensure_ascii=False), file=sys.stderr)
+            return 1
+        key = load_auth_key(config.ble_authkey_hex, config.ble_authkey_file)
+
+        async def _run_hs() -> dict:
+            client = XiaomiBleV2Client(mac, key, adapter=config.ble_adapter, transport=args.transport)
+            try:
+                await client.connect_and_authenticate(timeout=args.timeout)
+                dev_info = await client.fetch_device_info()
+                bat = await client.fetch_battery()
+                rpks = await client.fetch_rpk_list()
+                res: dict = {
+                    "ok": True,
+                    "mac": mac,
+                    "authKey": redact_auth_key(key),
+                    "deviceInfo": asdict(dev_info) if dev_info else None,
+                    "battery": asdict(bat) if bat else None,
+                    "rpks": [{"id": r.app_id, "name": r.name, "shaLen": len(r.sha)} for r in rpks],
+                }
+                if args.sync_calendar or args.sync_rpk:
+                    summary = build_band_summary(store, config)
+                    if args.sync_calendar:
+                        events = build_health_calendar_events(summary, config.tzinfo)
+                        await client.sync_calendar_events(events)
+                        res["calendarSynced"] = [e.title for e in events]
+                    if args.sync_rpk:
+                        sent = await client.send_rpk_json(args.sync_rpk, summary)
+                        res["rpkSynced"] = {"package": args.sync_rpk, "sent": sent}
+                return res
+            finally:
+                await client.disconnect()
+
+        try:
+            out = asyncio.run(_run_hs())
+        except Exception as exc:
+            msg = str(exc) or type(exc).__name__
+            print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {msg}"}, ensure_ascii=False, indent=2), file=sys.stderr)
+            return 1
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "sync-band":
+        mac = (args.mac or config.ble_mac).strip()
+        if not mac:
+            print(json.dumps({"ok": False, "error": "MIBAND_BLE_MAC is required"}, ensure_ascii=False), file=sys.stderr)
+            return 1
+        key = load_auth_key(config.ble_authkey_hex, config.ble_authkey_file)
+
+        async def _run_sync() -> dict:
+            client = XiaomiBleV2Client(mac, key, adapter=config.ble_adapter, transport="spp")
+            try:
+                await client.connect_and_authenticate(timeout=args.timeout)
+                raw_bin_dir = config.data_dir / "raw_bin"
+                raw_files = await client.fetch_activity_files(
+                    raw_bin_dir=raw_bin_dir,
+                    ack_on_device=args.ack_on_device,
+                )
+                parsed = [
+                    parse_activity_file(
+                        fid,
+                        data,
+                        device_id=config.device_id,
+                        tz=config.tzinfo,
+                        source="nas_ble",
+                    )
+                    for fid, data in raw_files
+                ]
+                counts = commit_parsed_files(store, parsed, source="nas_ble")
+                res: dict = {
+                    "ok": True,
+                    "mac": mac,
+                    "files": [
+                        {
+                            "label": pf.file_id.label,
+                            "filename": pf.file_id.filename,
+                            "bytes": pf.raw_len,
+                            "parser": pf.parser_name,
+                            "sleepSessions": len(pf.sleep_sessions),
+                            "sleepStages": len(pf.sleep_stages),
+                            "dailySummaries": len(pf.daily_summaries),
+                            "activityMinutes": len(pf.activity_minutes),
+                        }
+                        for pf in parsed
+                    ],
+                    "ingested": counts,
+                }
+                affected = counts.get("affected_dates") or []
+                if affected and not args.no_push:
+                    ps = push_days_to_nutrition(store, config, dates=affected)
+                    res["nutritionPush"] = asdict(ps)
+                res["daily"] = [
+                    aggregate_day(store, d, device_id=config.device_id, tz=config.tzinfo).to_dict()
+                    for d in affected
+                ]
+                if args.sync_calendar or args.sync_rpk:
+                    summary = build_band_summary(store, config)
+                    if args.sync_calendar:
+                        events = build_health_calendar_events(summary, config.tzinfo)
+                        await client.sync_calendar_events(events)
+                        res["calendarSynced"] = [e.title for e in events]
+                    if args.sync_rpk:
+                        sent = await client.send_rpk_json(args.sync_rpk, summary)
+                        res["rpkSynced"] = {"package": args.sync_rpk, "sent": sent}
+                return res
+            finally:
+                await client.disconnect()
+
+        try:
+            out = asyncio.run(_run_sync())
+        except Exception as exc:
+            msg = str(exc) or type(exc).__name__
+            print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {msg}"}, ensure_ascii=False, indent=2), file=sys.stderr)
+            return 1
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "ble-daemon":
+        import hashlib
+        import time
+
+        mac = (args.mac or config.ble_mac).strip()
+        if not mac:
+            print(json.dumps({"ok": False, "error": "MIBAND_BLE_MAC is required"}, ensure_ascii=False), file=sys.stderr)
+            return 1
+        key = load_auth_key(config.ble_authkey_hex, config.ble_authkey_file)
+        log = logging.getLogger("miband_sync.daemon")
+
+        async def _run_daemon() -> None:
+            backoff = 5
+            last_cal_hash = ""
+            auto_push_enabled = not args.no_auto_push_rpk
+            state_path = config.data_dir / "auto_push_state.json"
+
+            def _load_push_hashes() -> dict[str, str]:
+                try:
+                    if state_path.is_file():
+                        d = json.loads(state_path.read_text(encoding="utf-8"))
+                        if isinstance(d, dict):
+                            return {str(k): str(v) for k, v in d.items()}
+                except Exception:
+                    pass
+                return {}
+
+            def _save_push_hashes(hashes: dict[str, str]) -> None:
+                try:
+                    state_path.parent.mkdir(parents=True, exist_ok=True)
+                    state_path.write_text(json.dumps(hashes, ensure_ascii=False, indent=2), encoding="utf-8")
+                except Exception:
+                    pass
+
+            def _content_hash(obj: dict) -> str:
+                clean = {
+                    k: v
+                    for k, v in obj.items()
+                    if k not in ("updatedAt", "autoClose", "actionResult")
+                }
+                return hashlib.sha256(
+                    json.dumps(clean, sort_keys=True, ensure_ascii=False).encode("utf-8")
+                ).hexdigest()
+
+            last_rpk_hashes = _load_push_hashes()
+            last_auto_push_ts: dict[str, float] = {}
+            pending_auto_close: dict[str, float] = {}
+
+            while True:
+                loop = asyncio.get_running_loop()
+                rpk_queue: asyncio.Queue[tuple] = asyncio.Queue()
+
+                def _on_rpk(ref, payload: bytes) -> None:
+                    loop.call_soon_threadsafe(rpk_queue.put_nowait, (ref, payload))
+
+                client = XiaomiBleV2Client(
+                    mac,
+                    key,
+                    adapter=config.ble_adapter,
+                    transport="spp",
+                    on_rpk_message=_on_rpk,
+                    auto_accept_rpk=True,
+                )
+                try:
+                    await client.connect_and_authenticate(timeout=15.0)
+                    backoff = 5
+                    bat = await client.fetch_battery()
+                    await client.fetch_rpk_list()
+                    installed_pkgs = {a.app_id for a in client.rpk_apps}
+                    for pkg in [p.strip() for p in args.rpk_packages.split(",") if p.strip()]:
+                        if await client.sync_rpk_status(pkg, connected=True):
+                            log.info("Notified band: %s companion status = CONNECTED", pkg)
+                    log.info("Daemon online with %s (battery=%s%%)", mac, bat.level if bat else "?")
+
+                    last_health_ts = 0.0
+                    last_ui_ts = 0.0
+                    last_push_check_ts = time.monotonic() - max(0, args.auto_push_interval - 10)
+                    pending_auto_close.clear()
+
+                    while not client.disconnected_event.is_set():
+                        now_m = time.monotonic()
+
+                        # 1. Periodic health/sleep/nap pull
+                        if now_m - last_health_ts >= args.health_interval:
+                            try:
+                                raw_files = await client.fetch_activity_files(
+                                    raw_bin_dir=config.data_dir / "raw_bin",
+                                    ack_on_device=False,
+                                )
+                                parsed = [
+                                    parse_activity_file(
+                                        fid, data, device_id=config.device_id, tz=config.tzinfo, source="nas_ble"
+                                    )
+                                    for fid, data in raw_files
+                                ]
+                                counts = commit_parsed_files(store, parsed, source="nas_ble")
+                                affected = counts.get("affected_dates") or []
+                                if affected:
+                                    ps = await asyncio.to_thread(push_days_to_nutrition, store, config, dates=affected)
+                                    log.info(
+                                        "Health sync done: files=%d sleep=%d min=%d pushed_ok=%d",
+                                        counts["files"],
+                                        counts["sleep_sessions"],
+                                        counts["activity_minutes"],
+                                        ps.pushed_ok,
+                                    )
+                                last_health_ts = time.monotonic()
+                            except Exception as exc:
+                                log.warning("Health sync cycle error: %s", exc)
+                                last_health_ts = time.monotonic()
+
+                        # 2. Optional Calendar widget refresh when summary changes
+                        if args.sync_calendar and (now_m - last_ui_ts >= args.ui_interval):
+                            try:
+                                summary = await asyncio.to_thread(build_band_summary, store, config)
+                                cal_hash = _content_hash(summary)
+                                if cal_hash != last_cal_hash:
+                                    events = build_health_calendar_events(summary, config.tzinfo)
+                                    await client.sync_calendar_events(events)
+                                    last_cal_hash = cal_hash
+                                    log.info("Refreshed native Calendar widget (%d cards)", len(events))
+                                last_ui_ts = time.monotonic()
+                            except Exception as exc:
+                                log.warning("Calendar widget refresh error: %s", exc)
+                                last_ui_ts = time.monotonic()
+
+                        # 2b. Change-triggered auto-push via RPK_LAUNCH + autoClose (at most 1 app per check)
+                        active_auto = any(now_m <= dl for dl in pending_auto_close.values())
+                        if auto_push_enabled and not active_auto and (now_m - last_push_check_ts >= args.auto_push_interval):
+                            last_push_check_ts = now_m
+                            try:
+                                launched_pkg = None
+                                if "com.jason.healthband" in installed_pkgs:
+                                    pkg = "com.jason.healthband"
+                                    if now_m - last_auto_push_ts.get(pkg, -9999.0) >= args.auto_push_cooldown:
+                                        h_sum = await asyncio.to_thread(build_band_summary, store, config)
+                                        h_hash = _content_hash(h_sum)
+                                        if h_hash != last_rpk_hashes.get(pkg):
+                                            if await client.launch_rpk(pkg):
+                                                pending_auto_close[pkg] = time.monotonic() + 15.0
+                                                last_auto_push_ts[pkg] = time.monotonic()
+                                                launched_pkg = pkg
+                                                log.info("Auto-push: %s changed -> launched for 0.5s silent sync", pkg)
+                                if not launched_pkg and "com.jason.workbench" in installed_pkgs:
+                                    pkg = "com.jason.workbench"
+                                    if now_m - last_auto_push_ts.get(pkg, -9999.0) >= args.auto_push_cooldown:
+                                        wb_sum = await asyncio.to_thread(build_workbench_summary, config)
+                                        if wb_sum.get("ok"):
+                                            w_hash = _content_hash(wb_sum)
+                                            if w_hash != last_rpk_hashes.get(pkg):
+                                                if await client.launch_rpk(pkg):
+                                                    pending_auto_close[pkg] = time.monotonic() + 15.0
+                                                    last_auto_push_ts[pkg] = time.monotonic()
+                                                    launched_pkg = pkg
+                                                    log.info("Auto-push: %s changed -> launched for 0.5s silent sync", pkg)
+                            except Exception as exc:
+                                log.warning("Auto-push check error: %s", exc)
+
+                        # 3. Wait briefly for incoming RPK messages or disconnect
+                        try:
+                            ref, payload = await asyncio.wait_for(rpk_queue.get(), timeout=2.0)
+                            try:
+                                msg = json.loads(payload.decode("utf-8", errors="replace"))
+                            except json.JSONDecodeError:
+                                msg = {}
+                            cmd_name = msg.get("cmd") or msg.get("action")
+                            pkg_id = ref.app_id if ref else ""
+                            log.info("Live RPK command from %s: %s", pkg_id or "?", msg)
+
+                            def _consume_auto_close(p: str) -> bool:
+                                dl = pending_auto_close.get(p)
+                                if dl is not None and time.monotonic() <= dl:
+                                    pending_auto_close.pop(p, None)
+                                    return True
+                                pending_auto_close.pop(p, None)
+                                return False
+
+                            if cmd_name == "log_dose" and msg.get("medication"):
+                                status, _resp = await asyncio.to_thread(
+                                    forward_band_dose_action,
+                                    config,
+                                    medication=str(msg["medication"]),
+                                    amount=str(msg.get("amount") or "1份"),
+                                )
+                                log.info("Forwarded band dose check-in %s -> HTTP %s", msg["medication"], status)
+                                summary = await asyncio.to_thread(build_band_summary, store, config)
+                                last_rpk_hashes["com.jason.healthband"] = _content_hash(summary)
+                                _save_push_hashes(last_rpk_hashes)
+                                if ref:
+                                    await client.reply_rpk_json(ref, summary)
+                                if args.sync_calendar:
+                                    events = build_health_calendar_events(summary, config.tzinfo)
+                                    await client.sync_calendar_events(events)
+                                    last_cal_hash = ""
+                            elif cmd_name == "get_summary":
+                                summary = await asyncio.to_thread(build_band_summary, store, config)
+                                last_rpk_hashes["com.jason.healthband"] = _content_hash(summary)
+                                _save_push_hashes(last_rpk_hashes)
+                                if _consume_auto_close(pkg_id or "com.jason.healthband"):
+                                    summary = dict(summary, autoClose=True)
+                                    log.info("Replying get_summary with autoClose=True")
+                                if ref:
+                                    await client.reply_rpk_json(ref, summary)
+                            elif cmd_name == "wb_today":
+                                wb = await asyncio.to_thread(build_workbench_summary, config)
+                                if wb.get("ok"):
+                                    last_rpk_hashes["com.jason.workbench"] = _content_hash(wb)
+                                    _save_push_hashes(last_rpk_hashes)
+                                if _consume_auto_close(pkg_id or "com.jason.workbench"):
+                                    wb = dict(wb, autoClose=True)
+                                    log.info("Replying wb_today with autoClose=True")
+                                if ref:
+                                    await client.reply_rpk_json(ref, wb)
+                            elif cmd_name == "wb_action":
+                                status, wb = await asyncio.to_thread(
+                                    forward_workbench_action,
+                                    config,
+                                    action=str(msg.get("action") or ""),
+                                    task_id=str(msg.get("taskId") or msg.get("task_id") or ""),
+                                    reason=str(msg.get("reason") or ""),
+                                )
+                                log.info("Forwarded WorkBench action %s -> HTTP %s", msg.get("action"), status)
+                                if wb.get("ok"):
+                                    last_rpk_hashes["com.jason.workbench"] = _content_hash(wb)
+                                    _save_push_hashes(last_rpk_hashes)
+                                if ref:
+                                    await client.reply_rpk_json(ref, wb)
+                            elif cmd_name == "wb_caps":
+                                log.info("BAND11_LUA_CAPS: %s", msg.get("caps") or "")
+                            elif cmd_name == "wb_decision":
+                                status, wb = await asyncio.to_thread(
+                                    forward_workbench_decision,
+                                    config,
+                                    request_id=str(msg.get("requestId") or msg.get("request_id") or ""),
+                                    item_type=str(msg.get("itemType") or "human_action"),
+                                    decision=str(msg.get("decision") or ""),
+                                    label=str(msg.get("label") or ""),
+                                )
+                                log.info("Recorded WorkBench wrist decision %s (%s) -> %s", msg.get("requestId"), msg.get("decision"), status)
+                                if wb.get("ok"):
+                                    last_rpk_hashes["com.jason.workbench"] = _content_hash(wb)
+                                    _save_push_hashes(last_rpk_hashes)
+                                if ref:
+                                    await client.reply_rpk_json(ref, wb)
+                        except asyncio.TimeoutError:
+                            pass
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    log.info("Band not reachable or disconnected (%s); retrying in %ds...", exc, backoff)
+                finally:
+                    await client.disconnect()
+                await asyncio.sleep(backoff)
+                backoff = min(30, backoff * 2)
+
+        try:
+            asyncio.run(_run_daemon())
+        except KeyboardInterrupt:
+            return 0
+        return 0
+
+    if args.cmd == "install-rpk":
+        mac = (args.mac or config.ble_mac).strip()
+        if not mac:
+            print(json.dumps({"ok": False, "error": "MIBAND_BLE_MAC is required"}, ensure_ascii=False), file=sys.stderr)
+            return 1
+        key = load_auth_key(config.ble_authkey_hex, config.ble_authkey_file)
+
+        async def _run_install() -> dict:
+            client = XiaomiBleV2Client(mac, key, adapter=config.ble_adapter, transport="spp")
+            try:
+                await client.connect_and_authenticate(timeout=args.timeout)
+                return await client.install_rpk(Path(args.rpk_path))
+            finally:
+                await client.disconnect()
+
+        try:
+            out = asyncio.run(_run_install())
+        except Exception as exc:
+            print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False, indent=2), file=sys.stderr)
+            return 1
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0 if out.get("ok") else 1
+
+    if args.cmd == "watchface-list":
+        mac = (args.mac or config.ble_mac).strip()
+        if not mac:
+            print(json.dumps({"ok": False, "error": "MIBAND_BLE_MAC is required"}, ensure_ascii=False), file=sys.stderr)
+            return 1
+        key = load_auth_key(config.ble_authkey_hex, config.ble_authkey_file)
+
+        async def _run_wf() -> dict:
+            client = XiaomiBleV2Client(mac, key, adapter=config.ble_adapter, transport="spp")
+            try:
+                await client.connect_and_authenticate(timeout=args.timeout)
+                wfs = await client.fetch_watchface_list()
+                return {"ok": True, "watchfaces": [asdict(w) for w in wfs]}
+            finally:
+                await client.disconnect()
+
+        try:
+            out = asyncio.run(_run_wf())
+        except Exception as exc:
+            print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False, indent=2), file=sys.stderr)
+            return 1
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "install-watchface":
+        mac = (args.mac or config.ble_mac).strip()
+        if not mac:
+            print(json.dumps({"ok": False, "error": "MIBAND_BLE_MAC is required"}, ensure_ascii=False), file=sys.stderr)
+            return 1
+        key = load_auth_key(config.ble_authkey_hex, config.ble_authkey_file)
+
+        async def _run_wfi() -> dict:
+            client = XiaomiBleV2Client(mac, key, adapter=config.ble_adapter, transport="spp")
+            try:
+                await client.connect_and_authenticate(timeout=args.timeout)
+                return await client.install_watchface(Path(args.face_path), activate=args.activate)
+            finally:
+                await client.disconnect()
+
+        try:
+            out = asyncio.run(_run_wfi())
+        except Exception as exc:
+            print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False, indent=2), file=sys.stderr)
+            return 1
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0 if out.get("ok") else 1
+
+    if args.cmd == "build-watchface":
+        health_s = build_band_summary(store, config)
+        wb_s = build_workbench_summary(config)
+        out_path = Path(args.out) if args.out else (config.data_dir / "rpk" / "jason_hub_v1.face")
+        built = build_dashboard_watchface(
+            out_path,
+            health_summary=health_s,
+            wb_summary=wb_s,
+            wf_id=args.id,
+            name=args.name,
+        )
+        res: dict = {"ok": True, "path": str(built), "size": built.stat().st_size, "id": args.id, "name": args.name}
+        if args.install:
+            mac = (config.ble_mac).strip()
+            key = load_auth_key(config.ble_authkey_hex, config.ble_authkey_file)
+
+            async def _run_inst() -> dict:
+                client = XiaomiBleV2Client(mac, key, adapter=config.ble_adapter, transport="spp")
+                try:
+                    await client.connect_and_authenticate(timeout=20.0)
+                    return await client.install_watchface(built, activate=args.activate)
+                finally:
+                    await client.disconnect()
+
+            res["install"] = asyncio.run(_run_inst())
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

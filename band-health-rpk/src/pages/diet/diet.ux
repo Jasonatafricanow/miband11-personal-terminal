@@ -1,0 +1,106 @@
+<template>
+  <div class="page">
+    <scroll class="scroller" scroll-y="true">
+      <div class="nav-back" onclick="goBack">
+        <text class="nav-back-txt">‹ 饮食</text>
+      </div>
+
+      <div class="hero-card">
+        <text class="hero-tag">{{ data.diet.carb }}日 · {{ data.diet.date }}</text>
+        <text class="hero-label">今日剩余热量</text>
+        <text class="hero-num">{{ data.diet.remKcal !== null ? data.diet.remKcal : '--' }}</text>
+        <text class="hero-unit">kcal</text>
+        <text class="hero-sub">已吃 {{ data.diet.intakeKcal !== null ? data.diet.intakeKcal : '--' }} / 目标 {{ data.diet.targetKcal !== null ? data.diet.targetKcal : '--' }}</text>
+      </div>
+
+      <div class="block-card">
+        <text class="sec-title">三大营养素余量</text>
+        <div class="stat-item">
+          <text class="stat-lbl c-blue">蛋白质</text>
+          <text class="stat-val">{{ data.diet.remP !== null ? data.diet.remP + ' g' : '--' }}</text>
+        </div>
+        <div class="stat-item">
+          <text class="stat-lbl c-amber">碳水</text>
+          <text class="stat-val">{{ data.diet.remC !== null ? data.diet.remC + ' g' : '--' }}</text>
+        </div>
+        <div class="stat-item">
+          <text class="stat-lbl c-rose">脂肪</text>
+          <text class="stat-val">{{ data.diet.remF !== null ? data.diet.remF + ' g' : '--' }}</text>
+        </div>
+      </div>
+
+      <div class="block-card">
+        <text class="sec-title">今日餐食</text>
+        <div class="meal-row" for="{{ data.diet.meals }}">
+          <text class="meal-name">{{ $item.name }}</text>
+          <text class="meal-sub">{{ $item.slot }} · {{ $item.g ? $item.g + 'g' : '' }}</text>
+        </div>
+        <text class="empty" if="{{ !data.diet.meals || data.diet.meals.length === 0 }}">暂无记录</text>
+      </div>
+    </scroll>
+  </div>
+</template>
+
+<script>
+import router from "@system.router";
+import { DEFAULT_DATA, subscribe } from "../../common/store";
+
+export default {
+  private: { data: DEFAULT_DATA, unsub: null },
+  onInit() {
+    this.unsub = subscribe((state) => { this.data = state; });
+  },
+  onDestroy() {
+    if (this.unsub) this.unsub();
+  },
+  goBack() {
+    router.back();
+  }
+};
+</script>
+
+<style>
+.page { width: 212px; height: 520px; background-color: #000000; }
+.scroller { width: 212px; height: 520px; flex-direction: column; align-items: center; padding: 48px 10px 68px 10px; }
+
+.nav-back {
+  width: 192px; height: 54px; border-radius: 27px;
+  background-color: #18181b; justify-content: center; align-items: center;
+  margin-bottom: 12px;
+}
+.nav-back-txt { color: #ffffff; font-size: 25px; font-weight: bold; }
+
+.hero-card {
+  width: 192px; border-radius: 26px; background-color: #0f2419;
+  padding: 16px; margin-bottom: 12px; flex-direction: column; align-items: center;
+}
+.hero-tag { color: #4ade80; font-size: 20px; font-weight: bold; }
+.hero-label { color: #cbd5e1; font-size: 20px; margin-top: 8px; }
+.hero-num { color: #ffffff; font-size: 50px; font-weight: bold; margin-top: 2px; }
+.hero-unit { color: #86efac; font-size: 20px; }
+.hero-sub { color: #94a3b8; font-size: 18px; margin-top: 8px; text-align: center; }
+
+.block-card {
+  width: 192px; border-radius: 24px; background-color: #141417;
+  padding: 14px; margin-bottom: 12px; flex-direction: column;
+}
+.sec-title { color: #e4e4e7; font-size: 22px; font-weight: bold; margin-bottom: 10px; }
+
+.stat-item {
+  flex-direction: row; justify-content: space-between; align-items: center;
+  padding: 8px 0; border-bottom-width: 1px; border-bottom-color: #27272a;
+}
+.stat-lbl { font-size: 22px; }
+.stat-val { color: #ffffff; font-size: 24px; font-weight: bold; }
+.c-blue { color: #60a5fa; }
+.c-amber { color: #fbbf24; }
+.c-rose { color: #fb7185; }
+
+.meal-row {
+  flex-direction: column; padding: 8px 0;
+  border-bottom-width: 1px; border-bottom-color: #27272a;
+}
+.meal-name { color: #ffffff; font-size: 22px; }
+.meal-sub { color: #9ca3af; font-size: 19px; margin-top: 2px; }
+.empty { color: #9ca3af; font-size: 20px; }
+</style>

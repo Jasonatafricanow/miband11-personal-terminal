@@ -1,0 +1,96 @@
+<template>
+  <div class="page">
+    <scroll class="scroller" scroll-y="true">
+      <div class="nav-back" onclick="goBack">
+        <text class="nav-back-txt">‹ 睡眠</text>
+      </div>
+
+      <div class="hero-card">
+        <text class="hero-tag">{{ data.sleep.date || '--' }}</text>
+        <text class="hero-num">{{ data.sleep.hours !== null ? data.sleep.hours : '--' }}</text>
+        <text class="hero-unit">小时</text>
+        <text class="hero-sub" if="{{ data.sleep.start && data.sleep.wake }}">{{ data.sleep.start }} → {{ data.sleep.wake }}</text>
+      </div>
+
+      <div class="block-card">
+        <text class="sec-title">分期与体征</text>
+        <div class="stat-item">
+          <text class="stat-lbl c-purple">深睡占比</text>
+          <text class="stat-val">{{ data.sleep.deepPct !== null ? data.sleep.deepPct + '%' : '--' }}</text>
+        </div>
+        <div class="stat-item">
+          <text class="stat-lbl c-blue">浅睡</text>
+          <text class="stat-val">{{ data.sleep.lightH !== null ? data.sleep.lightH + ' h' : '--' }}</text>
+        </div>
+        <div class="stat-item">
+          <text class="stat-lbl c-blue">REM</text>
+          <text class="stat-val">{{ data.sleep.remH !== null ? data.sleep.remH + ' h' : '--' }}</text>
+        </div>
+        <div class="stat-item">
+          <text class="stat-lbl c-rose">静息心率</text>
+          <text class="stat-val">{{ data.sleep.rhr !== null ? data.sleep.rhr : '--' }}</text>
+        </div>
+        <div class="stat-item">
+          <text class="stat-lbl c-green">趋势体重</text>
+          <text class="stat-val">{{ data.sleep.weightKg !== null ? data.sleep.weightKg : '--' }}</text>
+        </div>
+      </div>
+    </scroll>
+  </div>
+</template>
+
+<script>
+import router from "@system.router";
+import { DEFAULT_DATA, subscribe } from "../../common/store";
+
+export default {
+  private: { data: DEFAULT_DATA, unsub: null },
+  onInit() {
+    this.unsub = subscribe((state) => { this.data = state; });
+  },
+  onDestroy() {
+    if (this.unsub) this.unsub();
+  },
+  goBack() {
+    router.back();
+  }
+};
+</script>
+
+<style>
+.page { width: 212px; height: 520px; background-color: #000000; }
+.scroller { width: 212px; height: 520px; flex-direction: column; align-items: center; padding: 48px 10px 68px 10px; }
+
+.nav-back {
+  width: 192px; height: 54px; border-radius: 27px;
+  background-color: #18181b; justify-content: center; align-items: center;
+  margin-bottom: 12px;
+}
+.nav-back-txt { color: #ffffff; font-size: 25px; font-weight: bold; }
+
+.hero-card {
+  width: 192px; border-radius: 26px; background-color: #1e1430;
+  padding: 16px; margin-bottom: 12px; flex-direction: column; align-items: center;
+}
+.hero-tag { color: #c084fc; font-size: 20px; font-weight: bold; }
+.hero-num { color: #ffffff; font-size: 52px; font-weight: bold; margin-top: 4px; }
+.hero-unit { color: #d8b4fe; font-size: 22px; }
+.hero-sub { color: #cbd5e1; font-size: 20px; margin-top: 6px; }
+
+.block-card {
+  width: 192px; border-radius: 24px; background-color: #141417;
+  padding: 14px; margin-bottom: 12px; flex-direction: column;
+}
+.sec-title { color: #e4e4e7; font-size: 22px; font-weight: bold; margin-bottom: 10px; }
+
+.stat-item {
+  flex-direction: row; justify-content: space-between; align-items: center;
+  padding: 9px 0; border-bottom-width: 1px; border-bottom-color: #27272a;
+}
+.stat-lbl { font-size: 21px; }
+.stat-val { color: #ffffff; font-size: 23px; font-weight: bold; }
+.c-purple { color: #c084fc; }
+.c-blue { color: #60a5fa; }
+.c-rose { color: #fb7185; }
+.c-green { color: #4ade80; }
+</style>

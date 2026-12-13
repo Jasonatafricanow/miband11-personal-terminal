@@ -1,0 +1,46 @@
+{
+  "package": "com.jason.workbench",
+  "name": "WorkBench",
+  "versionName": "0.1.7",
+  "versionCode": 8,
+  "minPlatformVersion": 1000,
+  "icon": "/common/logo.png",
+  "deviceTypeList": [
+    "watch"
+  ],
+  "features": [
+    {
+      "name": "system.interconnect"
+    },
+    {
+      "name": "system.storage"
+    },
+    {
+      "name": "system.file"
+    },
+    {
+      "name": "system.router"
+    },
+    {
+      "name": "system.app"
+    }
+  ],
+  "config": {
+    "logLevel": "log",
+    "designWidth": 212
+  },
+  "router": {
+    "entry": "pages/index",
+    "pages": {
+      "pages/index": {
+        "component": "index"
+      },
+      "pages/task": {
+        "component": "task"
+      },
+      "pages/needsme": {
+        "component": "needsme"
+      }
+    }
+  }
+}
