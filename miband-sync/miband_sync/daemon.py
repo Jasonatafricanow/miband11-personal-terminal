@@ -329,6 +329,13 @@ async def handle_rpk_command(
             coordinator.extend_auto_close(pkg_id or HEALTH_PKG, now_m, extra_sec=3.0)
         else:
             coordinator.cancel_auto_close(pkg_id or HEALTH_PKG)
+        abs_raw = msg.get("absCount")
+        abs_count: int | None = None
+        if abs_raw is not None:
+            try:
+                abs_count = max(0, min(99, int(abs_raw)))
+            except (TypeError, ValueError):
+                abs_count = None
         try:
             delta = int(msg.get("delta") or 1)
         except (TypeError, ValueError):
@@ -342,8 +349,21 @@ async def handle_rpk_command(
         )["key"]
         # Only credit into current cycle if request matches current cycle (or had no cycleKey)
         if not req_cycle or req_cycle == target_cycle:
-            water_state = await asyncio.to_thread(record_water_drink, config.data_dir, target_cycle, delta=delta)
-            logger.info("Recorded band water +%d (cycle=%s -> count=%d, rem=%d)", delta, target_cycle, water_state["count"], water_state["remaining"])
+            water_state = await asyncio.to_thread(
+                record_water_drink,
+                config.data_dir,
+                target_cycle,
+                delta=delta,
+                abs_count=abs_count,
+            )
+            logger.info(
+                "Recorded band water (abs=%s, delta=%d, cycle=%s -> count=%d, rem=%d)",
+                abs_count,
+                delta,
+                target_cycle,
+                water_state["count"],
+                water_state["remaining"],
+            )
         summary = await asyncio.to_thread(build_health_fn, store, config)
         if summary.get("nutritionOnline", True):
             coordinator.mark_synced(HEALTH_PKG, content_hash(summary))

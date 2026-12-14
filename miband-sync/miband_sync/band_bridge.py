@@ -69,12 +69,16 @@ def record_water_drink(
     cycle_key: str,
     *,
     delta: int = 1,
+    abs_count: int | None = None,
     target: int = WATER_TARGET_DEFAULT,
 ) -> dict[str, Any]:
-    """Increment water intake for the active cycle (atomic fsync+replace; remaining may go negative)."""
+    """Increment or idempotently raise water intake for the active cycle (remaining may go negative)."""
     cur = load_water_state(data_dir, cycle_key, target=target)
-    inc = int(delta)
-    new_count = max(0, cur["count"] + inc)
+    if abs_count is not None:
+        new_count = max(cur["count"], max(0, int(abs_count)))
+    else:
+        inc = int(delta)
+        new_count = max(0, cur["count"] + inc)
     out = {
         "cycleKey": str(cycle_key),
         "count": new_count,

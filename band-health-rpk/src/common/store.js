@@ -4,6 +4,7 @@ import file from "@system.file";
 import app from "@system.app";
 
 const CACHE_KEY = "health_band_summary_v2";
+const PENDING_CURSOR_KEY = "wf_pending_dose_cursor_v1";
 
 export const DEFAULT_DATA = {
   updatedAt: "22:49",
@@ -77,7 +78,8 @@ if (!_GH.__HEALTH_STORE__) {
     listeners: [],
     inited: false,
     flushing: false,
-    lastDoseAck: ""
+    lastDoseAck: "",
+    lastFlushDbg: "init"
   };
 }
 const HS = _GH.__HEALTH_STORE__;
@@ -261,68 +263,115 @@ function flushWatchfacePendingDoses(onDone) {
     return;
   }
   HS.flushing = true;
-  try {
-    file.readText({
-      uri: "internal://files/wf_pending_dose.txt",
-      success: (res) => {
-        const txt = (res && res.text) ? String(res.text).trim() : "";
-        if (!txt) {
-          HS.flushing = false;
-          finish(false);
-          return;
-        }
-        try {
-          file.delete({
-            uri: "internal://files/wf_pending_dose.txt",
-            fail: () => {
-              try { file.writeText({ uri: "internal://files/wf_pending_dose.txt", text: " " }); } catch (e) {}
-            }
-          });
-        } catch (e) {
-          try { file.writeText({ uri: "internal://files/wf_pending_dose.txt", text: " " }); } catch (e2) {}
-        }
-        const rows = txt.split(/\r?\n/);
-        const seen = {};
-        let sent = 0;
-        let waterDelta = 0;
-        let waterCycle = "";
-        for (let i = 0; i < rows.length; i++) {
-          const parts = rows[i].split("|");
-          const med = (parts[0] || "").trim();
-          const dose = (parts[1] || "1份").trim();
-          if (med === "__WATER__") {
-            const dlt = parseInt(dose, 10) || 1;
-            waterDelta += dlt;
-            if (parts[2] && parts[2].trim()) waterCycle = parts[2].trim();
-          } else if (med && !seen[med]) {
-            seen[med] = true;
+
+  // Step 1: Idempotently sync watchface's authoritative _water count from wf_supp_local.txt
+  const syncWaterFromLocal = (next) => {
+    let sentWater = false;
+    try {
+      file.readText({
+        uri: "internal://files/wf_supp_local.txt",
+        success: (res) => {
+          const txt = (res && res.text) ? String(res.text) : "";
+          const rows = txt.split(/\r?\n/);
+          let lCycle = "";
+          let lWater = 0;
+          for (let i = 0; i < rows.length; i++) {
+            const line = rows[i];
+            if (line.indexOf("_cycle=") === 0) lCycle = line.slice(7).trim();
+            else if (line.indexOf("_water=") === 0) lWater = parseInt(line.slice(7).trim(), 10) || 0;
+          }
+          const srvWater = (HS.state && HS.state.water && Number(HS.state.water.count)) || 0;
+          const srvCycle = (HS.state && HS.state.cycle && HS.state.cycle.key) || "";
+          if (lWater > 0 && lCycle && (!srvCycle || lCycle === srvCycle) && lWater > srvWater) {
             try {
-              c.send({ data: { cmd: "log_dose", medication: med, amount: dose, fromQueue: true } });
-              sent++;
+              c.send({ data: { cmd: "log_water", absCount: lWater, cycleKey: lCycle, fromQueue: true } });
+              sentWater = true;
             } catch (e) {}
           }
-        }
-        if (waterDelta > 0) {
-          try {
-            c.send({ data: { cmd: "log_water", delta: waterDelta, cycleKey: waterCycle, fromQueue: true } });
-            sent++;
-          } catch (e) {}
-        }
-        HS.flushing = false;
-        finish(sent > 0);
-      },
-      fail: () => {
-        HS.flushing = false;
-        finish(false);
-      }
+          next(sentWater);
+        },
+        fail: () => next(false)
+      });
+    } catch (e) {
+      next(false);
+    }
+  };
+
+  // Step 2: Process only NEW lines appended to wf_pending_dose.txt using a storage cursor
+  // (immune even when cross-sandbox file.delete cannot delete watchface-owned files!)
+  const syncPendingDoses = (sentWater) => {
+    storage.get({
+      key: PENDING_CURSOR_KEY,
+      success: (curVal) => runPendingRead(parseInt(curVal || "0", 10) || 0, sentWater),
+      fail: () => runPendingRead(0, sentWater)
     });
-  } catch (e) {
-    HS.flushing = false;
-    finish(false);
-  }
+  };
+
+  const runPendingRead = (cursorLen, sentWater) => {
+    try {
+      file.readText({
+        uri: "internal://files/wf_pending_dose.txt",
+        success: (res) => {
+          const raw = (res && res.text) ? String(res.text) : "";
+          const totalLen = raw.length;
+          if (!raw.trim()) {
+            try { storage.set({ key: PENDING_CURSOR_KEY, value: "0" }); } catch (e) {}
+            HS.flushing = false;
+            finish(sentWater);
+            return;
+          }
+          const startPos = (cursorLen > 0 && cursorLen <= totalLen) ? cursorLen : 0;
+          const tail = raw.slice(startPos).trim();
+          try { storage.set({ key: PENDING_CURSOR_KEY, value: String(totalLen) }); } catch (e) {}
+          // Best-effort delete; if watchface owns inode and delete fails, cursor still prevents replay!
+          try {
+            file.delete({
+              uri: "internal://files/wf_pending_dose.txt",
+              success: () => {
+                try { storage.set({ key: PENDING_CURSOR_KEY, value: "0" }); } catch (e) {}
+              }
+            });
+          } catch (e) {}
+
+          if (!tail) {
+            HS.flushing = false;
+            finish(sentWater);
+            return;
+          }
+          const rows = tail.split(/\r?\n/);
+          const seen = {};
+          let sent = sentWater ? 1 : 0;
+          for (let i = 0; i < rows.length; i++) {
+            const parts = rows[i].split("|");
+            const med = (parts[0] || "").trim();
+            const dose = (parts[1] || "1份").trim();
+            // __WATER__ is now synced idempotently via wf_supp_local.txt absCount above
+            if (med && med !== "__WATER__" && !seen[med]) {
+              seen[med] = true;
+              try {
+                c.send({ data: { cmd: "log_dose", medication: med, amount: dose, fromQueue: true } });
+                sent++;
+              } catch (e) {}
+            }
+          }
+          HS.flushing = false;
+          finish(sent > 0);
+        },
+        fail: () => {
+          HS.flushing = false;
+          finish(sentWater);
+        }
+      });
+    } catch (e) {
+      HS.flushing = false;
+      finish(sentWater);
+    }
+  };
+
+  syncWaterFromLocal(syncPendingDoses);
 }
 
-function flushThenSync() {
+export function flushThenSync() {
   if (HS.flushing) return;
   flushWatchfacePendingDoses((hadPending) => {
     if (hadPending) {

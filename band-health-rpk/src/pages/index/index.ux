@@ -61,7 +61,7 @@
 
 <script>
 import router from "@system.router";
-import { DEFAULT_DATA, initStore, subscribe, requestSync } from "../../common/store";
+import { DEFAULT_DATA, initStore, subscribe, requestSync, flushThenSync } from "../../common/store";
 
 function formatAgoFromTs(tsSec, fallback) {
   const ts = Number(tsSec) || 0;
@@ -113,7 +113,7 @@ export default {
   onShow() {
     this.recompute(this.data);
     if (this.connStatus === "在线") {
-      requestSync();
+      flushThenSync();
     }
   },
 
