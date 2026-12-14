@@ -831,8 +831,8 @@ for i = 1, 3 do
     local chk_lbl = add_label(chk, "", "#FFFFFF", 18, {
         align = { type = lvgl.ALIGN.CENTER, x_ofs = 0, y_ofs = 0 },
     }, true)
-    local name_lbl = add_label(card, "--", "#0F172A", 19, { x = 56, y = 12, w = 128, h = 26 }, true)
-    local dose_lbl = add_label(card, "--", "#64748B", 15, { x = 56, y = 42, w = 128, h = 22 }, false)
+    local name_lbl = add_label(card, "--", "#0F172A", 19, { x = 56, y = 12, w = 132, h = 26 }, true)
+    local dose_lbl = add_label(card, "--", "#64748B", 14, { x = 56, y = 43, w = 132, h = 22 }, false)
     supp_rows[i] = { card = card, chk = chk, chk_lbl = chk_lbl, name = name_lbl, dose = dose_lbl }
 end
 
@@ -851,14 +851,15 @@ add_label(btn_sp_next, "下页 >", "#1E293B", 17, { align = { type = lvgl.ALIGN.
 
 do
     MUI.supp_toast = add_label(pane_supp, "", "#047857", 15, {
-        align = { type = lvgl.ALIGN.TOP_MID, x_ofs = 0, y_ofs = 294 },
+        align = { type = lvgl.ALIGN.TOP_MID, x_ofs = 0, y_ofs = 296 },
     }, true)
     MUI.supp_cycle = add_label(pane_supp, "", "#64748B", 13, {
-        align = { type = lvgl.ALIGN.TOP_MID, x_ofs = 0, y_ofs = 318 },
+        align = { type = lvgl.ALIGN.TOP_MID, x_ofs = 0, y_ofs = 298 },
     }, false)
     MUI.supp_pend = {}
     MUI.water_pend = 0
     MUI.water_local = 0
+    MUI.last_ck = ""
     MUI.supp_toast_sec = 0
 end
 
@@ -1306,39 +1307,52 @@ local function today_key()
     return "today"
 end
 
+local function save_local_supp_state()
+    pcall(function()
+        local f = io.open(SUPP_STATE_FILE, "w")
+        if not f then return end
+        f:write("_cycle=" .. today_key() .. "\n")
+        f:write("_water=" .. tostring(math.floor(tonumber(MUI.water_local or 0) or 0)) .. "\n")
+        for k, v in pairs(local_supp_ov) do
+            f:write(k .. "=" .. (v and "1" or "0") .. "\n")
+        end
+        f:close()
+    end)
+end
+
 local function load_local_supp_state()
-    local kv = parse_kv_file(SUPP_STATE_FILE)
-    if not kv then return end
     local cur_ck = today_key()
-    local saved_ck = kv._cycle or kv._date or ""
-    if saved_ck ~= cur_ck then
+    -- Only clear active in-memory countdowns when the biological cycle actually changed mid-session!
+    if MUI.last_ck and #MUI.last_ck > 0 and MUI.last_ck ~= cur_ck then
         local_supp_ov = {}
         MUI.water_local = 0
         MUI.supp_pend = {}
         MUI.water_pend = 0
+        MUI.last_ck = cur_ck
+        save_local_supp_state()
+        return
+    end
+    MUI.last_ck = cur_ck
+
+    local kv = parse_kv_file(SUPP_STATE_FILE)
+    if not kv then return end
+    local saved_ck = kv._cycle or kv._date or ""
+    if saved_ck ~= cur_ck then
+        -- Stale cycle file on disk (e.g. old _date format or prior sleep): migrate disk once without aborting active countdown
+        local_supp_ov = {}
+        MUI.water_local = 0
+        save_local_supp_state()
         return
     end
     local ov = {}
-    MUI.water_local = tonumber(kv._water or "0") or 0
+    local disk_w = math.floor(tonumber(kv._water or "0") or 0)
+    if disk_w > (MUI.water_local or 0) then MUI.water_local = disk_w end
     for k, v in pairs(kv) do
         if k ~= "_date" and k ~= "_cycle" and k ~= "_water" then
             ov[k] = (v == "1")
         end
     end
     local_supp_ov = ov
-end
-
-local function save_local_supp_state()
-    pcall(function()
-        local f = io.open(SUPP_STATE_FILE, "w")
-        if not f then return end
-        f:write("_cycle=" .. today_key() .. "\n")
-        f:write("_water=" .. tostring(MUI.water_local or 0) .. "\n")
-        for k, v in pairs(local_supp_ov) do
-            f:write(k .. "=" .. (v and "1" or "0") .. "\n")
-        end
-        f:close()
-    end)
 end
 
 local function queue_dose_for_quickapp(full_name, dose)
@@ -1360,9 +1374,9 @@ function MUI.queue_water()
 end
 
 function MUI.water_info()
-    local tgt = tonumber(h_data.water_target or "8") or 8
-    local srv = tonumber(h_data.water_count or "0") or 0
-    local loc = tonumber(MUI.water_local or 0) or 0
+    local tgt = math.floor(tonumber(h_data.water_target or "8") or 8)
+    local srv = math.floor(tonumber(h_data.water_count or "0") or 0)
+    local loc = math.floor(tonumber(MUI.water_local or 0) or 0)
     local cnt = (loc > srv) and loc or srv
     return cnt, tgt, (tgt - cnt)
 end
@@ -1544,66 +1558,70 @@ function MUI.set_supp_toast(msg, secs, col)
     MUI.supp_toast_sec = secs or 3
     pcall(function()
         MUI.supp_toast:set({ text = msg or "", text_color = col or "#047857" })
+        set_hidden(MUI.supp_cycle, (MUI.supp_toast_sec > 0))
     end)
 end
 
 function MUI.tick_supp_1s()
-    local changed = false
-    local committed = {}
-    for nm, sec in pairs(MUI.supp_pend) do
-        local nsec = sec - 1
-        if nsec <= 0 then
-            MUI.supp_pend[nm] = nil
-            committed[#committed + 1] = nm
-            changed = true
-        else
-            MUI.supp_pend[nm] = nsec
-            changed = true
-        end
-    end
-    if MUI.water_pend and MUI.water_pend > 0 then
-        MUI.water_pend = MUI.water_pend - 1
-        changed = true
-        if MUI.water_pend <= 0 then
-            MUI.water_pend = 0
-            local cur_cnt = MUI.water_info()
-            MUI.water_local = cur_cnt + 1
-            save_local_supp_state()
-            MUI.queue_water()
-            MUI.set_supp_toast("✓ 已记喝水 · 共" .. tostring(MUI.water_local) .. "杯", 4, "#0284C7")
-            render_home()
-        end
-    end
-    if #committed > 0 then
-        local last_nm = ""
-        for k = 1, #committed do
-            local nm = committed[k]
-            for i = 1, #supp_list do
-                local it = supp_list[i]
-                if it.name == nm and not it.taken then
-                    it.taken = true
-                    local_supp_ov[it.name] = true
-                    queue_dose_for_quickapp(it.full, it.dose)
-                    last_nm = it.name
-                    break
-                end
+    pcall(function()
+        local changed = false
+        local committed = {}
+        for nm, sec in pairs(MUI.supp_pend) do
+            local nsec = sec - 1
+            if nsec <= 0 then
+                MUI.supp_pend[nm] = nil
+                committed[#committed + 1] = nm
+                changed = true
+            else
+                MUI.supp_pend[nm] = nsec
+                changed = true
             end
         end
-        save_local_supp_state()
-        if #last_nm > 0 then
-            MUI.set_supp_toast("✓ 已记入 " .. trim_utf8(last_nm, 7), 4, "#047857")
+        if MUI.water_pend and MUI.water_pend > 0 then
+            MUI.water_pend = MUI.water_pend - 1
+            changed = true
+            if MUI.water_pend <= 0 then
+                MUI.water_pend = 0
+                local cur_cnt = MUI.water_info()
+                MUI.water_local = math.floor(cur_cnt) + 1
+                save_local_supp_state()
+                MUI.queue_water()
+                MUI.set_supp_toast("✓ 已记喝水 · 共" .. tostring(MUI.water_local) .. "杯", 4, "#0284C7")
+                render_home()
+            end
         end
-        render_home()
-    end
-    if MUI.supp_toast_sec > 0 then
-        MUI.supp_toast_sec = MUI.supp_toast_sec - 1
-        if MUI.supp_toast_sec <= 0 then
-            pcall(function() MUI.supp_toast:set({ text = "" }) end)
+        if #committed > 0 then
+            local last_nm = ""
+            for k = 1, #committed do
+                local nm = committed[k]
+                for i = 1, #supp_list do
+                    local it = supp_list[i]
+                    if it.name == nm and not it.taken then
+                        it.taken = true
+                        local_supp_ov[it.name] = true
+                        queue_dose_for_quickapp(it.full, it.dose)
+                        last_nm = it.name
+                        break
+                    end
+                end
+            end
+            save_local_supp_state()
+            if #last_nm > 0 then
+                MUI.set_supp_toast("✓ 已记入 " .. trim_utf8(last_nm, 7), 4, "#047857")
+            end
+            render_home()
         end
-    end
-    if changed and cur_view == 1 and health_tab == 0 then
-        render_health_detail()
-    end
+        if MUI.supp_toast_sec > 0 then
+            MUI.supp_toast_sec = MUI.supp_toast_sec - 1
+            if MUI.supp_toast_sec <= 0 then
+                MUI.supp_toast:set({ text = "" })
+                changed = true
+            end
+        end
+        if changed and cur_view == 1 and health_tab == 0 then
+            render_health_detail()
+        end
+    end)
 end
 
 local function render_health_detail()
@@ -1638,11 +1656,12 @@ local function render_health_detail()
         local show_sp_pager = (vis_n > 3)
         set_hidden(btn_sp_prev, not show_sp_pager)
         set_hidden(btn_sp_next, not show_sp_pager)
-        set_hidden(MUI.supp_toast, show_sp_pager)
+        local has_toast = (MUI.supp_toast_sec and MUI.supp_toast_sec > 0)
+        set_hidden(MUI.supp_toast, show_sp_pager or not has_toast)
         local cyc_lbl = h_data.cycle_label or ""
-        set_hidden(MUI.supp_cycle, show_sp_pager or #cyc_lbl == 0)
+        set_hidden(MUI.supp_cycle, show_sp_pager or has_toast or #cyc_lbl == 0)
         if #cyc_lbl > 0 then
-            MUI.supp_cycle:set({ text = "周期: " .. cyc_lbl .. " · 长睡重置" })
+            MUI.supp_cycle:set({ text = "周期 " .. cyc_lbl })
         end
 
         local base = (supp_page - 1) * 3
@@ -1654,7 +1673,7 @@ local function render_health_detail()
                 if item.isDoneBanner then
                     row.name:set({ text = "补剂 " .. tostring(item.total) .. "/" .. tostring(item.total) .. " 全服", text_color = "#047857" })
                     row.dose:set({
-                        text = item.nasOk and "NAS已确认 · 长睡后重置" or "已排队 · 同步后入库NAS",
+                        text = item.nasOk and "NAS已确认 · 主睡重置" or "已排队 · 同步入库",
                         text_color = item.nasOk and "#059669" or "#B45309",
                     })
                     row.card:set({ bg_color = 0xECFDF5, border_color = 0x6EE7B7, border_opa = 220 })
@@ -1668,7 +1687,7 @@ local function render_health_detail()
                     })
                     if wp > 0 then
                         row.dose:set({
-                            text = tostring(wp) .. "秒后+1杯 · 点按撤销",
+                            text = tostring(wp) .. "秒后+1 · 点按撤销",
                             text_color = "#059669",
                         })
                         row.card:set({ bg_color = 0xECFDF5, border_color = 0x10B981, border_opa = 230 })
@@ -1679,7 +1698,7 @@ local function render_health_detail()
                         if w_rem < 0 then
                             sub_w = "已喝 " .. tostring(w_cnt) .. " 杯 · 超额+" .. tostring(-w_rem)
                         elseif w_rem == 0 then
-                            sub_w = "已达标 8 杯 · 可继续"
+                            sub_w = "已达 8 杯 · 可继续"
                         end
                         row.dose:set({ text = sub_w, text_color = "#0284C7" })
                         row.card:set({ bg_color = 0xF0F9FF, border_color = 0x7DD3FC, border_opa = 220 })
@@ -1694,7 +1713,7 @@ local function render_health_detail()
                     })
                     if p_sec then
                         row.dose:set({
-                            text = tostring(p_sec) .. "秒后记入 · 点按撤销",
+                            text = tostring(p_sec) .. "秒入库 · 点按撤销",
                             text_color = "#059669",
                         })
                         row.card:set({ bg_color = 0xECFDF5, border_color = 0x10B981, border_opa = 220 })
@@ -2432,19 +2451,17 @@ draw_clock()
 load_dashboard_files()
 
 if lvgl.Timer then
-    pcall(function()
-        lvgl.Timer({
-            period = 4000,
-            cb = function()
-                load_dashboard_files()
-            end,
-        })
-    end)
+    MUI.tick_n = 0
     pcall(function()
         lvgl.Timer({
             period = 1000,
             cb = function()
                 MUI.tick_supp_1s()
+                MUI.tick_n = (MUI.tick_n or 0) + 1
+                if MUI.tick_n >= 4 then
+                    MUI.tick_n = 0
+                    pcall(load_dashboard_files)
+                end
             end,
         })
     end)

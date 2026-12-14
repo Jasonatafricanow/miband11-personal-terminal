@@ -269,8 +269,15 @@ function flushWatchfacePendingDoses(onDone) {
           return;
         }
         try {
-          file.writeText({ uri: "internal://files/wf_pending_dose.txt", text: "" });
-        } catch (e) {}
+          file.delete({
+            uri: "internal://files/wf_pending_dose.txt",
+            fail: () => {
+              try { file.writeText({ uri: "internal://files/wf_pending_dose.txt", text: " " }); } catch (e) {}
+            }
+          });
+        } catch (e) {
+          try { file.writeText({ uri: "internal://files/wf_pending_dose.txt", text: " " }); } catch (e2) {}
+        }
         const rows = txt.split(/\r?\n/);
         const seen = {};
         let sent = 0;
