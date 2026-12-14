@@ -253,8 +253,11 @@ function flushWatchfacePendingDoses(onDone) {
   const finish = (hadPending) => {
     if (typeof onDone === "function") onDone(hadPending);
   };
-  if (!c || HS.flushing) {
+  if (!c) {
     finish(false);
+    return;
+  }
+  if (HS.flushing) {
     return;
   }
   HS.flushing = true;
@@ -294,14 +297,14 @@ function flushWatchfacePendingDoses(onDone) {
           } else if (med && !seen[med]) {
             seen[med] = true;
             try {
-              c.send({ data: { cmd: "log_dose", medication: med, amount: dose } });
+              c.send({ data: { cmd: "log_dose", medication: med, amount: dose, fromQueue: true } });
               sent++;
             } catch (e) {}
           }
         }
         if (waterDelta > 0) {
           try {
-            c.send({ data: { cmd: "log_water", delta: waterDelta, cycleKey: waterCycle } });
+            c.send({ data: { cmd: "log_water", delta: waterDelta, cycleKey: waterCycle, fromQueue: true } });
             sent++;
           } catch (e) {}
         }
@@ -320,6 +323,7 @@ function flushWatchfacePendingDoses(onDone) {
 }
 
 function flushThenSync() {
+  if (HS.flushing) return;
   flushWatchfacePendingDoses((hadPending) => {
     if (hadPending) {
       setTimeout(() => requestSync(true), 600);

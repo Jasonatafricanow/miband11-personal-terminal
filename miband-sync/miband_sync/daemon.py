@@ -110,19 +110,23 @@ class AutoPushCoordinator:
         cooldown_sec: float = 180.0,
         auto_close_window_sec: float = 6.0,
         failed_retry_sec: float = 30.0,
+        queue_sweep_interval_sec: float = 900.0,
     ) -> None:
         self.state_store = state_store
         self.cooldown_sec = float(cooldown_sec)
         self.auto_close_window_sec = float(auto_close_window_sec)
         self.failed_retry_sec = float(failed_retry_sec)
+        self.queue_sweep_interval_sec = float(queue_sweep_interval_sec)
         self.last_hashes: dict[str, str] = state_store.load()
         self._next_allowed_ts: dict[str, float] = {}
+        self._last_sweep_ts: dict[str, float] = {}
         # Maps pkg -> (armed_at, deadline)
         self._pending_auto_close: dict[str, tuple[float, float]] = {}
 
     def reset_connection_state(self) -> None:
         """Clear transient per-connection auto-close state on reconnect."""
         self._pending_auto_close.clear()
+        self._last_sweep_ts.clear()
 
     def prune_expired(self, now: float) -> None:
         expired = [pkg for pkg, (_armed, dl) in self._pending_auto_close.items() if now > dl]
@@ -139,10 +143,28 @@ class AutoPushCoordinator:
     def needs_push(self, pkg: str, payload_hash: str) -> bool:
         return self.last_hashes.get(pkg) != payload_hash
 
+    def needs_queue_sweep(self, pkg: str, now: float) -> bool:
+        if self.queue_sweep_interval_sec <= 0:
+            return False
+        last = self._last_sweep_ts.get(pkg)
+        if last is None:
+            return True
+        return (now - last) >= self.queue_sweep_interval_sec
+
+    def note_sync_activity(self, pkg: str, now: float) -> None:
+        self._last_sweep_ts[pkg] = now
+
+    def extend_auto_close(self, pkg: str, now: float, extra_sec: float = 3.0) -> None:
+        entry = self._pending_auto_close.get(pkg)
+        if entry is not None:
+            armed_at, dl = entry
+            self._pending_auto_close[pkg] = (armed_at, max(dl, now + extra_sec))
+
     def record_launch_started(self, pkg: str, armed_at: float, finish_at: float | None = None) -> None:
         base = armed_at if finish_at is None else max(armed_at, finish_at)
         self._pending_auto_close[pkg] = (armed_at, base + self.auto_close_window_sec)
         self._next_allowed_ts[pkg] = base + self.cooldown_sec
+        self._last_sweep_ts[pkg] = base
 
     def record_launch_failed(self, pkg: str, now: float) -> None:
         self._pending_auto_close.pop(pkg, None)
@@ -203,19 +225,23 @@ async def maybe_auto_push_once(
         if h_sum.get("ok") and h_sum.get("nutritionOnline", True):
             h_hash = content_hash(h_sum)
             if coordinator.needs_push(HEALTH_PKG, h_hash):
-                candidates.append((HEALTH_PKG, h_hash))
+                candidates.append((HEALTH_PKG, "changed"))
+            elif coordinator.needs_queue_sweep(HEALTH_PKG, check_now):
+                candidates.append((HEALTH_PKG, "queue_sweep"))
 
     if WORKBENCH_PKG in installed_pkgs and coordinator.can_launch(WORKBENCH_PKG, check_now):
         wb_sum = await asyncio.to_thread(build_wb_fn, config)
         if wb_sum.get("ok"):
             w_hash = content_hash(wb_sum)
             if coordinator.needs_push(WORKBENCH_PKG, w_hash):
-                candidates.append((WORKBENCH_PKG, w_hash))
+                candidates.append((WORKBENCH_PKG, "changed"))
+            elif coordinator.needs_queue_sweep(WORKBENCH_PKG, check_now):
+                candidates.append((WORKBENCH_PKG, "queue_sweep"))
 
     if not candidates:
         return None, False
 
-    pkg, _ = candidates[0]
+    pkg, reason = candidates[0]
     more_pending = len(candidates) > 1
     armed_at = clock() if now is None else now
     try:
@@ -228,7 +254,7 @@ async def maybe_auto_push_once(
     finish_at = clock() if now is None else now
     if launched:
         coordinator.record_launch_started(pkg, armed_at, finish_at)
-        logger.info("Auto-push: %s changed -> launched for silent sync", pkg)
+        logger.info("Auto-push: %s (%s) -> launched for silent sync", pkg, reason)
         return pkg, more_pending
 
     coordinator.record_launch_failed(pkg, finish_at)
@@ -274,8 +300,11 @@ async def handle_rpk_command(
     }
 
     if cmd_name == "log_dose" and msg.get("medication"):
-        # Interactive user tap: never auto-close this app
-        coordinator.cancel_auto_close(pkg_id or HEALTH_PKG)
+        if msg.get("fromQueue"):
+            coordinator.extend_auto_close(pkg_id or HEALTH_PKG, now_m, extra_sec=3.0)
+        else:
+            # Interactive user tap: never auto-close this app
+            coordinator.cancel_auto_close(pkg_id or HEALTH_PKG)
         status, _resp = await asyncio.to_thread(
             dose_fn,
             config,
@@ -286,6 +315,7 @@ async def handle_rpk_command(
         summary = await asyncio.to_thread(build_health_fn, store, config)
         if summary.get("nutritionOnline", True):
             coordinator.mark_synced(HEALTH_PKG, content_hash(summary))
+        coordinator.note_sync_activity(HEALTH_PKG, now_m)
         if ref:
             await client.reply_rpk_json(ref, summary)
         if sync_calendar:
@@ -295,7 +325,10 @@ async def handle_rpk_command(
         return result
 
     if cmd_name == "log_water":
-        coordinator.cancel_auto_close(pkg_id or HEALTH_PKG)
+        if msg.get("fromQueue"):
+            coordinator.extend_auto_close(pkg_id or HEALTH_PKG, now_m, extra_sec=3.0)
+        else:
+            coordinator.cancel_auto_close(pkg_id or HEALTH_PKG)
         try:
             delta = int(msg.get("delta") or 1)
         except (TypeError, ValueError):
@@ -314,6 +347,7 @@ async def handle_rpk_command(
         summary = await asyncio.to_thread(build_health_fn, store, config)
         if summary.get("nutritionOnline", True):
             coordinator.mark_synced(HEALTH_PKG, content_hash(summary))
+        coordinator.note_sync_activity(HEALTH_PKG, now_m)
         if ref:
             await client.reply_rpk_json(ref, summary)
         return result
@@ -322,6 +356,7 @@ async def handle_rpk_command(
         summary = await asyncio.to_thread(build_health_fn, store, config)
         if summary.get("nutritionOnline", True):
             coordinator.mark_synced(HEALTH_PKG, content_hash(summary))
+        coordinator.note_sync_activity(HEALTH_PKG, now_m)
         if coordinator.consume_auto_close(pkg_id or HEALTH_PKG, now_m, rx_ts=rx_ts):
             summary = dict(summary, autoClose=True)
             result["auto_closed"] = True
@@ -334,6 +369,7 @@ async def handle_rpk_command(
         wb = await asyncio.to_thread(build_wb_fn, config)
         if wb.get("ok"):
             coordinator.mark_synced(WORKBENCH_PKG, content_hash(wb))
+        coordinator.note_sync_activity(WORKBENCH_PKG, now_m)
         if coordinator.consume_auto_close(pkg_id or WORKBENCH_PKG, now_m, rx_ts=rx_ts):
             wb = dict(wb, autoClose=True)
             result["auto_closed"] = True
