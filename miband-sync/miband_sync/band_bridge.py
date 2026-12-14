@@ -9,14 +9,263 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import statistics
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from .aggregator import aggregate_day
 from .config import Config
 from .raw_store import HealthRawStore
+
+WATER_TARGET_DEFAULT = 8
+LONG_SLEEP_MIN_MINUTES = 180
+MAX_SLEEP_CYCLE_AGE_SEC = 48 * 3600
+RECENT_BASELINE_WINDOW_SEC = 14 * 24 * 3600
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def _water_state_path(data_dir: Path) -> Path:
+    return Path(data_dir) / "water_state.json"
+
+
+def _sleep_cycle_state_path(data_dir: Path) -> Path:
+    return Path(data_dir) / "sleep_cycle_state.json"
+
+
+def load_water_state(data_dir: Path, cycle_key: str, *, target: int = WATER_TARGET_DEFAULT) -> dict[str, Any]:
+    """Load persistent water count for the active sleep-linked cycle (auto-resets on new cycle)."""
+    path = _water_state_path(data_dir)
+    count = 0
+    if path.is_file():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and str(raw.get("cycleKey") or "") == str(cycle_key):
+                count = max(0, int(raw.get("count") or 0))
+        except Exception:
+            count = 0
+    return {
+        "cycleKey": str(cycle_key),
+        "count": count,
+        "target": int(target),
+        "remaining": int(target) - count,
+    }
+
+
+def record_water_drink(
+    data_dir: Path,
+    cycle_key: str,
+    *,
+    delta: int = 1,
+    target: int = WATER_TARGET_DEFAULT,
+) -> dict[str, Any]:
+    """Increment water intake for the active cycle (atomic fsync+replace; remaining may go negative)."""
+    cur = load_water_state(data_dir, cycle_key, target=target)
+    inc = int(delta)
+    new_count = max(0, cur["count"] + inc)
+    out = {
+        "cycleKey": str(cycle_key),
+        "count": new_count,
+        "target": int(target),
+        "remaining": int(target) - new_count,
+        "updatedAt": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+    }
+    _atomic_write_json(_water_state_path(data_dir), out)
+    return {
+        "cycleKey": out["cycleKey"],
+        "count": out["count"],
+        "target": out["target"],
+        "remaining": out["remaining"],
+    }
+
+
+def _load_saved_sleep_cycle(data_dir: Path) -> dict[str, Any] | None:
+    path = _sleep_cycle_state_path(data_dir)
+    if not path.is_file():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict) and raw.get("key") and raw.get("resetCalendarDate"):
+            return raw
+    except Exception:
+        return None
+    return None
+
+
+def _is_main_sleep_episode(ep: dict[str, Any], dynamic_min: int, same_day_eps: list[dict[str, Any]]) -> bool:
+    """Judge whether a merged sleep episode qualifies as a main sleep (not a nap).
+
+    Combines adaptive personal duration threshold, sleep-stage confirmation (when available),
+    and within-day dominance so fragmented short naps never trigger a reset.
+    """
+    dur = int(ep.get("total_min") or 0)
+    if dur < dynamic_min:
+        return False
+    # If stages exist on the band, deep+REM > 0 strongly confirms real main sleep; if band
+    # didn't report stages (both 0), accept purely on adaptive duration.
+    has_stage_info = any((int(x.get("deep_min") or 0) + int(x.get("rem_min") or 0)) > 0 for x in same_day_eps)
+    ep_stages = int(ep.get("deep_min") or 0) + int(ep.get("rem_min") or 0)
+    if has_stage_info and ep_stages == 0 and dur < max(dynamic_min + 45, 210):
+        return False
+    # Must be either the first main-grade sleep of its wake calendar day OR >= 85% of the day's max
+    day_max = max((int(x.get("total_min") or 0) for x in same_day_eps), default=dur)
+    return dur >= int(day_max * 0.85) or dur >= dynamic_min
+
+
+def resolve_sleep_cycle(
+    store: HealthRawStore,
+    config: Config,
+    *,
+    today_str: str,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Compute active biological day cycle using 3-layer adaptive rules:
+
+    1. Recent sleep baseline (14-day personal median main-sleep duration) -> adaptive threshold
+       `clamp(0.65 * baseline, 120..240 min)` instead of a rigid 180m cutoff.
+    2. Main-sleep verification (duration + sleep-stage confirmation + daily dominance).
+    3. Once-per-calendar-day guard: persisted in `<data_dir>/sleep_cycle_state.json`, so even
+       if the user sleeps 4-5h twice within the same calendar day, quotas reset AT MOST ONCE
+       per calendar date.
+    """
+    now = now_utc or datetime.now(timezone.utc)
+    now_ts = int(now.timestamp())
+    merged = store.list_merged_sleep_episodes(device_id=config.device_id, limit_rows=80, merge_gap_min=90)
+
+    # Layer 1: Adaptive baseline from recent 14-day daily longest sleeps (>= 60m)
+    recent_cutoff_ms = (now_ts - RECENT_BASELINE_WINDOW_SEC) * 1000
+    day_longest: dict[str, int] = {}
+    eps_by_local_date: dict[str, list[dict[str, Any]]] = {}
+    valid_eps: list[dict[str, Any]] = []
+    for ep in merged:
+        wk_ms = int(ep.get("wakeup_ts_ms") or 0)
+        wk_ts = wk_ms // 1000
+        if not (1700000000 < wk_ts <= now_ts + 3600):
+            continue
+        local_wk = datetime.fromtimestamp(wk_ts, tz=timezone.utc).astimezone(config.tzinfo)
+        local_date = local_wk.strftime("%Y-%m-%d")
+        ep_enriched = dict(ep, _wake_ts=wk_ts, _local_wake=local_wk, _local_date=local_date)
+        valid_eps.append(ep_enriched)
+        eps_by_local_date.setdefault(local_date, []).append(ep_enriched)
+        dur = int(ep.get("total_min") or 0)
+        if wk_ms >= recent_cutoff_ms and dur >= 60:
+            if dur > day_longest.get(local_date, 0):
+                day_longest[local_date] = dur
+
+    recent_samples = [v for v in day_longest.values() if v >= 120]
+    if len(recent_samples) >= 3:
+        baseline_min = int(round(statistics.median(recent_samples)))
+        dynamic_min = max(120, min(240, int(round(baseline_min * 0.65))))
+    elif recent_samples:
+        baseline_min = int(round(statistics.median(recent_samples)))
+        dynamic_min = max(120, min(210, int(round(baseline_min * 0.75))))
+    else:
+        baseline_min = LONG_SLEEP_MIN_MINUTES
+        dynamic_min = LONG_SLEEP_MIN_MINUTES
+
+    # Layer 2: Pick candidate main sleeps within the active 48h window.
+    # For each calendar date, only the FIRST qualifying main sleep triggers that date's reset!
+    first_main_by_date: dict[str, dict[str, Any]] = {}
+    for ep in valid_eps:  # valid_eps is ascending by start_ts_ms
+        wk_ts = int(ep["_wake_ts"])
+        if (now_ts - wk_ts) > MAX_SLEEP_CYCLE_AGE_SEC:
+            continue
+        ldate = ep["_local_date"]
+        if ldate in first_main_by_date:
+            continue  # Once-per-calendar-day: ignore 2nd/3rd 4-5h sleeps on same calendar date
+        if _is_main_sleep_episode(ep, dynamic_min, eps_by_local_date.get(ldate, [ep])):
+            first_main_by_date[ldate] = ep
+
+    saved = _load_saved_sleep_cycle(config.data_dir)
+    if saved:
+        saved_anchor = int(saved.get("anchorTs") or 0)
+        if saved_anchor <= 1700000000 or (now_ts - saved_anchor) > MAX_SLEEP_CYCLE_AGE_SEC:
+            saved = None
+
+    chosen_ep: dict[str, Any] | None = None
+    if first_main_by_date:
+        latest_date = max(first_main_by_date.keys())
+        chosen_ep = first_main_by_date[latest_date]
+
+    # Layer 3: Persisted once-per-calendar-day guard
+    if chosen_ep is not None:
+        cand_date = str(chosen_ep["_local_date"])
+        cand_ts = int(chosen_ep["_wake_ts"])
+        if saved and str(saved.get("resetCalendarDate") or "") == cand_date:
+            # Already reset once on this calendar date -> keep the locked cycle unchanged
+            return {
+                "key": str(saved["key"]),
+                "anchorTs": int(saved["anchorTs"]),
+                "anchorLabel": str(saved.get("anchorLabel") or ""),
+                "sleepMin": int(saved.get("sleepMin") or 0),
+                "baselineMin": baseline_min,
+                "thresholdMin": dynamic_min,
+                "resetCalendarDate": cand_date,
+                "mode": "sleep",
+            }
+        if saved and str(saved.get("resetCalendarDate") or "") > cand_date:
+            # Never regress backward to an older calendar date
+            return {
+                "key": str(saved["key"]),
+                "anchorTs": int(saved["anchorTs"]),
+                "anchorLabel": str(saved.get("anchorLabel") or ""),
+                "sleepMin": int(saved.get("sleepMin") or 0),
+                "baselineMin": baseline_min,
+                "thresholdMin": dynamic_min,
+                "resetCalendarDate": str(saved["resetCalendarDate"]),
+                "mode": "sleep",
+            }
+
+        new_cycle = {
+            "key": f"sleep:{cand_ts}",
+            "anchorTs": cand_ts,
+            "anchorLabel": chosen_ep["_local_wake"].strftime("%m-%d %H:%M") + "醒",
+            "sleepMin": int(chosen_ep.get("total_min") or 0),
+            "baselineMin": baseline_min,
+            "thresholdMin": dynamic_min,
+            "resetCalendarDate": cand_date,
+            "mode": "sleep",
+        }
+        try:
+            _atomic_write_json(_sleep_cycle_state_path(config.data_dir), new_cycle)
+        except OSError:
+            pass
+        return new_cycle
+
+    if saved:
+        return {
+            "key": str(saved["key"]),
+            "anchorTs": int(saved["anchorTs"]),
+            "anchorLabel": str(saved.get("anchorLabel") or ""),
+            "sleepMin": int(saved.get("sleepMin") or 0),
+            "baselineMin": baseline_min,
+            "thresholdMin": dynamic_min,
+            "resetCalendarDate": str(saved.get("resetCalendarDate") or ""),
+            "mode": "sleep",
+        }
+
+    return {
+        "key": f"date:{today_str}",
+        "anchorTs": 0,
+        "anchorLabel": today_str[-5:] + "自然日",
+        "sleepMin": 0,
+        "baselineMin": baseline_min,
+        "thresholdMin": dynamic_min,
+        "resetCalendarDate": today_str,
+        "mode": "date",
+    }
 
 
 def _get_json(url: str, timeout: float = 4.0) -> Any | None:
@@ -26,6 +275,142 @@ def _get_json(url: str, timeout: float = 4.0) -> Any | None:
             return json.loads(resp.read().decode("utf-8"))
     except (urllib.error.URLError, urllib.error.HTTPError, json.JSONDecodeError, OSError):
         return None
+
+
+def _post_json(url: str, payload: dict[str, Any], headers: dict[str, str] | None = None, timeout: float = 4.0) -> Any | None:
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    hdrs = {"Content-Type": "application/json; charset=utf-8", "Accept": "application/json"}
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(url, data=body, headers=hdrs, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, urllib.error.HTTPError, json.JSONDecodeError, OSError):
+        return None
+
+
+def _parse_iso_ts(raw: Any) -> datetime | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _format_elapsed(delta_sec: float) -> str:
+    sec = max(0, int(delta_sec))
+    if sec < 60:
+        return "刚刚"
+    mins = sec // 60
+    if mins < 60:
+        return f"{mins}分钟前"
+    hours = mins // 60
+    rem_min = mins % 60
+    if hours < 24:
+        if hours < 10 and rem_min >= 5:
+            return f"{hours}时{rem_min}分前"
+        return f"{hours}小时前"
+    days = hours // 24
+    rem_h = hours % 24
+    if rem_h > 0:
+        return f"{days}天{rem_h}小时前"
+    return f"{days}天前"
+
+
+def _fetch_last_meal_session(
+    base: str,
+    member_id: str,
+    snap: dict[str, Any],
+    today_str: str,
+    now_utc: datetime,
+    tzinfo: Any,
+) -> dict[str, Any] | None:
+    """When today has no logged meals, fetch the most recent prior meal session via /api/mcp-dispatch."""
+    hist = snap.get("history") or []
+    candidate_dates: list[str] = []
+    for row in reversed(hist):
+        d_str = str(row.get("date") or "").strip()
+        if not d_str or d_str == today_str:
+            continue
+        if (row.get("intake_kcal") or 0) > 0:
+            candidate_dates.append(d_str)
+            if len(candidate_dates) >= 3:
+                break
+    if not candidate_dates:
+        return None
+
+    sess = _get_json(f"{base}/api/session", timeout=3.0) or {}
+    csrf = str(sess.get("csrfToken") or "")
+    if not csrf:
+        return None
+
+    headers = {"X-Nutrition-CSRF": csrf, "Origin": base}
+    for dt_str in candidate_dates:
+        resp = _post_json(
+            f"{base}/api/mcp-dispatch",
+            {"memberId": member_id, "tool": "get_meal_history", "args": {"date": dt_str}},
+            headers=headers,
+            timeout=4.0,
+        )
+        raw_meals = (resp or {}).get("meals") or []
+        if not raw_meals:
+            continue
+
+        # Identify the latest meal batch/slot on that date
+        dated: list[tuple[datetime | None, dict[str, Any]]] = [(_parse_iso_ts(m.get("created_at")), m) for m in raw_meals]
+        valid_dts = [t for t, _ in dated if t is not None]
+        latest_dt = max(valid_dts) if valid_dts else None
+        latest_slot = ""
+        if latest_dt is not None:
+            for t, m in reversed(dated):
+                if t == latest_dt:
+                    latest_slot = str(m.get("slot") or "")
+                    break
+            batch = [
+                m
+                for t, m in dated
+                if (t is not None and abs((latest_dt - t).total_seconds()) <= 1800)
+                or (latest_slot and str(m.get("slot") or "") == latest_slot)
+            ]
+        else:
+            latest_slot = str(raw_meals[-1].get("slot") or "")
+            batch = [m for m in raw_meals if not latest_slot or str(m.get("slot") or "") == latest_slot]
+
+        if not batch:
+            batch = raw_meals
+        batch = sorted(batch, key=lambda x: _meal_kcal(x) or 0, reverse=True)
+
+        if latest_dt is not None:
+            local_dt = latest_dt.astimezone(tzinfo)
+            date_short = local_dt.strftime("%m-%d")
+            time_str = local_dt.strftime("%H:%M")
+            ago_str = _format_elapsed((now_utc - latest_dt).total_seconds())
+            ts_sec = int(latest_dt.timestamp())
+        else:
+            date_short = dt_str[-5:]
+            time_str = ""
+            ago_str = date_short
+            ts_sec = 0
+
+        return {
+            "date": date_short,
+            "time": time_str,
+            "slot": latest_slot or "进食",
+            "ago": ago_str,
+            "ts": ts_sec,
+            "meals": batch,
+        }
+    return None
 
 
 def _nutrition_base_url(config: Config) -> str:
@@ -41,6 +426,54 @@ def _short_name(name: str, limit: int = 12) -> str:
         if sep in s:
             s = s.split(sep, 1)[0].strip()
     return s[:limit]
+
+
+def _meal_kcal(m: dict[str, Any]) -> int | None:
+    """Resolve meal calories from explicit kcal or Atwater macros (4P + 4C + 9F)."""
+    raw_kcal = m.get("kcal")
+    if raw_kcal is not None:
+        try:
+            val = float(raw_kcal)
+            if val > 0:
+                return int(round(val))
+        except (TypeError, ValueError):
+            pass
+    p, c, f = m.get("p"), m.get("c"), m.get("f")
+    if any(v is not None for v in (p, c, f)):
+        try:
+            est = float(p or 0.0) * 4.0 + float(c or 0.0) * 4.0 + float(f or 0.0) * 9.0
+            if est > 0:
+                return int(round(est))
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
+def kcal_to_exercise(kcal: int | float | None, weight_kg: float | None = None) -> dict[str, int]:
+    """Convert kcal into intuitive exercise minutes using MET * weight_kg / 60.
+
+    - runMin:  jogging ~8 km/h (MET 8.3)
+    - ballMin: recreational football/soccer (MET 7.0)
+    - walkMin: brisk walking ~5.5 km/h (MET 3.8)
+    """
+    if kcal is None:
+        return {"runMin": 0, "ballMin": 0, "walkMin": 0}
+    try:
+        k = float(kcal)
+    except (TypeError, ValueError):
+        return {"runMin": 0, "ballMin": 0, "walkMin": 0}
+    if k <= 0:
+        return {"runMin": 0, "ballMin": 0, "walkMin": 0}
+    try:
+        w = float(weight_kg) if weight_kg else 70.0
+    except (TypeError, ValueError):
+        w = 70.0
+    w = max(40.0, min(150.0, w))
+    return {
+        "runMin": max(1, int(round(k / (8.3 * w / 60.0)))),
+        "ballMin": max(1, int(round(k / (7.0 * w / 60.0)))),
+        "walkMin": max(1, int(round(k / (3.8 * w / 60.0)))),
+    }
 
 
 def build_band_summary(
@@ -67,8 +500,12 @@ def build_band_summary(
             owner_member = m
             break
 
-    now_local = datetime.now(timezone.utc).astimezone(config.tzinfo)
+    now_utc = datetime.now(timezone.utc)
+    now_local = now_utc.astimezone(config.tzinfo)
     today_str = snap.get("date") or now_local.strftime("%Y-%m-%d")
+    latest_hh = owner_member.get("latest") or {}
+    profile = snap.get("profile") or {}
+    weight_kg = latest_hh.get("weightTrendKg") or profile.get("ewma_weight_kg") or profile.get("weight_kg") or 70.0
 
     # 1. Diet (饮食)
     today_row = snap.get("today") or {}
@@ -76,20 +513,60 @@ def build_band_summary(
     rem = nut.get("remaining") or {}
     tgt = nut.get("targets") or {}
     meals_raw = snap.get("meals") or []
-    meals_compact = [
-        {
-            "slot": m.get("slot") or "",
-            "name": _short_name(str(m.get("name") or ""), 10),
-            "g": m.get("weight_g"),
-        }
-        for m in meals_raw[:5]
-    ]
+    meals_scope = "today"
+    last_meal_info: dict[str, Any] | None = None
+    if not meals_raw and nutrition_online:
+        last_meal_info = _fetch_last_meal_session(
+            base, config.nutrition_member_id, snap, today_str, now_utc, config.tzinfo
+        )
+        if last_meal_info and last_meal_info.get("meals"):
+            meals_scope = "last"
+            meals_raw = last_meal_info["meals"]
+
+    meals_compact: list[dict[str, Any]] = []
+    for m in meals_raw[:12]:
+        mkcal = _meal_kcal(m)
+        ex = kcal_to_exercise(mkcal, weight_kg)
+        raw_g = m.get("weight_g")
+        g_val: int | None = None
+        if raw_g is not None:
+            try:
+                g_val = int(round(float(raw_g)))
+            except (TypeError, ValueError):
+                g_val = None
+        meals_compact.append(
+            {
+                "slot": str(m.get("slot") or ""),
+                "name": _short_name(str(m.get("name") or ""), 12),
+                "g": g_val,
+                "kcal": mkcal,
+                "runMin": ex["runMin"],
+                "ballMin": ex["ballMin"],
+                "walkMin": ex["walkMin"],
+            }
+        )
+    intake_kcal = int(round(today_row["intake_kcal"])) if today_row.get("intake_kcal") is not None else None
+    if meals_scope == "today" and (intake_kcal is None or intake_kcal == 0) and meals_compact:
+        summed = sum(int(x["kcal"] or 0) for x in meals_compact)
+        if summed > 0:
+            intake_kcal = summed
+    tot_ex = kcal_to_exercise(intake_kcal, weight_kg)
+
+    last_meal_kcal = 0
+    last_ex = {"runMin": 0, "ballMin": 0, "walkMin": 0}
+    if meals_scope == "last" and meals_compact:
+        last_meal_kcal = sum(int(x["kcal"] or 0) for x in meals_compact)
+        last_ex = kcal_to_exercise(last_meal_kcal, weight_kg)
+
     carb_map = {"low": "低碳", "medium": "中碳", "high": "高碳"}
     diet = {
         "date": today_str,
         "carb": carb_map.get(str(today_row.get("carb_level") or nut.get("carbLevel") or ""), "常规"),
         "train": bool(today_row.get("is_training_day") or nut.get("training")),
-        "intakeKcal": int(round(today_row["intake_kcal"])) if today_row.get("intake_kcal") is not None else None,
+        "intakeKcal": intake_kcal,
+        "intakeRunMin": tot_ex["runMin"],
+        "intakeBallMin": tot_ex["ballMin"],
+        "intakeWalkMin": tot_ex["walkMin"],
         "remKcal": rem.get("kcal"),
         "targetKcal": tgt.get("kcal"),
         "remP": rem.get("p"),
@@ -98,6 +575,16 @@ def build_band_summary(
         "targetP": tgt.get("p"),
         "targetC": tgt.get("c"),
         "targetF": tgt.get("f"),
+        "mealsScope": meals_scope,
+        "lastMealDate": (last_meal_info or {}).get("date") or "",
+        "lastMealTime": (last_meal_info or {}).get("time") or "",
+        "lastMealSlot": (last_meal_info or {}).get("slot") or "",
+        "lastMealAgo": (last_meal_info or {}).get("ago") or "",
+        "lastMealTs": int((last_meal_info or {}).get("ts") or 0),
+        "lastMealKcal": last_meal_kcal,
+        "lastMealRunMin": last_ex["runMin"],
+        "lastMealBallMin": last_ex["ballMin"],
+        "lastMealWalkMin": last_ex["walkMin"],
         "meals": meals_compact,
     }
 
@@ -131,7 +618,11 @@ def build_band_summary(
         ],
     }
 
-    # 3. Supplements & Meds (补剂 — deduplicate cabinet items linked via medicationId or alias!)
+    # 3. Supplements & Meds (补剂 — anchored to latest long-sleep wakeup cycle!)
+    cycle = resolve_sleep_cycle(store, config, today_str=today_str, now_utc=now_utc)
+    cycle_anchor_ts = int(cycle.get("anchorTs") or 0)
+    water = load_water_state(config.data_dir, cycle["key"], target=WATER_TARGET_DEFAULT)
+
     def _norm_key(text: str) -> str:
         s = _short_name(text, 32).lower()
         return "".join(ch for ch in s if ch.isalnum() or "\u4e00" <= ch <= "\u9fff")
@@ -141,11 +632,26 @@ def build_band_summary(
         for r in (meds.get("recent") or [])
         if r.get("memberId") == config.nutrition_member_id
     }
+    recent_by_norm = {
+        _norm_key(str(r.get("medication") or "")): r
+        for r in (meds.get("recent") or [])
+        if r.get("memberId") == config.nutrition_member_id and _norm_key(str(r.get("medication") or ""))
+    }
     cabinet_by_id = {
         str(c.get("id") or ""): c
         for c in (meds.get("cabinet") or [])
         if c.get("id")
     }
+
+    def _recent_taken_in_cycle(rec_row: dict[str, Any] | None) -> bool | None:
+        if not rec_row:
+            return None
+        last_dt = _parse_iso_ts(rec_row.get("lastTakenAt"))
+        if cycle_anchor_ts > 0:
+            if last_dt is not None:
+                return int(last_dt.timestamp()) >= cycle_anchor_ts
+            return False
+        return int(rec_row.get("dosesLast24h") or 0) > 0
 
     supps_out: list[dict[str, Any]] = []
     seen_med_ids: set[str] = set()
@@ -157,14 +663,34 @@ def build_band_summary(
         if med_id:
             seen_med_ids.add(med_id)
         name_raw = str(s.get("name") or "")
-        seen_keys.add(_norm_key(name_raw))
+        nk = _norm_key(name_raw)
+        seen_keys.add(nk)
+        alias_keys = [nk]
         for al in s.get("aliases") or []:
-            seen_keys.add(_norm_key(str(al)))
-        taken = bool(s.get("taken"))
-        if not taken and med_id and med_id in cabinet_by_id:
+            ak = _norm_key(str(al))
+            if ak:
+                seen_keys.add(ak)
+                alias_keys.append(ak)
+
+        rec_row: dict[str, Any] | None = None
+        if med_id and med_id in cabinet_by_id:
             cab_name = str(cabinet_by_id[med_id].get("name") or "")
-            if int((recent_by_med.get(cab_name) or {}).get("dosesLast24h") or 0) > 0:
-                taken = True
+            rec_row = recent_by_med.get(cab_name)
+        if rec_row is None:
+            for ak in alias_keys:
+                if ak in recent_by_norm:
+                    rec_row = recent_by_norm[ak]
+                    break
+
+        cycle_taken = _recent_taken_in_cycle(rec_row)
+        if cycle_taken is not None:
+            taken = cycle_taken
+        elif cycle_anchor_ts > 0 and med_id:
+            # Linked to household meds cabinet, no recent intake after long sleep wakeup -> not taken yet
+            taken = False
+        else:
+            taken = bool(s.get("taken"))
+
         supps_out.append(
             {
                 "id": str(s.get("id") or ""),
@@ -193,8 +719,9 @@ def build_band_summary(
         if cand_keys & seen_keys:
             continue
         seen_keys.update(cand_keys)
-        rec_info = recent_by_med.get(full_name) or {}
-        taken_today = int(rec_info.get("dosesLast24h") or 0) > 0
+        rec_info = recent_by_med.get(full_name)
+        cycle_taken = _recent_taken_in_cycle(rec_info)
+        taken_today = bool(cycle_taken) if cycle_taken is not None else False
         supps_out.append(
             {
                 "id": cid,
@@ -256,6 +783,8 @@ def build_band_summary(
         "nutritionOnline": nutrition_online,
         "updatedAt": now_local.strftime("%H:%M"),
         "memberId": config.nutrition_member_id,
+        "cycle": cycle,
+        "water": water,
         "diet": diet,
         "recipes": recipes,
         "supplements": supps_out[:10],

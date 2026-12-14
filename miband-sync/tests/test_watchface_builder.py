@@ -59,6 +59,9 @@ def test_build_dashboard_watchface_with_live_seeds(tmp_path: Path) -> None:
             "remP": 180,
             "remC": 360,
             "remF": 80,
+            "meals": [
+                {"slot": "晚餐", "name": "清炖羊肉", "g": 120, "kcal": 242, "runMin": 24, "ballMin": 28, "walkMin": 52},
+            ],
         },
         "supplements": [
             {"name": "一水肌酸", "dose": "5g", "taken": False, "fullName": "一水肌酸 (Creatine)"},
@@ -83,7 +86,7 @@ def test_build_dashboard_watchface_with_live_seeds(tmp_path: Path) -> None:
         "nowSlot": {"id": "t-1", "title": "吃透核心项目代码"},
         "items": [
             {"id": "t-1", "prio": 1, "title": "吃透核心项目代码"},
-            {"id": "t-2", "prio": 2, "title": "年度体检预约"},
+            {"id": "t-2", "prio": 2, "title": "少儿医保缴费"},
         ],
     }
     out = build_dashboard_watchface(tmp_path / "hub.face", health_summary=health, wb_summary=wb, wf_id="167299106")
@@ -94,10 +97,24 @@ def test_build_dashboard_watchface_with_live_seeds(tmp_path: Path) -> None:
     # 6 section-5 files: main.lua + 2 seeds + 3 porcelain PNG backgrounds
     assert struct.unpack_from("<II", d, 0xD8) == (6, 0x110)
     assert "rem_kcal=3186".encode("utf-8") in d
+    assert "meal_count=1".encode("utf-8") in d
+    assert "m1=晚餐|清炖羊肉|120|242|24|28|52".encode("utf-8") in d
+    assert "消耗这份热量约需".encode("utf-8") in d
     assert "s1=一水肌酸|5g|0|一水肌酸 (Creatine)".encode("utf-8") in d
     assert "nm1=拍板|收回暴露端口|确认 8791 取舍|推荐：留 8791|hum-1|human_action".encode("utf-8") in d
     assert b"lua/bg_home_calm.png" in d
     assert b"lua/bg_home_alert.png" in d
     assert b"lua/bg_detail.png" in d
     assert b"\x89PNG\r\n\x1a\n" in d
+
+
+def test_dashboard_lua_stays_under_lua_200_local_limit() -> None:
+    import re
+    from miband_sync.watchface_builder import DASHBOARD_LUA_SOURCE
+
+    top_locals = [
+        line for line in DASHBOARD_LUA_SOURCE.splitlines() if re.match(r"^local\s+", line)
+    ]
+    assert len(top_locals) < 190, f"Lua chunk has {len(top_locals)} top-level locals (Lua limit is 200)"
+
 

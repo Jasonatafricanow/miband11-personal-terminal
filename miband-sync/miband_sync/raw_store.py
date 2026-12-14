@@ -643,3 +643,85 @@ class HealthRawStore:
                 "counts": counts,
                 "last_ingest": dict(last_run) if last_run else None,
             }
+
+    def list_merged_sleep_episodes(
+        self,
+        device_id: str | None = None,
+        *,
+        limit_rows: int = 80,
+        merge_gap_min: int = 90,
+    ) -> list[dict[str, Any]]:
+        """Return recent completed sleep episodes (is_awake=0) merged across brief awakenings."""
+        with self._connect() as conn:
+            if device_id:
+                rows = conn.execute(
+                    """
+                    SELECT start_ts_ms, wakeup_ts_ms, total_min, deep_min, rem_min, wake_date
+                    FROM sleep_sessions
+                    WHERE device_id = ? AND is_awake = 0 AND wakeup_ts_ms IS NOT NULL
+                    ORDER BY wakeup_ts_ms DESC
+                    LIMIT ?
+                    """,
+                    (device_id, int(limit_rows)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT start_ts_ms, wakeup_ts_ms, total_min, deep_min, rem_min, wake_date
+                    FROM sleep_sessions
+                    WHERE is_awake = 0 AND wakeup_ts_ms IS NOT NULL
+                    ORDER BY wakeup_ts_ms DESC
+                    LIMIT ?
+                    """,
+                    (int(limit_rows),),
+                ).fetchall()
+
+        if not rows:
+            return []
+
+        ordered = sorted((dict(r) for r in rows), key=lambda r: int(r["start_ts_ms"]))
+        gap_ms = int(merge_gap_min) * 60_000
+        merged: list[dict[str, Any]] = []
+        for r in ordered:
+            st = int(r["start_ts_ms"])
+            wk = int(r["wakeup_ts_ms"])
+            tm = int(r["total_min"] or 0)
+            if tm <= 0 and wk > st:
+                tm = max(0, (wk - st) // 60_000)
+            dm = int(r.get("deep_min") or 0)
+            rm = int(r.get("rem_min") or 0)
+            if merged and st <= merged[-1]["wakeup_ts_ms"] + gap_ms:
+                prev = merged[-1]
+                prev["wakeup_ts_ms"] = max(prev["wakeup_ts_ms"], wk)
+                prev["total_min"] += tm
+                prev["deep_min"] += dm
+                prev["rem_min"] += rm
+                prev["wake_date"] = r.get("wake_date") or prev["wake_date"]
+            else:
+                merged.append(
+                    {
+                        "start_ts_ms": st,
+                        "wakeup_ts_ms": wk,
+                        "total_min": tm,
+                        "deep_min": dm,
+                        "rem_min": rm,
+                        "wake_date": r.get("wake_date") or "",
+                    }
+                )
+        return merged
+
+    def get_latest_long_sleep(
+        self,
+        device_id: str | None = None,
+        *,
+        min_total_min: int = 180,
+        merge_gap_min: int = 90,
+    ) -> dict[str, Any] | None:
+        """Return the latest completed main/long sleep (merging fragments within merge_gap_min)."""
+        merged = self.list_merged_sleep_episodes(
+            device_id=device_id, limit_rows=24, merge_gap_min=merge_gap_min
+        )
+        for ep in reversed(merged):
+            if int(ep["total_min"]) >= int(min_total_min):
+                return ep
+        return None

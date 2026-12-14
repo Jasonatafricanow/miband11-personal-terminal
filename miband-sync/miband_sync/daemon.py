@@ -16,7 +16,12 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from .band_bridge import build_band_summary, forward_band_dose_action
+from .band_bridge import (
+    build_band_summary,
+    forward_band_dose_action,
+    record_water_drink,
+    resolve_sleep_cycle,
+)
 from .config import Config
 from .football_bridge import build_football_summary, save_football_sprint_test
 from .raw_store import HealthRawStore
@@ -33,11 +38,19 @@ HEALTH_PKG = "com.jason.healthband"
 WORKBENCH_PKG = "com.jason.workbench"
 
 VOLATILE_HASH_KEYS = frozenset({"updatedAt", "autoClose", "actionResult", "updatedSeq", "nutritionOnline"})
+VOLATILE_DIET_KEYS = frozenset({"lastMealAgo"})
 
 
 def content_hash(obj: dict[str, Any]) -> str:
     """Stable SHA-256 content hash ignoring volatile timestamps and control flags."""
-    clean = {k: v for k, v in obj.items() if k not in VOLATILE_HASH_KEYS}
+    clean = {}
+    for k, v in obj.items():
+        if k in VOLATILE_HASH_KEYS:
+            continue
+        if k == "diet" and isinstance(v, dict):
+            clean[k] = {dk: dv for dk, dv in v.items() if dk not in VOLATILE_DIET_KEYS}
+        else:
+            clean[k] = v
     return hashlib.sha256(
         json.dumps(clean, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
@@ -279,6 +292,30 @@ async def handle_rpk_command(
             events = build_health_calendar_events(summary, config.tzinfo)
             await client.sync_calendar_events(events)
             result["calendar_invalidated"] = True
+        return result
+
+    if cmd_name == "log_water":
+        coordinator.cancel_auto_close(pkg_id or HEALTH_PKG)
+        try:
+            delta = int(msg.get("delta") or 1)
+        except (TypeError, ValueError):
+            delta = 1
+        delta = max(1, min(20, delta))
+        req_cycle = str(msg.get("cycleKey") or "").strip()
+        summary_now = await asyncio.to_thread(build_health_fn, store, config)
+        active_cycle = str(((summary_now.get("cycle") or {}).get("key")) or "")
+        target_cycle = active_cycle or req_cycle or resolve_sleep_cycle(
+            store, config, today_str=str((summary_now.get("diet") or {}).get("date") or "")
+        )["key"]
+        # Only credit into current cycle if request matches current cycle (or had no cycleKey)
+        if not req_cycle or req_cycle == target_cycle:
+            water_state = await asyncio.to_thread(record_water_drink, config.data_dir, target_cycle, delta=delta)
+            logger.info("Recorded band water +%d (cycle=%s -> count=%d, rem=%d)", delta, target_cycle, water_state["count"], water_state["remaining"])
+        summary = await asyncio.to_thread(build_health_fn, store, config)
+        if summary.get("nutritionOnline", True):
+            coordinator.mark_synced(HEALTH_PKG, content_hash(summary))
+        if ref:
+            await client.reply_rpk_json(ref, summary)
         return result
 
     if cmd_name == "get_summary":

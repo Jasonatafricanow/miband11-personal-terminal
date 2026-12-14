@@ -1,85 +1,338 @@
 <template>
   <div class="page">
-    <scroll class="scroller" scroll-y="true">
-      <div class="nav-back" onclick="goBack">
-        <text class="nav-back-txt">‹ 补剂</text>
+    <div class="frame-page">
+      <div class="top-dome" onclick="goBack">
+        <text class="app-title">‹ 补剂与喝水</text>
+        <text class="{{ toast ? 'dome-toast' : 'app-sub' }}">{{ toast || headerSub }}</text>
       </div>
 
-      <text class="hint">点整张卡片即可打卡</text>
-      <text class="toast" if="{{ toast }}">{{ toast }}</text>
+      <scroll class="mid-scroll" scroll-y="true">
+        <div class="col-wrap">
+          <!-- 补剂全服时的紧凑状态条（不占位、不遮挡喝水！） -->
+          <div class="done-banner" if="{{ visibleList.length === 0 && totalCount > 0 }}" onclick="toggleShowDone">
+            <div class="row-164">
+              <text class="done-banner-title">✓ 补剂 {{ doneCount }}/{{ totalCount }} 已全服</text>
+              <text class="done-banner-arr">{{ showCompleted ? '收起' : '记录' }}</text>
+            </div>
+            <text class="done-banner-sub">{{ cycleHint }}</text>
+          </div>
 
-      <div
-        class="supp-card {{ $item.taken ? 'supp-done' : 'supp-todo' }}"
-        for="{{ data.supplements }}"
-        onclick="onTap($idx)"
-      >
-        <div class="row-top">
-          <text class="supp-name">{{ $item.name }}</text>
-          <text class="badge {{ $item.taken ? 'b-done' : 'b-todo' }}">{{ $item.taken ? '✓' : '○' }}</text>
+          <!-- 待服补剂卡片（5 秒防误触倒计时 → 自动消除） -->
+          <div
+            class="supp-card {{ item.pendingSec > 0 ? 'supp-pend' : 'supp-todo' }}"
+            for="{{ (idx, item) in visibleList }}"
+            onclick="onTapPending(item.name)"
+          >
+            <div class="row-164">
+              <text class="supp-name {{ item.pendingSec > 0 ? 'c-green' : 'c-ink' }}">{{ item.name }}</text>
+              <div class="chk {{ item.pendingSec > 0 ? 'chk-done' : 'chk-todo' }}">
+                <text class="chk-txt">{{ item.pendingSec > 0 ? '✓' : '' }}</text>
+              </div>
+            </div>
+            <text class="supp-sub-pend" if="{{ item.pendingSec > 0 }}">{{ item.pendingSec }}秒后记入NAS · 点按撤销</text>
+            <text class="supp-sub" if="{{ !item.pendingSec }}">{{ item.dose }} · {{ item.timing }}</text>
+          </div>
+
+          <!-- 常驻「喝水 ×8」卡片（支持 5 秒绿勾防误触复位 & 负数超额计数！） -->
+          <div
+            class="supp-card {{ waterPendSec > 0 ? 'supp-pend' : 'water-card' }}"
+            onclick="onTapWater"
+          >
+            <div class="row-164">
+              <text class="supp-name {{ waterPendSec > 0 ? 'c-green' : 'c-water' }}">喝水 ×{{ waterRem }}</text>
+              <div class="chk {{ waterPendSec > 0 ? 'chk-done' : 'chk-water' }}">
+                <text class="chk-txt">{{ waterPendSec > 0 ? '✓' : '' }}</text>
+              </div>
+            </div>
+            <text class="supp-sub-pend" if="{{ waterPendSec > 0 }}">{{ waterPendSec }}秒后+1杯 · 点按撤销</text>
+            <text class="water-sub" if="{{ !waterPendSec }}">{{ waterSub }}</text>
+          </div>
+
+          <!-- 可折叠已服记录 -->
+          <div
+            class="supp-card supp-done"
+            for="{{ (idx, item) in doneList }}"
+            if="{{ showCompleted }}"
+          >
+            <div class="row-164">
+              <text class="supp-name c-green">{{ item.name }}</text>
+              <text class="done-tag">已入库</text>
+            </div>
+            <text class="supp-sub">{{ item.dose }} · {{ item.timing }}</text>
+          </div>
         </div>
-        <text class="supp-sub">{{ $item.dose }} · {{ $item.timing }}</text>
-      </div>
+      </scroll>
 
-      <text class="empty" if="{{ !data.supplements || data.supplements.length === 0 }}">暂无补剂</text>
-    </scroll>
+      <div class="bottom-dome" onclick="goBack">
+        <text class="dome-btn-txt">‹ 返回</text>
+      </div>
+    </div>
   </div>
 </template>
 
 <script>
 import router from "@system.router";
-import { DEFAULT_DATA, initStore, subscribe, toggleSupplement } from "../../common/store";
+import {
+  DEFAULT_DATA,
+  initStore,
+  subscribe,
+  commitSupplementByName,
+  commitWaterDrink
+} from "../../common/store";
 
 export default {
-  private: { data: DEFAULT_DATA, toast: "", unsub: null },
+  private: {
+    data: DEFAULT_DATA,
+    toast: "",
+    headerSub: "长睡眠醒来自动重置",
+    cycleHint: "下次长睡眠醒来后重置",
+    doneCount: 0,
+    totalCount: 0,
+    visibleList: [],
+    doneList: [],
+    pendingMap: {},
+    waterCount: 0,
+    waterTarget: 8,
+    waterRem: 8,
+    waterSub: "已喝 0 杯 · 点按+1",
+    waterPendSec: 0,
+    showCompleted: false,
+    ticker: null,
+    unsub: null
+  },
+
   onInit() {
     initStore();
     this.unsub = subscribe((state, _status, toast) => {
       this.data = state;
-      if (toast) {
-        this.toast = toast;
-        setTimeout(() => { this.toast = ""; }, 2000);
-      }
+      this.rebuildLists();
+      if (toast) this.flashToast(toast);
     });
+    this.ticker = setInterval(() => {
+      this.tickPending();
+    }, 1000);
   },
+
   onDestroy() {
+    if (this.ticker) {
+      clearInterval(this.ticker);
+      this.ticker = null;
+    }
     if (this.unsub) this.unsub();
   },
+
+  rebuildLists() {
+    const list = (this.data && this.data.supplements) || [];
+    const cyc = (this.data && this.data.cycle) || {};
+    const wat = (this.data && this.data.water) || {};
+    this.totalCount = list.length;
+    const vis = [];
+    const done = [];
+    for (let i = 0; i < list.length; i++) {
+      const it = list[i];
+      if (!it) continue;
+      if (it.taken) {
+        if (this.pendingMap[it.name]) delete this.pendingMap[it.name];
+        done.push(it);
+      } else {
+        vis.push({
+          name: it.name,
+          fullName: it.fullName,
+          dose: it.dose,
+          timing: it.timing,
+          pendingSec: this.pendingMap[it.name] || 0
+        });
+      }
+    }
+    this.doneCount = done.length;
+    this.visibleList = vis;
+    this.doneList = done;
+
+    const wtgt = Number(wat.target) || 8;
+    const wcnt = Number(wat.count) || 0;
+    const wrem = wtgt - wcnt;
+    this.waterTarget = wtgt;
+    this.waterCount = wcnt;
+    this.waterRem = wrem;
+    if (wrem < 0) {
+      this.waterSub = "已喝 " + wcnt + " 杯 · 超额+" + (-wrem);
+    } else if (wrem === 0) {
+      this.waterSub = "已达标 " + wtgt + " 杯 · 可继续记";
+    } else {
+      this.waterSub = "已喝 " + wcnt + " 杯 · 点按+1";
+    }
+
+    const lbl = cyc.anchorLabel || "";
+    this.cycleHint = lbl ? "周期 " + lbl + " · 长睡后重置" : "长睡眠醒来后自动重置";
+    this.headerSub = lbl ? lbl + " · 5秒防误触" : "待服 " + vis.length + "/" + this.totalCount + " · 5秒防误触";
+  },
+
+  tickPending() {
+    let changed = false;
+    const keys = Object.keys(this.pendingMap);
+    for (let i = 0; i < keys.length; i++) {
+      const nm = keys[i];
+      const next = (this.pendingMap[nm] || 0) - 1;
+      if (next <= 0) {
+        delete this.pendingMap[nm];
+        commitSupplementByName(nm);
+        changed = true;
+      } else {
+        this.pendingMap[nm] = next;
+        changed = true;
+      }
+    }
+    if (this.waterPendSec > 0) {
+      this.waterPendSec = this.waterPendSec - 1;
+      changed = true;
+      if (this.waterPendSec <= 0) {
+        this.waterPendSec = 0;
+        commitWaterDrink();
+      }
+    }
+    if (changed) {
+      this.rebuildLists();
+    }
+  },
+
+  onTapPending(name) {
+    if (!name) return;
+    if (this.pendingMap[name]) {
+      delete this.pendingMap[name];
+      this.flashToast("已撤销 " + name);
+    } else {
+      this.pendingMap[name] = 5;
+      this.flashToast("5秒后入库 · 再点撤销");
+    }
+    this.rebuildLists();
+  },
+
+  onTapWater() {
+    if (this.waterPendSec > 0) {
+      this.waterPendSec = 0;
+      this.flashToast("已撤销本次喝水");
+    } else {
+      this.waterPendSec = 5;
+      this.flashToast("5秒后+1杯 · 再点撤销");
+    }
+  },
+
+  toggleShowDone() {
+    this.showCompleted = !this.showCompleted;
+  },
+
+  flashToast(msg) {
+    this.toast = msg;
+    setTimeout(() => {
+      if (this.toast === msg) this.toast = "";
+    }, 2600);
+  },
+
   goBack() {
     router.back();
-  },
-  onTap(idx) {
-    toggleSupplement(idx);
   }
 };
 </script>
 
 <style>
-.page { width: 212px; height: 520px; background-color: #000000; }
-.scroller { width: 212px; height: 520px; flex-direction: column; align-items: center; padding: 48px 10px 68px 10px; }
-
-.nav-back {
-  width: 192px; height: 54px; border-radius: 27px;
-  background-color: #18181b; justify-content: center; align-items: center;
-  margin-bottom: 10px;
+.page { width: 212px; height: 520px; background-color: #eef4f1; }
+.frame-page {
+  width: 212px;
+  height: 520px;
+  background-color: #eef4f1;
+  flex-direction: column;
+  justify-content: space-between;
+  align-items: center;
+  padding-top: 16px;
+  padding-bottom: 14px;
 }
-.nav-back-txt { color: #ffffff; font-size: 25px; font-weight: bold; }
+.top-dome {
+  width: 174px;
+  height: 46px;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+}
+.app-title { color: #0f172a; font-size: 19px; font-weight: bold; }
+.app-sub { color: #475569; font-size: 13px; margin-top: 1px; }
+.dome-toast { color: #059669; font-size: 13px; font-weight: bold; margin-top: 1px; }
 
-.hint { color: #9ca3af; font-size: 19px; margin-bottom: 10px; }
-.toast { color: #4ade80; font-size: 20px; font-weight: bold; margin-bottom: 10px; }
+.mid-scroll {
+  width: 212px;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  padding: 4px 10px 6px 10px;
+}
+.col-wrap {
+  width: 192px;
+  flex-direction: column;
+  align-items: center;
+}
+
+.done-banner {
+  width: 192px;
+  background-color: #ecfdf5;
+  border-radius: 18px;
+  border-width: 1px;
+  border-color: #6ee7b7;
+  padding: 10px 14px;
+  margin-bottom: 9px;
+  flex-direction: column;
+}
+.done-banner-title { color: #047857; font-size: 16px; font-weight: bold; }
+.done-banner-arr { color: #059669; font-size: 13px; font-weight: bold; }
+.done-banner-sub { color: #059669; font-size: 13px; margin-top: 3px; }
 
 .supp-card {
-  width: 192px; min-height: 96px; border-radius: 24px;
-  padding: 14px 16px; margin-bottom: 12px;
-  flex-direction: column; justify-content: center;
+  width: 192px;
+  border-radius: 18px;
+  border-width: 1px;
+  padding: 11px 14px;
+  margin-bottom: 9px;
+  flex-direction: column;
 }
-.supp-todo { background-color: #271b0c; }
-.supp-done { background-color: #11291b; }
+.supp-todo { background-color: #ffffff; border-color: #fde68a; }
+.supp-pend { background-color: #ecfdf5; border-color: #10b981; }
+.supp-done { background-color: #f4faf7; border-color: #a7f3d0; }
+.water-card { background-color: #f0f9ff; border-color: #7dd3fc; }
 
-.row-top { flex-direction: row; justify-content: space-between; align-items: center; }
-.supp-name { color: #ffffff; font-size: 24px; font-weight: bold; }
-.badge { font-size: 26px; font-weight: bold; }
-.b-done { color: #4ade80; }
-.b-todo { color: #fbbf24; }
-.supp-sub { color: #cbd5e1; font-size: 19px; margin-top: 6px; }
-.empty { color: #9ca3af; font-size: 20px; }
+.row-164 {
+  width: 164px;
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+}
+.supp-name { width: 124px; font-size: 18px; font-weight: bold; lines: 1; text-overflow: ellipsis; }
+.c-ink { color: #0f172a; }
+.c-green { color: #047857; }
+.c-water { color: #0369a1; }
+.chk {
+  width: 26px;
+  height: 26px;
+  border-radius: 13px;
+  border-width: 2px;
+  justify-content: center;
+  align-items: center;
+}
+.chk-todo { background-color: #f8fafc; border-color: #cbd5e1; }
+.chk-water { background-color: #e0f2fe; border-color: #38bdf8; }
+.chk-done { background-color: #10b981; border-color: #059669; }
+.chk-txt { color: #ffffff; font-size: 16px; font-weight: bold; }
+.done-tag { color: #059669; font-size: 13px; font-weight: bold; }
+.supp-sub { color: #64748b; font-size: 14px; margin-top: 4px; }
+.water-sub { color: #0284c7; font-size: 14px; margin-top: 4px; }
+.supp-sub-pend { color: #059669; font-size: 13px; font-weight: bold; margin-top: 4px; }
+
+.bottom-dome {
+  width: 108px;
+  height: 34px;
+  background-color: #dfeae4;
+  border-radius: 17px;
+  border-width: 1px;
+  border-color: #c5d8ce;
+  justify-content: center;
+  align-items: center;
+}
+.dome-btn-txt { color: #334155; font-size: 15px; font-weight: bold; }
 </style>

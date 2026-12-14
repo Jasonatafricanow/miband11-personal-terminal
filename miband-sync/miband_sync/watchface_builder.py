@@ -276,6 +276,25 @@ def _clean_kv(val: object) -> str:
     return str("" if val is None else val).replace("\r", " ").replace("\n", " ").replace("|", " ").strip()
 
 
+def _calc_ex_min(kcal: object, weight_kg: object) -> tuple[int, int, int]:
+    try:
+        k = float(kcal) if kcal not in (None, "", "--") else 0.0
+    except (TypeError, ValueError):
+        k = 0.0
+    if k <= 0:
+        return 0, 0, 0
+    try:
+        w = float(weight_kg) if weight_kg not in (None, "", "--") else 70.0
+    except (TypeError, ValueError):
+        w = 70.0
+    w = max(40.0, min(150.0, w))
+    return (
+        max(1, int(round(k / (8.3 * w / 60.0)))),
+        max(1, int(round(k / (7.0 * w / 60.0)))),
+        max(1, int(round(k / (3.8 * w / 60.0)))),
+    )
+
+
 def format_health_kv(summary: dict) -> str:
     """Format band_bridge.build_band_summary() into structured key=value lines for Lua watchface."""
     d = summary.get("diet") or {}
@@ -285,6 +304,20 @@ def format_health_kv(summary: dict) -> str:
     done = len(supps) - len(todo)
     cb = ((summary.get("recipes") or {}).get("cookbook") or [])[:6]
     recs = [_clean_kv(x.get("name")) for x in cb if _clean_kv(x.get("name"))]
+    meals = (d.get("meals") or [])[:12]
+    meals_scope = _clean_kv(d.get("mealsScope") or "today")
+    cyc = summary.get("cycle") or {}
+    wat = summary.get("water") or {}
+    weight_kg = s.get("weightKg")
+    tot_run, tot_ball, tot_walk = _calc_ex_min(d.get("intakeKcal"), weight_kg)
+    intake_run = d.get("intakeRunMin") if d.get("intakeRunMin") is not None else tot_run
+    intake_ball = d.get("intakeBallMin") if d.get("intakeBallMin") is not None else tot_ball
+    intake_walk = d.get("intakeWalkMin") if d.get("intakeWalkMin") is not None else tot_walk
+    lm_kcal = int(d.get("lastMealKcal") or 0)
+    lm_r, lm_b, lm_w = _calc_ex_min(lm_kcal, weight_kg)
+    lm_run = d.get("lastMealRunMin") if d.get("lastMealRunMin") is not None else lm_r
+    lm_ball = d.get("lastMealBallMin") if d.get("lastMealBallMin") is not None else lm_b
+    lm_walk = d.get("lastMealWalkMin") if d.get("lastMealWalkMin") is not None else lm_w
 
     def _v(x: object, default: str = "--") -> str:
         if x is None or x == "":
@@ -294,9 +327,16 @@ def format_health_kv(summary: dict) -> str:
     lines = [
         f"updated={_v(summary.get('updatedAt'), '--:--')}",
         f"date={_v(d.get('date'), '')}",
+        f"cycle_key={_clean_kv(cyc.get('key') or '')}",
+        f"cycle_label={_clean_kv(cyc.get('anchorLabel') or '')}",
+        f"water_count={int(wat.get('count') or 0)}",
+        f"water_target={int(wat.get('target') or 8)}",
         f"carb={_v(d.get('carb'), '常规')}",
         f"rem_kcal={_v(d.get('remKcal'))}",
         f"intake_kcal={_v(d.get('intakeKcal'))}",
+        f"intake_run_min={int(intake_run or 0)}",
+        f"intake_ball_min={int(intake_ball or 0)}",
+        f"intake_walk_min={int(intake_walk or 0)}",
         f"target_kcal={_v(d.get('targetKcal'))}",
         f"rem_p={_v(d.get('remP'))}",
         f"rem_c={_v(d.get('remC'))}",
@@ -304,6 +344,16 @@ def format_health_kv(summary: dict) -> str:
         f"target_p={_v(d.get('targetP'))}",
         f"target_c={_v(d.get('targetC'))}",
         f"target_f={_v(d.get('targetF'))}",
+        f"meals_scope={meals_scope}",
+        f"last_meal_date={_clean_kv(d.get('lastMealDate') or '')}",
+        f"last_meal_time={_clean_kv(d.get('lastMealTime') or '')}",
+        f"last_meal_slot={_clean_kv(d.get('lastMealSlot') or '')}",
+        f"last_meal_ago={_clean_kv(d.get('lastMealAgo') or '')}",
+        f"last_meal_ts={int(d.get('lastMealTs') or 0)}",
+        f"last_meal_kcal={lm_kcal}",
+        f"last_meal_run_min={int(lm_run or 0)}",
+        f"last_meal_ball_min={int(lm_ball or 0)}",
+        f"last_meal_walk_min={int(lm_walk or 0)}",
         f"supp_done={done}",
         f"supp_total={len(supps)}",
         f"supp_todo={' / '.join(todo[:4]) if todo else '今日已全部完成'}",
@@ -314,6 +364,7 @@ def format_health_kv(summary: dict) -> str:
         f"recipes={' / '.join(recs[:3]) if recs else '暂无菜谱'}",
         f"supp_count={len(supps)}",
         f"rec_count={len(recs)}",
+        f"meal_count={len(meals)}",
     ]
     for idx, it in enumerate(supps, start=1):
         name = _clean_kv(it.get("name"))
@@ -323,6 +374,16 @@ def format_health_kv(summary: dict) -> str:
         lines.append(f"s{idx}={name}|{dose}|{taken}|{full}")
     for idx, rname in enumerate(recs, start=1):
         lines.append(f"r{idx}={rname}")
+    for idx, m in enumerate(meals, start=1):
+        slot = _clean_kv(m.get("slot") or "")
+        mname = _clean_kv(m.get("name") or "")
+        mg = "" if m.get("g") is None else _clean_kv(m.get("g"))
+        mkcal = "" if m.get("kcal") is None else _clean_kv(m.get("kcal"))
+        r_m, b_m, w_m = _calc_ex_min(m.get("kcal"), weight_kg)
+        run_min = int(m.get("runMin") or r_m)
+        ball_min = int(m.get("ballMin") or b_m)
+        walk_min = int(m.get("walkMin") or w_m)
+        lines.append(f"m{idx}={slot}|{mname}|{mg}|{mkcal}|{run_min}|{ball_min}|{walk_min}")
     return "\n".join(lines) + "\n"
 
 
@@ -597,6 +658,8 @@ local supp_page = 1
 local rec_page = 1
 local wb_mode = 0      -- 0=待我处理, 1=可推进任务
 local wb_page = 1
+local MST = { view = 0, page = 1, sel = 1, list = {} } -- view: 0=饮食概览, 1=已吃明细, 2=单品详情
+local MUI = {}
 
 local render_home -- forward declare
 local function show_view(idx)
@@ -737,9 +800,11 @@ add_label(btn_h_back, "< 返回表盘", "#0F172A", 18, {
     align = { type = lvgl.ALIGN.CENTER, x_ofs = 0, y_ofs = 0 },
 }, true)
 
--- 3 sub-panes inside view_health (y=84..426, clear of top back pill and bottom dock)
+-- 3+2 sub-panes inside view_health (y=84..426, clear of top back pill and bottom dock)
 local pane_supp = add_box(view_health, { x = 0, y = 84, w = W, h = 342, bg_color = 0xFFFFFF, bg_opa = 0 })
 local pane_diet = add_box(view_health, { x = 0, y = 84, w = W, h = 342, bg_color = 0xFFFFFF, bg_opa = 0 })
+MUI.pane_meals = add_box(view_health, { x = 0, y = 84, w = W, h = 342, bg_color = 0xFFFFFF, bg_opa = 0 })
+MUI.pane_meal_one = add_box(view_health, { x = 0, y = 84, w = W, h = 342, bg_color = 0xFFFFFF, bg_opa = 0 })
 local pane_body = add_box(view_health, { x = 0, y = 84, w = W, h = 342, bg_color = 0xFFFFFF, bg_opa = 0 })
 
 -- --- Health Tab 0: 补剂打卡 (Interactive checkboxes + pagination!) ---
@@ -784,14 +849,31 @@ local btn_sp_next = add_box(pane_supp, {
 add_label(btn_sp_prev, "< 上页", "#1E293B", 17, { align = { type = lvgl.ALIGN.CENTER, x_ofs = 0, y_ofs = 0 } }, true)
 add_label(btn_sp_next, "下页 >", "#1E293B", 17, { align = { type = lvgl.ALIGN.CENTER, x_ofs = 0, y_ofs = 0 } }, true)
 
+do
+    MUI.supp_toast = add_label(pane_supp, "", "#047857", 15, {
+        align = { type = lvgl.ALIGN.TOP_MID, x_ofs = 0, y_ofs = 294 },
+    }, true)
+    MUI.supp_cycle = add_label(pane_supp, "", "#64748B", 13, {
+        align = { type = lvgl.ALIGN.TOP_MID, x_ofs = 0, y_ofs = 318 },
+    }, false)
+    MUI.supp_pend = {}
+    MUI.water_pend = 0
+    MUI.water_local = 0
+    MUI.supp_toast_sec = 0
+end
+
 -- --- Health Tab 1: 饮食 & 家庭菜谱 ---
 local diet_card = add_box(pane_diet, {
     x = 10, y = 4, w = 192, h = 166, radius = 24,
     bg_color = 0xFFFFFF, bg_opa = 242,
     border_width = 1, border_color = 0xA7F3D0, border_opa = 210,
 })
-local d_title = add_label(diet_card, "今日饮食 · 常规", "#047857", 17, { x = 14, y = 10 }, true)
-local d_kcal  = add_label(diet_card, "已-- / 余-- kcal", "#0F172A", 18, { x = 14, y = 36 }, true)
+make_clickable(diet_card, function() if MUI.open_meals then MUI.open_meals() end end)
+local d_title = add_label(diet_card, "饮食 · 常规日", "#047857", 16, { x = 14, y = 10 }, true)
+MUI.d_hint = add_label(diet_card, "明细 ›", "#059669", 14, {
+    align = { type = lvgl.ALIGN.TOP_RIGHT, x_ofs = -12, y_ofs = 11 },
+}, true)
+local d_kcal  = add_label(diet_card, "已-- / 余-- kcal", "#0F172A", 17, { x = 14, y = 36 }, true)
 
 local macro_bars = {}
 local macro_meta = {
@@ -832,6 +914,116 @@ local rec_item2 = add_label(rec_card, "", "#334155", 18, { x = 14, y = 80, w = 1
 add_label(rec_card, "点按卡片换下一组", "#2563EB", 15, {
     align = { type = lvgl.ALIGN.BOTTOM_MID, x_ofs = 0, y_ofs = -10 },
 }, false)
+
+-- --- Health Tab 1 Sub-view A: 今日已吃明细 + 等价运动量 (y=0..342 inside MUI.pane_meals) ---
+do
+    local pm = MUI.pane_meals
+    local hdr = add_box(pm, {
+        x = 10, y = 2, w = 192, h = 66, radius = 20,
+        bg_color = 0xECFDF5, bg_opa = 245,
+        border_width = 1, border_color = 0x6EE7B7, border_opa = 220,
+    })
+    MUI.hdr_card = hdr
+    make_clickable(hdr, function() if MUI.close_meals then MUI.close_meals() end end)
+    MUI.m_hdr_title = add_label(hdr, "已吃 0 kcal", "#047857", 16, { x = 12, y = 8 }, true)
+    MUI.m_hdr_back = add_label(hdr, "‹ 返回", "#059669", 14, {
+        align = { type = lvgl.ALIGN.TOP_RIGHT, x_ofs = -12, y_ofs = 10 },
+    }, true)
+    MUI.m_hdr_ex = add_label(hdr, "今日暂无饮食记录", "#0F172A", 14, { x = 12, y = 36, w = 168 }, false)
+
+    local emp = add_box(pm, {
+        x = 10, y = 78, w = 192, h = 156, radius = 22,
+        bg_color = 0xFFFFFF, bg_opa = 242,
+        border_width = 1, border_color = 0xCBD5E1, border_opa = 200,
+    })
+    make_clickable(emp, function() if MUI.close_meals then MUI.close_meals() end end)
+    add_label(emp, "今日还没记录餐食", "#0F172A", 17, {
+        align = { type = lvgl.ALIGN.TOP_MID, x_ofs = 0, y_ofs = 34 },
+    }, true)
+    add_label(emp, "记录饮食同步后\n可看每道菜热量与\n等价慢跑/踢球/快走", "#64748B", 15, {
+        align = { type = lvgl.ALIGN.TOP_MID, x_ofs = 0, y_ofs = 70 },
+    }, false)
+    MUI.meals_empty = emp
+
+    MUI.rows = {}
+    for i = 1, 3 do
+        local y = 74 + (i - 1) * 74
+        local card = add_box(pm, {
+            x = 10, y = y, w = 192, h = 68, radius = 18,
+            bg_color = 0xFFFFFF, bg_opa = 244,
+            border_width = 1, border_color = 0xCBD5E1, border_opa = 190,
+        })
+        make_clickable(card, function() if MUI.open_one then MUI.open_one(i) end end)
+        local nm_lbl = add_label(card, "--", "#0F172A", 16, { x = 12, y = 10, w = 118, h = 24 }, true)
+        local kc_lbl = add_label(card, "--卡", "#EA580C", 16, {
+            align = { type = lvgl.ALIGN.TOP_RIGHT, x_ofs = -10, y_ofs = 10 },
+        }, true)
+        local sub_lbl = add_label(card, "--", "#475569", 14, { x = 12, y = 39, w = 168, h = 22 }, false)
+        MUI.rows[i] = { card = card, name = nm_lbl, kcal = kc_lbl, sub = sub_lbl }
+    end
+
+    MUI.btn_prev = add_box(pm, {
+        x = 10, y = 298, w = 68, h = 38, radius = 19,
+        bg_color = 0xFFFFFF, bg_opa = 240,
+        border_width = 1, border_color = 0xCBD5E1, border_opa = 190,
+    })
+    add_label(MUI.btn_prev, "‹ 上页", "#1E293B", 15, { align = { type = lvgl.ALIGN.CENTER, x_ofs = 0, y_ofs = 0 } }, true)
+    MUI.lbl_pg = add_label(pm, "1/1", "#64748B", 15, {
+        align = { type = lvgl.ALIGN.TOP_MID, x_ofs = 0, y_ofs = 307 },
+    }, false)
+    MUI.btn_next = add_box(pm, {
+        x = 134, y = 298, w = 68, h = 38, radius = 19,
+        bg_color = 0xFFFFFF, bg_opa = 240,
+        border_width = 1, border_color = 0xCBD5E1, border_opa = 190,
+    })
+    add_label(MUI.btn_next, "下页 ›", "#1E293B", 15, { align = { type = lvgl.ALIGN.CENTER, x_ofs = 0, y_ofs = 0 } }, true)
+
+    MUI.btn_back_one = add_box(pm, {
+        x = 24, y = 298, w = 164, h = 38, radius = 19,
+        bg_color = 0xFFFFFF, bg_opa = 240,
+        border_width = 1, border_color = 0xCBD5E1, border_opa = 190,
+    })
+    add_label(MUI.btn_back_one, "‹ 返回饮食概览", "#1E293B", 15, { align = { type = lvgl.ALIGN.CENTER, x_ofs = 0, y_ofs = 0 } }, true)
+
+    -- --- Health Tab 1 Sub-view B: 单品热量 & 运动量换算详情 (tap card to exit back to list!) ---
+    local po = MUI.pane_meal_one
+    local moc = add_box(po, {
+        x = 10, y = 4, w = 192, h = 282, radius = 24,
+        bg_color = 0xFFFFFF, bg_opa = 246,
+        border_width = 1, border_color = 0xA7F3D0, border_opa = 220,
+    })
+    make_clickable(moc, function() if MUI.close_one then MUI.close_one() end end)
+    MUI.mo_slot = add_label(moc, "● 餐食", "#047857", 15, { x = 14, y = 12 }, true)
+    MUI.mo_pct  = add_label(moc, "", "#64748B", 14, {
+        align = { type = lvgl.ALIGN.TOP_RIGHT, x_ofs = -12, y_ofs = 13 },
+    }, false)
+    local mn_clip = add_box(moc, { x = 14, y = 36, w = 164, h = 50, bg_color = 0xFFFFFF, bg_opa = 0 })
+    MUI.mo_name = add_label(mn_clip, "--", "#0F172A", 18, { x = 0, y = 0, w = 164 }, true)
+
+    local kb = add_box(moc, {
+        x = 12, y = 92, w = 168, h = 46, radius = 16,
+        bg_color = 0xFFF7ED, bg_opa = 255,
+        border_width = 1, border_color = 0xFDBA74, border_opa = 220,
+    })
+    MUI.mo_kcal = add_label(kb, "-- kcal", "#EA580C", 24, {
+        align = { type = lvgl.ALIGN.CENTER, x_ofs = 0, y_ofs = 0 },
+    }, true)
+
+    add_label(moc, "消耗这份热量约需", "#64748B", 14, { x = 14, y = 148 }, false)
+    MUI.mo_ex1 = add_label(moc, "● 慢跑  约 -- 分钟", "#0F172A", 16, { x = 14, y = 174 }, true)
+    MUI.mo_ex2 = add_label(moc, "● 踢球  约 -- 分钟", "#0369A1", 16, { x = 14, y = 202 }, true)
+    MUI.mo_ex3 = add_label(moc, "● 快走  约 -- 分钟", "#047857", 16, { x = 14, y = 230 }, true)
+    MUI.mo_wt  = add_label(moc, "按体重估算 · 点卡返回", "#94A3B8", 13, {
+        align = { type = lvgl.ALIGN.BOTTOM_MID, x_ofs = 0, y_ofs = -8 },
+    }, false)
+
+    MUI.btn_mo_back = add_box(po, {
+        x = 10, y = 294, w = 192, h = 42, radius = 21,
+        bg_color = 0xFFFFFF, bg_opa = 242,
+        border_width = 1, border_color = 0xCBD5E1, border_opa = 200,
+    })
+    add_label(MUI.btn_mo_back, "‹ 返回已吃明细", "#1E293B", 16, { align = { type = lvgl.ALIGN.CENTER, x_ofs = 0, y_ofs = 0 } }, true)
+end
 
 -- --- Health Tab 2: 睡眠 & 手环实时体征 ---
 local sleep_card = add_box(pane_body, {
@@ -1108,6 +1300,7 @@ local function queue_wb_pending(line)
 end
 
 local function today_key()
+    if h_data.cycle_key and #h_data.cycle_key > 0 then return h_data.cycle_key end
     if h_data.date and #h_data.date > 0 then return h_data.date end
     if st.mon > 0 and st.day > 0 then return string.format("%02d-%02d", st.mon, st.day) end
     return "today"
@@ -1116,13 +1309,19 @@ end
 local function load_local_supp_state()
     local kv = parse_kv_file(SUPP_STATE_FILE)
     if not kv then return end
-    if kv._date ~= today_key() then
+    local cur_ck = today_key()
+    local saved_ck = kv._cycle or kv._date or ""
+    if saved_ck ~= cur_ck then
         local_supp_ov = {}
+        MUI.water_local = 0
+        MUI.supp_pend = {}
+        MUI.water_pend = 0
         return
     end
     local ov = {}
+    MUI.water_local = tonumber(kv._water or "0") or 0
     for k, v in pairs(kv) do
-        if k ~= "_date" then
+        if k ~= "_date" and k ~= "_cycle" and k ~= "_water" then
             ov[k] = (v == "1")
         end
     end
@@ -1133,7 +1332,8 @@ local function save_local_supp_state()
     pcall(function()
         local f = io.open(SUPP_STATE_FILE, "w")
         if not f then return end
-        f:write("_date=" .. today_key() .. "\n")
+        f:write("_cycle=" .. today_key() .. "\n")
+        f:write("_water=" .. tostring(MUI.water_local or 0) .. "\n")
         for k, v in pairs(local_supp_ov) do
             f:write(k .. "=" .. (v and "1" or "0") .. "\n")
         end
@@ -1148,6 +1348,23 @@ local function queue_dose_for_quickapp(full_name, dose)
         f:write(tostring(full_name or "") .. "|" .. tostring(dose or "1份") .. "\n")
         f:close()
     end)
+end
+
+function MUI.queue_water()
+    pcall(function()
+        local f = io.open(PENDING_DOSE_FILE, "a")
+        if not f then return end
+        f:write("__WATER__|1|" .. today_key() .. "\n")
+        f:close()
+    end)
+end
+
+function MUI.water_info()
+    local tgt = tonumber(h_data.water_target or "8") or 8
+    local srv = tonumber(h_data.water_count or "0") or 0
+    local loc = tonumber(MUI.water_local or 0) or 0
+    local cnt = (loc > srv) and loc or srv
+    return cnt, tgt, (tgt - cnt)
 end
 
 local function count_supps()
@@ -1254,10 +1471,147 @@ render_home = function()
     end)
 end
 
+function MUI.calc_ex(kcal)
+    local k = tonumber(kcal) or 0
+    if k <= 0 then return 0, 0, 0 end
+    local w = tonumber(h_data.weight_kg) or 70
+    if w < 40 then w = 40 elseif w > 150 then w = 150 end
+    local r = math.max(1, math.floor(k / (8.3 * w / 60.0) + 0.5))
+    local b = math.max(1, math.floor(k / (7.0 * w / 60.0) + 0.5))
+    local wk = math.max(1, math.floor(k / (3.8 * w / 60.0) + 0.5))
+    return r, b, wk
+end
+
+function MUI.short_slot(slot)
+    if not slot or #slot == 0 then return "" end
+    if slot:find("早", 1, true) then return "早" end
+    if slot:find("午", 1, true) then return "午" end
+    if slot:find("晚", 1, true) then return "晚" end
+    if slot:find("前", 1, true) then return "前" end
+    if slot:find("后", 1, true) then return "后" end
+    if slot:find("加", 1, true) then return "加" end
+    return trim_utf8(slot, 1)
+end
+
+function MUI.fmt_ago()
+    local ts = tonumber(h_data.last_meal_ts or "0") or 0
+    if ts > 1700000000 and os and os.time then
+        local ok_t, now = pcall(os.time)
+        if ok_t and type(now) == "number" and now > 1700000000 and now >= ts then
+            local sec = math.floor(now - ts)
+            if sec < 60 then return "刚刚" end
+            local mins = math.floor(sec / 60)
+            if mins < 60 then return tostring(mins) .. "分钟前" end
+            local hrs = math.floor(mins / 60)
+            local rmin = mins % 60
+            if hrs < 24 then
+                if hrs < 10 and rmin >= 5 then
+                    return tostring(hrs) .. "时" .. tostring(rmin) .. "分前"
+                end
+                return tostring(hrs) .. "小时前"
+            end
+            local days = math.floor(hrs / 24)
+            local rhr = hrs % 24
+            if rhr > 0 then return tostring(days) .. "天" .. tostring(rhr) .. "小时前" end
+            return tostring(days) .. "天前"
+        end
+    end
+    return h_data.last_meal_ago or ""
+end
+
+function MUI.vis_supps()
+    local vis = {}
+    local pending_supps = 0
+    for i = 1, #supp_list do
+        local it = supp_list[i]
+        if not it.taken then
+            vis[#vis + 1] = it
+            pending_supps = pending_supps + 1
+        end
+    end
+    if pending_supps == 0 and #supp_list > 0 then
+        local nas_ok = true
+        for i = 1, #supp_list do
+            if not supp_list[i].serverTaken then nas_ok = false; break end
+        end
+        vis[#vis + 1] = { isDoneBanner = true, nasOk = nas_ok, total = #supp_list }
+    end
+    vis[#vis + 1] = { isWater = true }
+    return vis, pending_supps
+end
+
+function MUI.set_supp_toast(msg, secs, col)
+    MUI.supp_toast_sec = secs or 3
+    pcall(function()
+        MUI.supp_toast:set({ text = msg or "", text_color = col or "#047857" })
+    end)
+end
+
+function MUI.tick_supp_1s()
+    local changed = false
+    local committed = {}
+    for nm, sec in pairs(MUI.supp_pend) do
+        local nsec = sec - 1
+        if nsec <= 0 then
+            MUI.supp_pend[nm] = nil
+            committed[#committed + 1] = nm
+            changed = true
+        else
+            MUI.supp_pend[nm] = nsec
+            changed = true
+        end
+    end
+    if MUI.water_pend and MUI.water_pend > 0 then
+        MUI.water_pend = MUI.water_pend - 1
+        changed = true
+        if MUI.water_pend <= 0 then
+            MUI.water_pend = 0
+            local cur_cnt = MUI.water_info()
+            MUI.water_local = cur_cnt + 1
+            save_local_supp_state()
+            MUI.queue_water()
+            MUI.set_supp_toast("✓ 已记喝水 · 共" .. tostring(MUI.water_local) .. "杯", 4, "#0284C7")
+            render_home()
+        end
+    end
+    if #committed > 0 then
+        local last_nm = ""
+        for k = 1, #committed do
+            local nm = committed[k]
+            for i = 1, #supp_list do
+                local it = supp_list[i]
+                if it.name == nm and not it.taken then
+                    it.taken = true
+                    local_supp_ov[it.name] = true
+                    queue_dose_for_quickapp(it.full, it.dose)
+                    last_nm = it.name
+                    break
+                end
+            end
+        end
+        save_local_supp_state()
+        if #last_nm > 0 then
+            MUI.set_supp_toast("✓ 已记入 " .. trim_utf8(last_nm, 7), 4, "#047857")
+        end
+        render_home()
+    end
+    if MUI.supp_toast_sec > 0 then
+        MUI.supp_toast_sec = MUI.supp_toast_sec - 1
+        if MUI.supp_toast_sec <= 0 then
+            pcall(function() MUI.supp_toast:set({ text = "" }) end)
+        end
+    end
+    if changed and cur_view == 1 and health_tab == 0 then
+        render_health_detail()
+    end
+end
+
 local function render_health_detail()
     pcall(function()
         set_hidden(pane_supp, health_tab ~= 0)
-        set_hidden(pane_diet, health_tab ~= 1)
+        set_hidden(pane_diet, not (health_tab == 1 and MST.view == 0))
+        set_hidden(MUI.pane_meals, not (health_tab == 1 and MST.view == 1))
+        set_hidden(MUI.pane_meal_one, not (health_tab == 1 and MST.view == 2))
         set_hidden(pane_body, health_tab ~= 2)
 
         for i = 1, 3 do
@@ -1266,36 +1620,95 @@ local function render_health_detail()
             h_tabs[i].lbl:set({ text_color = active and "#1D4ED8" or "#64748B" })
         end
 
-        -- Tab 0: Supplements
+        -- Tab 0: Supplements + Permanent Water x8 (5s undo countdown, negative overflow supported!)
         local s_done, s_tot = count_supps()
-        local max_pg = math.max(1, math.ceil(#supp_list / 3))
+        local vis, pend_supps = MUI.vis_supps()
+        local vis_n = #vis
+        local w_cnt, w_tgt, w_rem = MUI.water_info()
+        local max_pg = math.max(1, math.ceil(vis_n / 3))
         if supp_page > max_pg then supp_page = 1 end
         if supp_page < 1 then supp_page = max_pg end
-        lbl_sp_hdr:set({ text = "补剂打卡 " .. tostring(s_done) .. "/" .. tostring(s_tot) })
+        if pend_supps == 0 and s_tot > 0 then
+            lbl_sp_hdr:set({ text = "补剂全服 · 喝水", text_color = "#047857" })
+        else
+            lbl_sp_hdr:set({ text = "待服 " .. tostring(pend_supps) .. "/" .. tostring(s_tot) .. " · 喝水", text_color = "#B45309" })
+        end
         lbl_sp_pg:set({ text = tostring(supp_page) .. "/" .. tostring(max_pg) })
+
+        local show_sp_pager = (vis_n > 3)
+        set_hidden(btn_sp_prev, not show_sp_pager)
+        set_hidden(btn_sp_next, not show_sp_pager)
+        set_hidden(MUI.supp_toast, show_sp_pager)
+        local cyc_lbl = h_data.cycle_label or ""
+        set_hidden(MUI.supp_cycle, show_sp_pager or #cyc_lbl == 0)
+        if #cyc_lbl > 0 then
+            MUI.supp_cycle:set({ text = "周期: " .. cyc_lbl .. " · 长睡重置" })
+        end
 
         local base = (supp_page - 1) * 3
         for i = 1, 3 do
-            local item = supp_list[base + i]
+            local item = vis[base + i]
             local row = supp_rows[i]
             if item then
                 set_hidden(row.card, false)
-                row.name:set({
-                    text = trim_utf8(item.name, 9),
-                    text_color = item.taken and "#047857" or "#0F172A",
-                })
-                row.dose:set({
-                    text = trim_utf8(item.dose, 12),
-                    text_color = item.taken and "#059669" or "#64748B",
-                })
-                if item.taken then
-                    row.card:set({ bg_color = 0xECFDF5, border_color = 0x10B981, border_opa = 180 })
+                if item.isDoneBanner then
+                    row.name:set({ text = "补剂 " .. tostring(item.total) .. "/" .. tostring(item.total) .. " 全服", text_color = "#047857" })
+                    row.dose:set({
+                        text = item.nasOk and "NAS已确认 · 长睡后重置" or "已排队 · 同步后入库NAS",
+                        text_color = item.nasOk and "#059669" or "#B45309",
+                    })
+                    row.card:set({ bg_color = 0xECFDF5, border_color = 0x6EE7B7, border_opa = 220 })
                     row.chk:set({ bg_color = 0x10B981, border_color = 0x059669 })
                     row.chk_lbl:set({ text = "✓" })
+                elseif item.isWater then
+                    local wp = MUI.water_pend or 0
+                    row.name:set({
+                        text = "喝水 ×" .. tostring(w_rem),
+                        text_color = (wp > 0) and "#047857" or "#0369A1",
+                    })
+                    if wp > 0 then
+                        row.dose:set({
+                            text = tostring(wp) .. "秒后+1杯 · 点按撤销",
+                            text_color = "#059669",
+                        })
+                        row.card:set({ bg_color = 0xECFDF5, border_color = 0x10B981, border_opa = 230 })
+                        row.chk:set({ bg_color = 0x10B981, border_color = 0x059669 })
+                        row.chk_lbl:set({ text = "✓" })
+                    else
+                        local sub_w = "已喝 " .. tostring(w_cnt) .. " 杯 · 点按+1"
+                        if w_rem < 0 then
+                            sub_w = "已喝 " .. tostring(w_cnt) .. " 杯 · 超额+" .. tostring(-w_rem)
+                        elseif w_rem == 0 then
+                            sub_w = "已达标 8 杯 · 可继续"
+                        end
+                        row.dose:set({ text = sub_w, text_color = "#0284C7" })
+                        row.card:set({ bg_color = 0xF0F9FF, border_color = 0x7DD3FC, border_opa = 220 })
+                        row.chk:set({ bg_color = 0xE0F2FE, border_color = 0x38BDF8 })
+                        row.chk_lbl:set({ text = "" })
+                    end
                 else
-                    row.card:set({ bg_color = 0xFFFFFF, border_color = 0xCBD5E1, border_opa = 180 })
-                    row.chk:set({ bg_color = 0xF1F5F9, border_color = 0x94A3B8 })
-                    row.chk_lbl:set({ text = "" })
+                    local p_sec = MUI.supp_pend[item.name]
+                    row.name:set({
+                        text = trim_utf8(item.name, 9),
+                        text_color = p_sec and "#047857" or "#0F172A",
+                    })
+                    if p_sec then
+                        row.dose:set({
+                            text = tostring(p_sec) .. "秒后记入 · 点按撤销",
+                            text_color = "#059669",
+                        })
+                        row.card:set({ bg_color = 0xECFDF5, border_color = 0x10B981, border_opa = 220 })
+                        row.chk:set({ bg_color = 0x10B981, border_color = 0x059669 })
+                        row.chk_lbl:set({ text = "✓" })
+                    else
+                        row.dose:set({
+                            text = trim_utf8(item.dose, 12),
+                            text_color = "#64748B",
+                        })
+                        row.card:set({ bg_color = 0xFFFFFF, border_color = 0xCBD5E1, border_opa = 180 })
+                        row.chk:set({ bg_color = 0xF1F5F9, border_color = 0x94A3B8 })
+                        row.chk_lbl:set({ text = "" })
+                    end
                 end
             else
                 set_hidden(row.card, true)
@@ -1303,7 +1716,18 @@ local function render_health_detail()
         end
 
         -- Tab 1: Diet & Recipes
-        d_title:set({ text = "今日饮食 · " .. (h_data.carb or "常规") .. "日" })
+        local ml = MST.list
+        local is_last = (h_data.meals_scope == "last" and #ml > 0)
+        local ago_s = is_last and MUI.fmt_ago() or ""
+        d_title:set({ text = "饮食 · " .. (h_data.carb or "常规") .. "日" })
+        if is_last then
+            local hint_t = (#ago_s > 0 and #ago_s <= 11) and (ago_s .. " ›") or "上次 ›"
+            MUI.d_hint:set({ text = hint_t, text_color = "#D97706" })
+        elseif #ml > 0 then
+            MUI.d_hint:set({ text = "已吃" .. tostring(#ml) .. " ›", text_color = "#059669" })
+        else
+            MUI.d_hint:set({ text = "明细 ›", text_color = "#059669" })
+        end
         d_kcal:set({ text = "已" .. (h_data.intake_kcal or "--") .. " · 余" .. (h_data.rem_kcal or "--") })
         local m_vals = {
             { rem = tonumber(h_data.rem_p), tgt = tonumber(h_data.target_p) or 180, raw = h_data.rem_p },
@@ -1327,6 +1751,119 @@ local function render_health_detail()
         local r2 = rec_list[(rec_page - 1) * 2 + 2]
         rec_item1:set({ text = r1 and wrap_utf8("· " .. r1, 8.8, 2) or "暂无家庭菜谱" })
         rec_item2:set({ text = r2 and wrap_utf8("· " .. r2, 8.8, 2) or "" })
+
+        -- Tab 1 Sub-view A: 今日已吃明细 / 上次进食回看
+        if is_last then
+            local lm_k = tonumber(h_data.last_meal_kcal) or 0
+            if lm_k <= 0 then
+                for i = 1, #ml do lm_k = lm_k + (ml[i].kcal or 0) end
+            end
+            local lr = tonumber(h_data.last_meal_run_min) or 0
+            if lm_k > 0 and lr <= 0 then lr = MUI.calc_ex(lm_k) end
+            MUI.hdr_card:set({ bg_color = 0xFFFBEB, border_color = 0xFCD34D })
+            MUI.m_hdr_back:set({ text_color = "#D97706" })
+            local h_ttl = (#ago_s > 0) and ("上次·" .. ago_s) or "上次进食"
+            MUI.m_hdr_title:set({ text = h_ttl, text_color = "#B45309" })
+            local ld = h_data.last_meal_date or ""
+            local ls = MUI.short_slot(h_data.last_meal_slot or "")
+            local pfx = (#ld > 0) and (ld .. ((#ls > 0) and (" " .. ls) or "")) or ((#ls > 0) and ls or "上次")
+            if lm_k > 0 then
+                MUI.m_hdr_ex:set({ text = pfx .. " · " .. tostring(lm_k) .. "卡 ≈跑" .. tostring(lr) .. "分" })
+            else
+                MUI.m_hdr_ex:set({ text = pfx .. " · 今日未记录" })
+            end
+        else
+            local tot_k = tonumber(h_data.intake_kcal) or 0
+            if tot_k <= 0 and #ml > 0 then
+                for i = 1, #ml do tot_k = tot_k + (ml[i].kcal or 0) end
+            end
+            local tr = tonumber(h_data.intake_run_min) or 0
+            local tb = tonumber(h_data.intake_ball_min) or 0
+            local tw = tonumber(h_data.intake_walk_min) or 0
+            if tot_k > 0 and tr <= 0 then tr, tb, tw = MUI.calc_ex(tot_k) end
+            MUI.hdr_card:set({ bg_color = 0xECFDF5, border_color = 0x6EE7B7 })
+            MUI.m_hdr_back:set({ text_color = "#059669" })
+            MUI.m_hdr_title:set({ text = "已吃 " .. tostring(tot_k) .. " kcal", text_color = "#047857" })
+            if tot_k > 0 then
+                MUI.m_hdr_ex:set({ text = "≈ 跑" .. tostring(tr) .. "分 · 踢球" .. tostring(tb) .. "分" })
+            else
+                MUI.m_hdr_ex:set({ text = "今日暂无热量记录" })
+            end
+        end
+
+        local m_cnt = #ml
+        set_hidden(MUI.meals_empty, m_cnt > 0)
+        local m_pages = math.max(1, math.ceil(m_cnt / 3))
+        if MST.page > m_pages then MST.page = 1 end
+        if MST.page < 1 then MST.page = m_pages end
+        local show_pager = (m_cnt > 3)
+        set_hidden(MUI.btn_prev, not show_pager)
+        set_hidden(MUI.lbl_pg, not show_pager)
+        set_hidden(MUI.btn_next, not show_pager)
+        set_hidden(MUI.btn_back_one, show_pager)
+        MUI.lbl_pg:set({ text = tostring(MST.page) .. "/" .. tostring(m_pages) })
+
+        local m_base = (MST.page - 1) * 3
+        for i = 1, 3 do
+            local it = ml[m_base + i]
+            local row = MUI.rows[i]
+            if it then
+                set_hidden(row.card, false)
+                local sp = MUI.short_slot(it.slot)
+                local title_txt = (#sp > 0) and (sp .. "·" .. trim_utf8(it.name, 5)) or trim_utf8(it.name, 7)
+                row.name:set({ text = title_txt })
+                row.kcal:set({ text = (it.kcal and it.kcal > 0) and (tostring(it.kcal) .. "卡") or "--卡" })
+                local g_s = (it.g and it.g > 0) and (tostring(it.g) .. "g · ") or ""
+                if it.runMin and it.runMin > 0 then
+                    row.sub:set({ text = g_s .. "≈跑" .. tostring(it.runMin) .. "分 走" .. tostring(it.walkMin) .. "分" })
+                else
+                    row.sub:set({ text = (#g_s > 0) and (tostring(it.g) .. "g · 热量待估") or "点按查看详情" })
+                end
+            else
+                set_hidden(row.card, true)
+            end
+        end
+
+        -- Tab 1 Sub-view B: 单品热量 & 运动换算详情
+        if MST.view == 2 then
+            local it = ml[MST.sel]
+            if not it then
+                MST.view = 1
+                set_hidden(MUI.pane_meals, false)
+                set_hidden(MUI.pane_meal_one, true)
+            else
+                local sl = (#it.slot > 0) and it.slot or "餐食"
+                local gs = (it.g and it.g > 0) and (" · " .. tostring(it.g) .. "g") or ""
+                if is_last then
+                    MUI.mo_slot:set({ text = "● " .. sl .. gs, text_color = "#B45309" })
+                    local r_tag = (#ago_s > 0) and ago_s or (h_data.last_meal_date or "")
+                    MUI.mo_pct:set({ text = r_tag, text_color = "#D97706" })
+                else
+                    MUI.mo_slot:set({ text = "● " .. sl .. gs, text_color = "#047857" })
+                    local tgt_k = tonumber(h_data.target_kcal) or 0
+                    if tgt_k > 0 and it.kcal and it.kcal > 0 then
+                        local pct = math.floor(it.kcal * 100 / tgt_k + 0.5)
+                        MUI.mo_pct:set({ text = "日标" .. tostring(pct) .. "%", text_color = "#64748B" })
+                    else
+                        MUI.mo_pct:set({ text = "", text_color = "#64748B" })
+                    end
+                end
+                MUI.mo_name:set({ text = wrap_utf8(it.name, 8.6, 2) })
+                if it.kcal and it.kcal > 0 then
+                    MUI.mo_kcal:set({ text = tostring(it.kcal) .. " kcal" })
+                    MUI.mo_ex1:set({ text = "● 慢跑   约 " .. tostring(it.runMin) .. " 分钟" })
+                    MUI.mo_ex2:set({ text = "● 踢球   约 " .. tostring(it.ballMin) .. " 分钟" })
+                    MUI.mo_ex3:set({ text = "● 快走   约 " .. tostring(it.walkMin) .. " 分钟" })
+                else
+                    MUI.mo_kcal:set({ text = "-- kcal" })
+                    MUI.mo_ex1:set({ text = "● 慢跑   暂无热量" })
+                    MUI.mo_ex2:set({ text = "● 踢球   暂无热量" })
+                    MUI.mo_ex3:set({ text = "● 快走   暂无热量" })
+                end
+                local wt_s = (h_data.weight_kg and h_data.weight_kg ~= "--") and (h_data.weight_kg .. "kg") or "70kg"
+                MUI.mo_wt:set({ text = "按" .. wt_s .. "估算 · 点卡返回" })
+            end
+        end
 
         -- Tab 2: Sleep & Live Vitals
         b_weight:set({ text = (h_data.weight_kg and h_data.weight_kg ~= "--") and (h_data.weight_kg .. "kg") or "" })
@@ -1451,37 +1988,93 @@ end
 -- Wire interactive handlers
 switch_health_tab = function(tab)
     health_tab = tab
+    MST.view = 0
     render_health_detail()
 end
 
 open_health_hub = function()
     health_tab = 0
+    MST.view = 0
     supp_page = 1
+    MST.page = 1
     render_health_detail()
     show_view(1)
 end
 
+MUI.open_meals = function()
+    health_tab = 1
+    MST.view = 1
+    MST.page = 1
+    render_health_detail()
+end
+
+MUI.close_meals = function()
+    MST.view = 0
+    render_health_detail()
+end
+
+MUI.open_one = function(slot)
+    local idx = (MST.page - 1) * 3 + slot
+    if MST.list[idx] then
+        MST.sel = idx
+        MST.view = 2
+        render_health_detail()
+    end
+end
+
+MUI.close_one = function()
+    MST.view = 1
+    render_health_detail()
+end
+
+make_clickable(MUI.btn_prev, function()
+    local max_pg = math.max(1, math.ceil(#MST.list / 3))
+    MST.page = (MST.page <= 1) and max_pg or (MST.page - 1)
+    render_health_detail()
+end)
+make_clickable(MUI.btn_next, function()
+    local max_pg = math.max(1, math.ceil(#MST.list / 3))
+    MST.page = (MST.page >= max_pg) and 1 or (MST.page + 1)
+    render_health_detail()
+end)
+make_instant_btn(MUI.btn_back_one, function() MUI.close_meals() end)
+make_instant_btn(MUI.btn_mo_back, function() MUI.close_one() end)
+
 toggle_supp_slot = function(slot)
+    local vis = MUI.vis_supps()
     local idx = (supp_page - 1) * 3 + slot
-    local item = supp_list[idx]
-    if not item then return end
-    item.taken = not item.taken
-    local_supp_ov[item.name] = item.taken
-    save_local_supp_state()
-    if item.taken then
-        queue_dose_for_quickapp(item.full, item.dose)
+    local item = vis[idx]
+    if not item or item.isDoneBanner then return end
+    if item.isWater then
+        if MUI.water_pend and MUI.water_pend > 0 then
+            MUI.water_pend = 0
+            MUI.set_supp_toast("已撤销本次喝水", 3, "#B45309")
+        else
+            MUI.water_pend = 5
+            MUI.set_supp_toast("5秒后记喝水 · 再点撤销", 3, "#0284C7")
+        end
+        render_health_detail()
+        return
+    end
+    if MUI.supp_pend[item.name] then
+        MUI.supp_pend[item.name] = nil
+        MUI.set_supp_toast("已撤销 " .. trim_utf8(item.name, 7), 3, "#B45309")
+    else
+        MUI.supp_pend[item.name] = 5
+        MUI.set_supp_toast("5秒后自动记入 · 再点撤销", 3, "#059669")
     end
     render_health_detail()
-    render_home()
 end
 
 make_clickable(btn_sp_prev, function()
-    local max_pg = math.max(1, math.ceil(#supp_list / 3))
+    local vis = MUI.vis_supps()
+    local max_pg = math.max(1, math.ceil(#vis / 3))
     supp_page = (supp_page <= 1) and max_pg or (supp_page - 1)
     render_health_detail()
 end)
 make_clickable(btn_sp_next, function()
-    local max_pg = math.max(1, math.ceil(#supp_list / 3))
+    local vis = MUI.vis_supps()
+    local max_pg = math.max(1, math.ceil(#vis / 3))
     supp_page = (supp_page >= max_pg) and 1 or (supp_page + 1)
     render_health_detail()
 end)
@@ -1688,12 +2281,14 @@ local function load_dashboard_files()
             local parts = split_pipe(raw)
             local nm = parts[1] or ""
             if #nm > 0 then
-                local taken = (parts[3] == "1")
+                local srv_taken = (parts[3] == "1")
+                local taken = srv_taken
                 if local_supp_ov[nm] ~= nil then taken = local_supp_ov[nm] end
                 supp_list[#supp_list + 1] = {
                     name = nm,
                     dose = (parts[2] and #parts[2] > 0) and parts[2] or "1份",
                     taken = taken,
+                    serverTaken = srv_taken,
                     full = (parts[4] and #parts[4] > 0) and parts[4] or nm,
                 }
             end
@@ -1707,6 +2302,36 @@ local function load_dashboard_files()
         local r = h_data["r" .. tostring(i)]
         if r and #r > 0 then rec_list[#rec_list + 1] = r end
     end
+
+    -- Parse today's logged meals (format: slot|name|g|kcal|runMin|ballMin|walkMin)
+    local ml = {}
+    local mc = tonumber(h_data.meal_count or "0") or 0
+    for i = 1, math.min(mc, 12) do
+        local raw = h_data["m" .. tostring(i)]
+        if raw and #raw > 0 then
+            local parts = split_pipe(raw)
+            local mname = parts[2] or ""
+            if #mname > 0 then
+                local mk = tonumber(parts[4] or "") or 0
+                local rm = tonumber(parts[5] or "") or 0
+                local bm = tonumber(parts[6] or "") or 0
+                local wm = tonumber(parts[7] or "") or 0
+                if mk > 0 and rm <= 0 then
+                    rm, bm, wm = MUI.calc_ex(mk)
+                end
+                ml[#ml + 1] = {
+                    slot = parts[1] or "",
+                    name = mname,
+                    g = tonumber(parts[3] or "") or 0,
+                    kcal = mk,
+                    runMin = rm,
+                    ballMin = bm,
+                    walkMin = wm,
+                }
+            end
+        end
+    end
+    MST.list = ml
 
     -- Parse WorkBench needs_me items (distilled format: kind|title|digest|rec|id|itemType)
     nm_list = {}
@@ -1812,6 +2437,14 @@ if lvgl.Timer then
             period = 4000,
             cb = function()
                 load_dashboard_files()
+            end,
+        })
+    end)
+    pcall(function()
+        lvgl.Timer({
+            period = 1000,
+            cb = function()
+                MUI.tick_supp_1s()
             end,
         })
     end)

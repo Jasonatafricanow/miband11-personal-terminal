@@ -30,7 +30,7 @@
 
     <div class="tile tile-recipe" onclick="openApp('pages/recipes')">
       <text class="lbl">菜谱</text>
-      <text class="sub-white">{{ topRecipe }}</text>
+      <text class="sub-ink">{{ topRecipe }}</text>
     </div>
   </div>
 </template>
@@ -77,10 +77,10 @@ export default {
 .card-root {
   width: 212px;
   height: 520px;
-  background-color: #000000;
+  background-color: #eef4f1;
   flex-direction: column;
   align-items: center;
-  padding: 46px 10px 54px 10px;
+  padding: 40px 10px 44px 10px;
 }
 .header {
   width: 192px;
@@ -89,33 +89,35 @@ export default {
   align-items: center;
   margin-bottom: 10px;
 }
-.title { color: #ffffff; font-size: 24px; font-weight: bold; }
-.tag { color: #4ade80; font-size: 19px; font-weight: bold; }
+.title { color: #0f172a; font-size: 22px; font-weight: bold; }
+.tag { color: #047857; font-size: 16px; font-weight: bold; background-color: #dcfce7; padding: 2px 8px; border-radius: 10px; }
 
 .tile {
   width: 192px;
-  border-radius: 22px;
-  padding: 12px 14px;
-  margin-bottom: 10px;
+  border-radius: 18px;
+  background-color: #ffffff;
+  border-width: 1px;
+  padding: 10px 14px;
+  margin-bottom: 9px;
   flex-direction: column;
 }
-.tile-diet { background-color: #0f2419; }
-.tile-supp { background-color: #271b0c; }
-.tile-sleep { background-color: #1e1430; }
-.tile-recipe { background-color: #102038; }
+.tile-diet { border-color: #a7f3d0; }
+.tile-supp { border-color: #fde68a; }
+.tile-sleep { border-color: #ddd6fe; }
+.tile-recipe { border-color: #bae6fd; }
 
 .row-between {
   flex-direction: row;
   justify-content: space-between;
   align-items: center;
 }
-.lbl { color: #cbd5e1; font-size: 19px; }
+.lbl { color: #475569; font-size: 16px; font-weight: bold; }
 .val-row { flex-direction: row; align-items: flex-end; margin-top: 2px; }
-.hero { color: #ffffff; font-size: 38px; font-weight: bold; }
-.unit { color: #86efac; font-size: 18px; margin-left: 5px; margin-bottom: 4px; }
-.sub { color: #94a3b8; font-size: 17px; margin-top: 4px; }
-.sub-white { color: #ffffff; font-size: 21px; font-weight: bold; margin-top: 4px; lines: 1; text-overflow: ellipsis; }
-.kpi { font-size: 26px; font-weight: bold; }
-.c-amber { color: #fbbf24; }
-.c-purple { color: #c084fc; }
+.hero { color: #0f172a; font-size: 36px; font-weight: bold; }
+.unit { color: #059669; font-size: 16px; margin-left: 5px; margin-bottom: 4px; font-weight: bold; }
+.sub { color: #64748b; font-size: 15px; margin-top: 3px; }
+.sub-ink { color: #0f172a; font-size: 18px; font-weight: bold; margin-top: 4px; lines: 1; text-overflow: ellipsis; }
+.kpi { font-size: 24px; font-weight: bold; }
+.c-amber { color: #d97706; }
+.c-purple { color: #7c3aed; }
 </style>

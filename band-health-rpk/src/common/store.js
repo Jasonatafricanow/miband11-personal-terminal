@@ -7,20 +7,25 @@ const CACHE_KEY = "health_band_summary_v2";
 
 export const DEFAULT_DATA = {
   updatedAt: "22:49",
+  cycle: { key: "date:12-12", anchorLabel: "长睡重置", sleepMin: 0, mode: "date" },
+  water: { count: 0, target: 8, remaining: 8 },
   diet: {
     date: "12-12",
     carb: "低碳",
     train: false,
     intakeKcal: 535,
+    intakeRunMin: 52,
+    intakeBallMin: 62,
+    intakeWalkMin: 114,
     remKcal: 1846,
     targetKcal: 2381,
     remP: 178,
     remC: 103,
     remF: 80,
     meals: [
-      { slot: "午餐", name: "熟白米饭", g: 170 },
-      { slot: "午餐", name: "辣椒炒肉", g: 90 },
-      { slot: "午餐", name: "清炒土豆丝", g: 110 }
+      { slot: "午餐", name: "熟白米饭", g: 170, kcal: 197, runMin: 19, ballMin: 23, walkMin: 42 },
+      { slot: "午餐", name: "辣椒炒肉", g: 90, kcal: 215, runMin: 21, ballMin: 25, walkMin: 46 },
+      { slot: "午餐", name: "清炒土豆丝", g: 110, kcal: 123, runMin: 12, ballMin: 14, walkMin: 26 }
     ]
   },
   recipes: {
@@ -55,7 +60,7 @@ export const DEFAULT_DATA = {
     spo2: null,
     start: null,
     wake: null,
-    weightKg: 71.4
+    weightKg: 73.85
   }
 };
 
@@ -70,7 +75,9 @@ if (!_GH.__HEALTH_STORE__) {
     conn: null,
     connStatus: "离线",
     listeners: [],
-    inited: false
+    inited: false,
+    flushing: false,
+    lastDoseAck: ""
   };
 }
 const HS = _GH.__HEALTH_STORE__;
@@ -107,10 +114,25 @@ function cleanField(val) {
   return String(val === null || val === undefined ? "" : val).replace(/[\r\n|]+/g, " ").trim();
 }
 
+function calcExMin(kcal, weightKg) {
+  const k = Number(kcal) || 0;
+  if (k <= 0) return { runMin: 0, ballMin: 0, walkMin: 0 };
+  let w = Number(weightKg) || 70;
+  if (w < 40) w = 40;
+  if (w > 150) w = 150;
+  return {
+    runMin: Math.max(1, Math.round(k / (8.3 * w / 60))),
+    ballMin: Math.max(1, Math.round(k / (7.0 * w / 60))),
+    walkMin: Math.max(1, Math.round(k / (3.8 * w / 60)))
+  };
+}
+
 function writeWatchfaceBridge() {
   try {
     const d = HS.state.diet || {};
     const s = HS.state.sleep || {};
+    const cyc = HS.state.cycle || {};
+    const wat = HS.state.water || {};
     const supps = HS.state.supplements || [];
     const todo = [];
     let done = 0;
@@ -121,13 +143,32 @@ function writeWatchfaceBridge() {
     const cb = (HS.state.recipes && HS.state.recipes.cookbook) || [];
     const recs = [];
     for (let i = 0; i < cb.length && i < 6; i++) recs.push(cleanField(cb[i].name || ""));
+    const meals = (d.meals || []).slice(0, 12);
+    const mealsScope = cleanField(d.mealsScope || "today");
+    const wkg = s.weightKg || 70;
+    const totEx = calcExMin(d.intakeKcal, wkg);
+    const intakeRun = d.intakeRunMin !== null && d.intakeRunMin !== undefined ? d.intakeRunMin : totEx.runMin;
+    const intakeBall = d.intakeBallMin !== null && d.intakeBallMin !== undefined ? d.intakeBallMin : totEx.ballMin;
+    const intakeWalk = d.intakeWalkMin !== null && d.intakeWalkMin !== undefined ? d.intakeWalkMin : totEx.walkMin;
+    const lmKcal = Number(d.lastMealKcal) || 0;
+    const lmEx = calcExMin(lmKcal, wkg);
+    const lmRun = d.lastMealRunMin !== null && d.lastMealRunMin !== undefined ? d.lastMealRunMin : lmEx.runMin;
+    const lmBall = d.lastMealBallMin !== null && d.lastMealBallMin !== undefined ? d.lastMealBallMin : lmEx.ballMin;
+    const lmWalk = d.lastMealWalkMin !== null && d.lastMealWalkMin !== undefined ? d.lastMealWalkMin : lmEx.walkMin;
     const lines = [
       "updated=" + cleanField(HS.state.updatedAt || "--:--"),
       "updated_seq=" + String(Date.now()),
       "date=" + cleanField(d.date || ""),
+      "cycle_key=" + cleanField(cyc.key || ""),
+      "cycle_label=" + cleanField(cyc.anchorLabel || ""),
+      "water_count=" + String(Number(wat.count) || 0),
+      "water_target=" + String(Number(wat.target) || 8),
       "carb=" + cleanField(d.carb || "常规"),
       "rem_kcal=" + (d.remKcal !== null && d.remKcal !== undefined ? d.remKcal : "--"),
       "intake_kcal=" + (d.intakeKcal !== null && d.intakeKcal !== undefined ? d.intakeKcal : "--"),
+      "intake_run_min=" + String(Number(intakeRun) || 0),
+      "intake_ball_min=" + String(Number(intakeBall) || 0),
+      "intake_walk_min=" + String(Number(intakeWalk) || 0),
       "target_kcal=" + (d.targetKcal !== null && d.targetKcal !== undefined ? d.targetKcal : "--"),
       "rem_p=" + (d.remP !== null && d.remP !== undefined ? d.remP : "--"),
       "rem_c=" + (d.remC !== null && d.remC !== undefined ? d.remC : "--"),
@@ -135,6 +176,16 @@ function writeWatchfaceBridge() {
       "target_p=" + (d.targetP !== null && d.targetP !== undefined ? d.targetP : "--"),
       "target_c=" + (d.targetC !== null && d.targetC !== undefined ? d.targetC : "--"),
       "target_f=" + (d.targetF !== null && d.targetF !== undefined ? d.targetF : "--"),
+      "meals_scope=" + mealsScope,
+      "last_meal_date=" + cleanField(d.lastMealDate || ""),
+      "last_meal_time=" + cleanField(d.lastMealTime || ""),
+      "last_meal_slot=" + cleanField(d.lastMealSlot || ""),
+      "last_meal_ago=" + cleanField(d.lastMealAgo || ""),
+      "last_meal_ts=" + String(Number(d.lastMealTs) || 0),
+      "last_meal_kcal=" + String(lmKcal),
+      "last_meal_run_min=" + String(Number(lmRun) || 0),
+      "last_meal_ball_min=" + String(Number(lmBall) || 0),
+      "last_meal_walk_min=" + String(Number(lmWalk) || 0),
       "supp_done=" + done,
       "supp_total=" + supps.length,
       "supp_todo=" + todo.slice(0, 4).join(" / "),
@@ -144,7 +195,8 @@ function writeWatchfaceBridge() {
       "weight_kg=" + (s.weightKg !== null && s.weightKg !== undefined ? s.weightKg : "--"),
       "recipes=" + recs.slice(0, 3).join(" / "),
       "supp_count=" + Math.min(supps.length, 10),
-      "rec_count=" + recs.length
+      "rec_count=" + recs.length,
+      "meal_count=" + meals.length
     ];
     for (let i = 0; i < supps.length && i < 10; i++) {
       const it = supps[i];
@@ -164,6 +216,31 @@ function writeWatchfaceBridge() {
     for (let i = 0; i < recs.length; i++) {
       lines.push("r" + (i + 1) + "=" + recs[i]);
     }
+    for (let i = 0; i < meals.length; i++) {
+      const m = meals[i] || {};
+      const ex = calcExMin(m.kcal, wkg);
+      const runM = m.runMin !== null && m.runMin !== undefined ? m.runMin : ex.runMin;
+      const ballM = m.ballMin !== null && m.ballMin !== undefined ? m.ballMin : ex.ballMin;
+      const walkM = m.walkMin !== null && m.walkMin !== undefined ? m.walkMin : ex.walkMin;
+      lines.push(
+        "m" +
+          (i + 1) +
+          "=" +
+          cleanField(m.slot || "") +
+          "|" +
+          cleanField(m.name || "") +
+          "|" +
+          (m.g !== null && m.g !== undefined ? cleanField(m.g) : "") +
+          "|" +
+          (m.kcal !== null && m.kcal !== undefined ? cleanField(m.kcal) : "") +
+          "|" +
+          String(Number(runM) || 0) +
+          "|" +
+          String(Number(ballM) || 0) +
+          "|" +
+          String(Number(walkM) || 0)
+      );
+    }
     file.writeText({
       uri: "internal://files/wf_data.txt",
       text: lines.join("\n")
@@ -176,40 +253,61 @@ function flushWatchfacePendingDoses(onDone) {
   const finish = (hadPending) => {
     if (typeof onDone === "function") onDone(hadPending);
   };
-  if (!c) {
+  if (!c || HS.flushing) {
     finish(false);
     return;
   }
+  HS.flushing = true;
   try {
     file.readText({
       uri: "internal://files/wf_pending_dose.txt",
       success: (res) => {
         const txt = (res && res.text) ? String(res.text).trim() : "";
         if (!txt) {
+          HS.flushing = false;
           finish(false);
           return;
         }
+        try {
+          file.writeText({ uri: "internal://files/wf_pending_dose.txt", text: "" });
+        } catch (e) {}
         const rows = txt.split(/\r?\n/);
+        const seen = {};
         let sent = 0;
+        let waterDelta = 0;
+        let waterCycle = "";
         for (let i = 0; i < rows.length; i++) {
           const parts = rows[i].split("|");
           const med = (parts[0] || "").trim();
           const dose = (parts[1] || "1份").trim();
-          if (med) {
+          if (med === "__WATER__") {
+            const dlt = parseInt(dose, 10) || 1;
+            waterDelta += dlt;
+            if (parts[2] && parts[2].trim()) waterCycle = parts[2].trim();
+          } else if (med && !seen[med]) {
+            seen[med] = true;
             try {
               c.send({ data: { cmd: "log_dose", medication: med, amount: dose } });
               sent++;
             } catch (e) {}
           }
         }
-        try {
-          file.writeText({ uri: "internal://files/wf_pending_dose.txt", text: "" });
-        } catch (e) {}
+        if (waterDelta > 0) {
+          try {
+            c.send({ data: { cmd: "log_water", delta: waterDelta, cycleKey: waterCycle } });
+            sent++;
+          } catch (e) {}
+        }
+        HS.flushing = false;
         finish(sent > 0);
       },
-      fail: () => finish(false)
+      fail: () => {
+        HS.flushing = false;
+        finish(false);
+      }
     });
   } catch (e) {
+    HS.flushing = false;
     finish(false);
   }
 }
@@ -217,7 +315,7 @@ function flushWatchfacePendingDoses(onDone) {
 function flushThenSync() {
   flushWatchfacePendingDoses((hadPending) => {
     if (hadPending) {
-      setTimeout(() => requestSync(), 350);
+      setTimeout(() => requestSync(true), 600);
     } else {
       requestSync();
     }
@@ -351,4 +449,86 @@ export function toggleSupplement(idx) {
       });
     } catch (e) {}
   }
+}
+
+export function commitSupplementByName(name) {
+  const list = HS.state.supplements || [];
+  let item = null;
+  for (let i = 0; i < list.length; i++) {
+    if (list[i] && list[i].name === name) {
+      item = list[i];
+      break;
+    }
+  }
+  if (!item) return false;
+  item.taken = true;
+  saveCache();
+  const c = ensureConn();
+  if (c && HS.connStatus === "在线") {
+    try {
+      c.send({
+        data: {
+          cmd: "log_dose",
+          medication: item.fullName || item.name,
+          amount: item.dose || "1份"
+        },
+        success: () => notify(`✓ 已记入NAS: ${item.name}`),
+        fail: () => {
+          queuePendingDoseOffline(item.fullName || item.name, item.dose || "1份");
+          notify(`已暂存: ${item.name}`);
+        }
+      });
+      return true;
+    } catch (e) {}
+  }
+  queuePendingDoseOffline(item.fullName || item.name, item.dose || "1份");
+  notify(`已暂存，联机后同步NAS`);
+  return true;
+}
+
+function queuePendingDoseOffline(med, dose) {
+  try {
+    file.readText({
+      uri: "internal://files/wf_pending_dose.txt",
+      success: (res) => {
+        const old = (res && res.text) ? String(res.text).trim() : "";
+        const next = (old ? old + "\n" : "") + med + "|" + dose + "\n";
+        try { file.writeText({ uri: "internal://files/wf_pending_dose.txt", text: next }); } catch (e) {}
+      },
+      fail: () => {
+        try { file.writeText({ uri: "internal://files/wf_pending_dose.txt", text: med + "|" + dose + "\n" }); } catch (e) {}
+      }
+    });
+  } catch (e) {}
+}
+
+export function commitWaterDrink() {
+  const cyc = HS.state.cycle || {};
+  const wat = HS.state.water || { count: 0, target: 8, remaining: 8 };
+  const tgt = Number(wat.target) || 8;
+  const nextCnt = (Number(wat.count) || 0) + 1;
+  HS.state.water = {
+    cycleKey: cyc.key || wat.cycleKey || "",
+    count: nextCnt,
+    target: tgt,
+    remaining: tgt - nextCnt
+  };
+  saveCache();
+  const c = ensureConn();
+  if (c && HS.connStatus === "在线") {
+    try {
+      c.send({
+        data: { cmd: "log_water", delta: 1, cycleKey: cyc.key || "" },
+        success: () => notify(`✓ 已记喝水 · 共${nextCnt}杯`),
+        fail: () => {
+          queuePendingDoseOffline("__WATER__", "1|" + (cyc.key || ""));
+          notify(`已暂存喝水 · 共${nextCnt}杯`);
+        }
+      });
+      return true;
+    } catch (e) {}
+  }
+  queuePendingDoseOffline("__WATER__", "1|" + (cyc.key || ""));
+  notify(`已暂存喝水 · 共${nextCnt}杯`);
+  return true;
 }

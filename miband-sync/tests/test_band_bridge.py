@@ -37,9 +37,12 @@ def _start_mock_health_plugin():
                     200,
                     {
                         "date": "2026-12-12",
-                        "profile": {"ewma_weight_kg": 71.4},
+                        "profile": {"ewma_weight_kg": 73.85},
                         "today": {"date": "2026-12-12", "carb_level": "low", "is_training_day": 0, "intake_kcal": 535},
-                        "meals": [{"slot": "午餐", "name": "熟白米饭", "weight_g": 170}],
+                        "meals": [
+                            {"slot": "午餐", "name": "熟白米饭", "weight_g": 170, "p": 4.4, "c": 44.0, "f": 0.5, "kcal": None},
+                            {"slot": "晚餐", "name": "清炖羊肉（纯肉估）", "weight_g": 120, "p": 22.8, "c": 0.0, "f": 16.8, "kcal": None},
+                        ],
                         "supplements": [
                             {"id": "creatine", "name": "一水肌酸 (Creatine)", "dose": "5g", "timing": "练后", "taken": False, "muted": False},
                             {"id": "vit_b", "name": "维生素B族", "dose": "0.6g", "timing": "随餐", "taken": False, "medicationId": "med_1", "muted": False},
@@ -62,7 +65,7 @@ def _start_mock_health_plugin():
                                     "remaining": {"kcal": 1846, "p": 178, "c": 103, "f": 80},
                                     "targets": {"kcal": 2381, "p": 197, "c": 171, "f": 101},
                                 },
-                                "latest": {"weightTrendKg": 71.4, "sleepHours": 5.4, "sleepDate": "2026-12-11"},
+                                "latest": {"weightTrendKg": 73.85, "sleepHours": 5.4, "sleepDate": "2026-12-11"},
                             }
                         ],
                     },
@@ -155,7 +158,7 @@ def test_band_summary_and_dose_action(tmp_path: Path) -> None:
             nutrition_push_enabled=True,
             statebar_url="http://127.0.0.1:8765/v1/observe",
             statebar_token="",
-            statebar_subject_id="owner",
+            statebar_subject_id="xiyue-user",
             statebar_push_enabled=False,
             ble_adapter="hci0",
             ble_mac="",
@@ -169,6 +172,17 @@ def test_band_summary_and_dose_action(tmp_path: Path) -> None:
         assert len(json.dumps(summary, ensure_ascii=False).encode("utf-8")) < 2048
         assert summary["diet"]["carb"] == "低碳"
         assert summary["diet"]["remKcal"] == 1846
+        assert summary["diet"]["intakeRunMin"] > 0
+        assert summary["diet"]["intakeBallMin"] > 0
+        assert summary["diet"]["intakeWalkMin"] > 0
+        meals = summary["diet"]["meals"]
+        assert len(meals) == 2
+        # Atwater fallback (4P+4C+9F) computes kcal when meal.kcal is None
+        assert meals[0]["name"] == "熟白米饭"
+        assert meals[0]["kcal"] == 198
+        assert meals[0]["runMin"] > 0 and meals[0]["walkMin"] > meals[0]["runMin"]
+        assert meals[1]["name"] == "清炖羊肉"
+        assert meals[1]["kcal"] == 242
         assert summary["recipes"]["cookbook"][0]["name"] == "酸菜炖冻豆腐"
         # Muted supplement filtered out; linked cabinet med deduplicated & inherits taken=True from dosesLast24h=1
         names = [s["name"] for s in summary["supplements"]]
@@ -188,3 +202,275 @@ def test_band_summary_and_dose_action(tmp_path: Path) -> None:
         assert dose_posts[0]["source"] == "miband11"
     finally:
         srv.shutdown()
+
+
+def test_band_summary_falls_back_to_last_meal_when_today_empty(tmp_path: Path) -> None:
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def _send(self, code: int, obj: dict):
+            raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            if self.path == "/api/snapshot":
+                self._send(
+                    200,
+                    {
+                        "date": "2026-12-14",
+                        "profile": {"ewma_weight_kg": 73.85},
+                        "today": {"date": "2026-12-14", "carb_level": "standard", "intake_kcal": 0},
+                        "meals": [],
+                        "history": [
+                            {"date": "2026-12-12", "intake_kcal": 1191},
+                            {"date": "2026-12-13", "intake_kcal": 630},
+                            {"date": "2026-12-14", "intake_kcal": 0},
+                        ],
+                        "supplements": [],
+                    },
+                )
+                return
+            if self.path == "/api/session":
+                self._send(200, {"csrfToken": "csrf-ok"})
+                return
+            if self.path == "/api/household":
+                self._send(200, {"ok": True, "members": [{"memberId": "owner", "nutrition": {"remaining": {"kcal": 2248}, "targets": {"kcal": 2248}}, "latest": {"weightTrendKg": 73.85}}]})
+                return
+            if self.path.startswith("/api/household?view="):
+                self._send(200, {"ok": True})
+                return
+            self._send(404, {"ok": False})
+
+        def do_POST(self):
+            if self.path == "/api/mcp-dispatch":
+                assert self.headers.get("X-Nutrition-CSRF") == "csrf-ok"
+                n = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(n).decode("utf-8"))
+                assert body["tool"] == "get_meal_history"
+                assert body["args"]["date"] == "2026-12-13"
+                self._send(
+                    200,
+                    {
+                        "ok": True,
+                        "date": "2026-12-13",
+                        "meals": [
+                            {"slot": "午餐", "name": "清炒土豆丝", "weight_g": 120, "kcal": 130, "created_at": "2026-12-13T04:10:00.000Z"},
+                            {"slot": "晚餐", "name": "清炖羊汤（两碗）", "weight_g": 500, "kcal": 98, "created_at": "2026-12-13T10:37:39.970Z"},
+                            {"slot": "晚餐", "name": "清炖羊肉（纯肉估）", "weight_g": 120, "kcal": 242, "created_at": "2026-12-13T10:37:39.970Z"},
+                        ],
+                    },
+                )
+                return
+            self._send(404, {"ok": False})
+
+    srv = HTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        store = HealthRawStore(tmp_path / "health_raw.db")
+        cfg = Config(
+            data_dir=tmp_path,
+            raw_db_path=tmp_path / "health_raw.db",
+            inbox_dir=tmp_path / "inbox",
+            archive_dir=tmp_path / "archive",
+            timezone="Asia/Shanghai",
+            device_id="miband11-eeff",
+            listen_host="127.0.0.1",
+            listen_port=0,
+            ingest_token="",
+            max_upload_bytes=1024 * 1024,
+            watch_interval_sec=30,
+            nutrition_webhook_url=f"http://127.0.0.1:{port}/api/health-webhook",
+            nutrition_webhook_token="",
+            nutrition_member_id="owner",
+            nutrition_source="miband11",
+            nutrition_push_enabled=True,
+            statebar_url="",
+            statebar_token="",
+            statebar_subject_id="",
+            statebar_push_enabled=False,
+            ble_adapter="hci0",
+            ble_mac="",
+            ble_mac_suffix="",
+            ble_authkey_file=None,
+            ble_authkey_hex="",
+        )
+        summary = build_band_summary(store, cfg)
+        diet = summary["diet"]
+        assert diet["intakeKcal"] == 0
+        assert diet["mealsScope"] == "last"
+        assert diet["lastMealDate"] == "12-13"
+        assert diet["lastMealSlot"] == "晚餐"
+        assert diet["lastMealTs"] > 1700000000
+        assert diet["lastMealAgo"] != ""
+        assert diet["lastMealKcal"] == 340
+        assert diet["lastMealRunMin"] > 0
+        # Only the latest dinner session (sorted by kcal desc), not lunch
+        assert [m["name"] for m in diet["meals"]] == ["清炖羊肉", "清炖羊汤"]
+    finally:
+        srv.shutdown()
+
+
+def test_long_sleep_cycle_resets_supplements_and_water_overflow(tmp_path: Path) -> None:
+    from datetime import timedelta, timezone
+    from miband_sync.band_bridge import load_water_state, record_water_drink, resolve_sleep_cycle
+
+    store = HealthRawStore(tmp_path / "health_raw.db")
+    # Pin an explicit timezone-aware anchor so calendar-date boundaries are deterministic!
+    # Day 1: 2026-12-14 11:00 CST wake (210m main sleep)
+    # Day 2 (stay-up): 2026-12-15 02:30 CST (still Day 1 cycle!)
+    # Day 2 (1st main sleep): 2026-12-15 06:00 -> 10:30 CST (270m) -> triggers Day 2 reset ONCE
+    # Day 2 (2nd 4.5h sleep same calendar day): 2026-12-15 15:00 -> 19:30 CST (270m) -> MUST NOT reset again!
+    day0_wake = datetime(2026, 12, 13, 12, 0, tzinfo=TZ).astimezone(timezone.utc)
+    day1_wake = datetime(2026, 12, 14, 11, 0, tzinfo=TZ).astimezone(timezone.utc)
+    day1_nap_wake = datetime(2026, 12, 14, 16, 0, tzinfo=TZ).astimezone(timezone.utc)
+    store.upsert_sleep_sessions(
+        [
+            SleepSessionRow(
+                device_id="miband11-eeff",
+                start_ts_ms=int((day0_wake - timedelta(minutes=220)).timestamp() * 1000),
+                wakeup_ts_ms=int(day0_wake.timestamp() * 1000),
+                into_bed_ts_ms=int((day0_wake - timedelta(minutes=220)).timestamp() * 1000),
+                wake_date="2026-12-13",
+                is_awake=0,
+                total_min=220,
+                deep_min=50,
+                light_min=120,
+                rem_min=50,
+                awake_min=5,
+                source="nas_ble",
+            ),
+            SleepSessionRow(
+                device_id="miband11-eeff",
+                start_ts_ms=int((day1_wake - timedelta(minutes=210)).timestamp() * 1000),
+                wakeup_ts_ms=int(day1_wake.timestamp() * 1000),
+                into_bed_ts_ms=int((day1_wake - timedelta(minutes=210)).timestamp() * 1000),
+                wake_date="2026-12-14",
+                is_awake=0,
+                total_min=210,
+                deep_min=45,
+                light_min=120,
+                rem_min=45,
+                awake_min=5,
+                source="nas_ble",
+            ),
+            SleepSessionRow(
+                device_id="miband11-eeff",
+                start_ts_ms=int((day1_nap_wake - timedelta(minutes=50)).timestamp() * 1000),
+                wakeup_ts_ms=int(day1_nap_wake.timestamp() * 1000),
+                into_bed_ts_ms=int((day1_nap_wake - timedelta(minutes=50)).timestamp() * 1000),
+                wake_date="2026-12-14",
+                is_awake=0,
+                total_min=50,
+                deep_min=0,
+                light_min=50,
+                rem_min=0,
+                awake_min=0,
+                source="nas_ble",
+            ),
+        ]
+    )
+
+    cfg = Config(
+        data_dir=tmp_path,
+        raw_db_path=tmp_path / "health_raw.db",
+        inbox_dir=tmp_path / "inbox",
+        archive_dir=tmp_path / "archive",
+        timezone="Asia/Shanghai",
+        device_id="miband11-eeff",
+        listen_host="127.0.0.1",
+        listen_port=0,
+        ingest_token="",
+        max_upload_bytes=1024 * 1024,
+        watch_interval_sec=30,
+        nutrition_webhook_url="http://127.0.0.1:1/api/health-webhook",
+        nutrition_webhook_token="",
+        nutrition_member_id="owner",
+        nutrition_source="miband11",
+        nutrition_push_enabled=False,
+        statebar_url="",
+        statebar_token="",
+        statebar_subject_id="",
+        statebar_push_enabled=False,
+        ble_adapter="hci0",
+        ble_mac="",
+        ble_mac_suffix="",
+        ble_authkey_file=None,
+        ble_authkey_hex="",
+    )
+
+    # At 2026-12-15 02:30 CST (stayed up late), still anchored to 12-14 11:00 wake!
+    now_late = datetime(2026, 12, 15, 2, 30, tzinfo=TZ).astimezone(timezone.utc)
+    cyc1 = resolve_sleep_cycle(store, cfg, today_str="2026-12-15", now_utc=now_late)
+    assert cyc1["mode"] == "sleep"
+    assert cyc1["anchorTs"] == int(day1_wake.timestamp())
+    assert cyc1["resetCalendarDate"] == "2026-12-14"
+
+    # Drink 10 cups in cycle 1 -> remaining becomes -2 (8 - 10 = -2)
+    w = record_water_drink(tmp_path, cyc1["key"], delta=10)
+    assert w["count"] == 10 and w["remaining"] == -2
+    assert load_water_state(tmp_path, cyc1["key"])["remaining"] == -2
+
+    # First 4.5h main sleep on 12-15 waking at 10:30 CST -> resets ONCE for 2026-12-15
+    day2_wake1 = datetime(2026, 12, 15, 10, 30, tzinfo=TZ).astimezone(timezone.utc)
+    store.upsert_sleep_sessions(
+        [
+            SleepSessionRow(
+                device_id="miband11-eeff",
+                start_ts_ms=int((day2_wake1 - timedelta(minutes=270)).timestamp() * 1000),
+                wakeup_ts_ms=int(day2_wake1.timestamp() * 1000),
+                into_bed_ts_ms=int((day2_wake1 - timedelta(minutes=270)).timestamp() * 1000),
+                wake_date="2026-12-15",
+                is_awake=0,
+                total_min=270,
+                deep_min=65,
+                light_min=150,
+                rem_min=55,
+                awake_min=5,
+                source="nas_ble",
+            )
+        ]
+    )
+    now_noon = datetime(2026, 12, 15, 11, 0, tzinfo=TZ).astimezone(timezone.utc)
+    cyc2 = resolve_sleep_cycle(store, cfg, today_str="2026-12-15", now_utc=now_noon)
+    assert cyc2["key"] != cyc1["key"]
+    assert cyc2["anchorTs"] == int(day2_wake1.timestamp())
+    assert cyc2["resetCalendarDate"] == "2026-12-15"
+    assert load_water_state(tmp_path, cyc2["key"])["remaining"] == 8
+
+    # User drinks 3 cups in cycle 2
+    assert record_water_drink(tmp_path, cyc2["key"], delta=3)["remaining"] == 5
+
+    # Extreme case: user sleeps ANOTHER 4.5h on the SAME calendar day (15:00 -> 19:30 CST)
+    day2_wake2 = datetime(2026, 12, 15, 19, 30, tzinfo=TZ).astimezone(timezone.utc)
+    store.upsert_sleep_sessions(
+        [
+            SleepSessionRow(
+                device_id="miband11-eeff",
+                start_ts_ms=int((day2_wake2 - timedelta(minutes=270)).timestamp() * 1000),
+                wakeup_ts_ms=int(day2_wake2.timestamp() * 1000),
+                into_bed_ts_ms=int((day2_wake2 - timedelta(minutes=270)).timestamp() * 1000),
+                wake_date="2026-12-15",
+                is_awake=0,
+                total_min=270,
+                deep_min=60,
+                light_min=160,
+                rem_min=50,
+                awake_min=5,
+                source="nas_ble",
+            )
+        ]
+    )
+    now_eve = datetime(2026, 12, 15, 20, 0, tzinfo=TZ).astimezone(timezone.utc)
+    cyc2_again = resolve_sleep_cycle(store, cfg, today_str="2026-12-15", now_utc=now_eve)
+    # Once-per-calendar-day guard MUST keep cycle 2 locked & preserve the 3 cups!
+    assert cyc2_again["key"] == cyc2["key"]
+    assert cyc2_again["anchorTs"] == int(day2_wake1.timestamp())
+    assert load_water_state(tmp_path, cyc2_again["key"])["remaining"] == 5
+
+

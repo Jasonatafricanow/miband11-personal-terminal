@@ -1,41 +1,49 @@
 <template>
   <div class="page">
-    <scroll class="scroller" scroll-y="true">
-      <div class="nav-back" onclick="goBack">
-        <text class="nav-back-txt">‹ 睡眠</text>
+    <div class="static-page">
+      <div class="top-dome" onclick="goBack">
+        <text class="app-title">‹ 昨晚睡眠</text>
+        <text class="app-sub">{{ data.sleep.date || '待同步' }}</text>
       </div>
 
-      <div class="hero-card">
-        <text class="hero-tag">{{ data.sleep.date || '--' }}</text>
-        <text class="hero-num">{{ data.sleep.hours !== null ? data.sleep.hours : '--' }}</text>
-        <text class="hero-unit">小时</text>
-        <text class="hero-sub" if="{{ data.sleep.start && data.sleep.wake }}">{{ data.sleep.start }} → {{ data.sleep.wake }}</text>
+      <!-- 一屏静态展示睡眠与核心体征，无需滑动 -->
+      <div class="center-stage">
+        <div class="hero-card">
+          <div class="hero-row">
+            <text class="hero-num">{{ data.sleep.hours !== null ? data.sleep.hours : '--' }}</text>
+            <text class="hero-unit">小时</text>
+          </div>
+          <text class="hero-sub" if="{{ data.sleep.start && data.sleep.wake }}">{{ data.sleep.start }} → {{ data.sleep.wake }}</text>
+          <text class="hero-sub" if="{{ !(data.sleep.start && data.sleep.wake) }}">深睡 {{ data.sleep.deepPct !== null ? data.sleep.deepPct + '%' : '--' }} · 血氧 {{ data.sleep.spo2 !== null ? data.sleep.spo2 + '%' : '--' }}</text>
+        </div>
+
+        <div class="grid-row">
+          <div class="stat-tile b-purple">
+            <text class="tile-k c-purple">深睡占比</text>
+            <text class="tile-v">{{ data.sleep.deepPct !== null ? data.sleep.deepPct + '%' : '--' }}</text>
+          </div>
+          <div class="stat-tile b-rose">
+            <text class="tile-k c-rose">静息心率</text>
+            <text class="tile-v">{{ data.sleep.rhr !== null ? data.sleep.rhr : '--' }}</text>
+          </div>
+        </div>
+
+        <div class="grid-row">
+          <div class="stat-tile b-blue">
+            <text class="tile-k c-blue">浅睡 / REM</text>
+            <text class="tile-v-sm">{{ stageText }}</text>
+          </div>
+          <div class="stat-tile b-green">
+            <text class="tile-k c-green">趋势体重</text>
+            <text class="tile-v-sm">{{ data.sleep.weightKg !== null ? data.sleep.weightKg + 'kg' : '--' }}</text>
+          </div>
+        </div>
       </div>
 
-      <div class="block-card">
-        <text class="sec-title">分期与体征</text>
-        <div class="stat-item">
-          <text class="stat-lbl c-purple">深睡占比</text>
-          <text class="stat-val">{{ data.sleep.deepPct !== null ? data.sleep.deepPct + '%' : '--' }}</text>
-        </div>
-        <div class="stat-item">
-          <text class="stat-lbl c-blue">浅睡</text>
-          <text class="stat-val">{{ data.sleep.lightH !== null ? data.sleep.lightH + ' h' : '--' }}</text>
-        </div>
-        <div class="stat-item">
-          <text class="stat-lbl c-blue">REM</text>
-          <text class="stat-val">{{ data.sleep.remH !== null ? data.sleep.remH + ' h' : '--' }}</text>
-        </div>
-        <div class="stat-item">
-          <text class="stat-lbl c-rose">静息心率</text>
-          <text class="stat-val">{{ data.sleep.rhr !== null ? data.sleep.rhr : '--' }}</text>
-        </div>
-        <div class="stat-item">
-          <text class="stat-lbl c-green">趋势体重</text>
-          <text class="stat-val">{{ data.sleep.weightKg !== null ? data.sleep.weightKg : '--' }}</text>
-        </div>
+      <div class="bottom-dome" onclick="goBack">
+        <text class="dome-btn-txt">‹ 返回</text>
       </div>
-    </scroll>
+    </div>
   </div>
 </template>
 
@@ -44,9 +52,19 @@ import router from "@system.router";
 import { DEFAULT_DATA, subscribe } from "../../common/store";
 
 export default {
-  private: { data: DEFAULT_DATA, unsub: null },
+  private: {
+    data: DEFAULT_DATA,
+    stageText: "--",
+    unsub: null
+  },
   onInit() {
-    this.unsub = subscribe((state) => { this.data = state; });
+    this.unsub = subscribe((state) => {
+      this.data = state;
+      const s = (state && state.sleep) || {};
+      const lh = s.lightH !== null && s.lightH !== undefined ? s.lightH : "--";
+      const rh = s.remH !== null && s.remH !== undefined ? s.remH : "--";
+      this.stageText = lh === "--" && rh === "--" ? "--" : lh + "/" + rh + "h";
+    });
   },
   onDestroy() {
     if (this.unsub) this.unsub();
@@ -58,39 +76,91 @@ export default {
 </script>
 
 <style>
-.page { width: 212px; height: 520px; background-color: #000000; }
-.scroller { width: 212px; height: 520px; flex-direction: column; align-items: center; padding: 48px 10px 68px 10px; }
-
-.nav-back {
-  width: 192px; height: 54px; border-radius: 27px;
-  background-color: #18181b; justify-content: center; align-items: center;
-  margin-bottom: 12px;
+.page { width: 212px; height: 520px; background-color: #eef4f1; }
+.static-page {
+  width: 212px;
+  height: 520px;
+  background-color: #eef4f1;
+  flex-direction: column;
+  justify-content: space-between;
+  align-items: center;
+  padding-top: 16px;
+  padding-bottom: 16px;
 }
-.nav-back-txt { color: #ffffff; font-size: 25px; font-weight: bold; }
+.top-dome {
+  width: 156px;
+  height: 46px;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+}
+.app-title { color: #0f172a; font-size: 20px; font-weight: bold; }
+.app-sub { color: #6d28d9; font-size: 14px; font-weight: bold; margin-top: 1px; }
+
+.center-stage {
+  width: 192px;
+  flex: 1;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+}
 
 .hero-card {
-  width: 192px; border-radius: 26px; background-color: #1e1430;
-  padding: 16px; margin-bottom: 12px; flex-direction: column; align-items: center;
+  width: 192px;
+  background-color: #ffffff;
+  border-radius: 22px;
+  border-width: 1px;
+  border-color: #ddd6fe;
+  padding: 16px 14px;
+  margin-bottom: 10px;
+  flex-direction: column;
+  align-items: center;
 }
-.hero-tag { color: #c084fc; font-size: 20px; font-weight: bold; }
-.hero-num { color: #ffffff; font-size: 52px; font-weight: bold; margin-top: 4px; }
-.hero-unit { color: #d8b4fe; font-size: 22px; }
-.hero-sub { color: #cbd5e1; font-size: 20px; margin-top: 6px; }
+.hero-row { flex-direction: row; align-items: flex-end; }
+.hero-num { color: #6d28d9; font-size: 46px; font-weight: bold; }
+.hero-unit { color: #7c3aed; font-size: 18px; font-weight: bold; margin-left: 5px; margin-bottom: 7px; }
+.hero-sub { color: #475569; font-size: 14px; margin-top: 6px; text-align: center; }
 
-.block-card {
-  width: 192px; border-radius: 24px; background-color: #141417;
-  padding: 14px; margin-bottom: 12px; flex-direction: column;
+.grid-row {
+  width: 192px;
+  flex-direction: row;
+  justify-content: space-between;
+  margin-bottom: 10px;
 }
-.sec-title { color: #e4e4e7; font-size: 22px; font-weight: bold; margin-bottom: 10px; }
+.stat-tile {
+  width: 92px;
+  height: 82px;
+  background-color: #ffffff;
+  border-radius: 18px;
+  border-width: 1px;
+  padding: 10px 6px;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+}
+.b-purple { border-color: #ddd6fe; }
+.b-rose { border-color: #fecdd3; }
+.b-blue { border-color: #bae6fd; }
+.b-green { border-color: #a7f3d0; }
 
-.stat-item {
-  flex-direction: row; justify-content: space-between; align-items: center;
-  padding: 9px 0; border-bottom-width: 1px; border-bottom-color: #27272a;
+.tile-k { font-size: 13px; font-weight: bold; }
+.tile-v { color: #0f172a; font-size: 23px; font-weight: bold; margin-top: 4px; }
+.tile-v-sm { color: #0f172a; font-size: 18px; font-weight: bold; margin-top: 6px; }
+
+.c-purple { color: #6d28d9; }
+.c-rose { color: #e11d48; }
+.c-blue { color: #0369a1; }
+.c-green { color: #047857; }
+
+.bottom-dome {
+  width: 108px;
+  height: 34px;
+  background-color: #dfeae4;
+  border-radius: 17px;
+  border-width: 1px;
+  border-color: #c5d8ce;
+  justify-content: center;
+  align-items: center;
 }
-.stat-lbl { font-size: 21px; }
-.stat-val { color: #ffffff; font-size: 23px; font-weight: bold; }
-.c-purple { color: #c084fc; }
-.c-blue { color: #60a5fa; }
-.c-rose { color: #fb7185; }
-.c-green { color: #4ade80; }
+.dome-btn-txt { color: #334155; font-size: 15px; font-weight: bold; }
 </style>
