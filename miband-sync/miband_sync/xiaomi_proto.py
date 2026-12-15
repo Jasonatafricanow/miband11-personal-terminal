@@ -630,7 +630,7 @@ def encode_notification_push(
             pb_string(6, timestamp),
             pb_varint(7, int(notif_id) & 0x7FFFFFFF),
             pb_string(12, f"miband-{int(notif_id)}"),
-            pb_bool(13, True),
+            pb_bool(13, False),
         ]
     )
     n2 = pb_bytes(1, n3)

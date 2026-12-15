@@ -526,6 +526,7 @@ async def handle_rpk_command(
         summary_h = await asyncio.to_thread(build_health_fn, store, config)
         wat = summary_h.get("water") if isinstance(summary_h, dict) else {}
         f_snap = fstore.snapshot()
+        pending_alert = fstore.pop_pending_alert() if cmd_name == "focus_state" else None
         reply = {
             "ok": True,
             "kind": "focus_state",
@@ -537,6 +538,7 @@ async def handle_rpk_command(
             "waterRem": int((wat or {}).get("remaining") if (wat or {}).get("remaining") is not None else 8),
             "waterCnt": int((wat or {}).get("count") or 0),
             "actionResult": action_res,
+            "pendingAlert": pending_alert,
             **f_snap,
         }
         if ref:

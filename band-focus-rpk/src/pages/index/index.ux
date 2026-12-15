@@ -65,6 +65,10 @@
       <!-- ==================== TAB 2: 2-MIN GUIDED DESK BREAK ==================== -->
       <div class="stage" if="{{ tab === 'break' }}">
         <!-- IDLE -->
+        <div class="alert-banner" if="{{ breakPhase === 'idle' && alertTitle }}">
+          <text class="alert-b-title">{{ alertTitle }}</text>
+          <text class="alert-b-body" if="{{ alertBody }}">{{ alertBody }}</text>
+        </div>
         <div class="card" if="{{ breakPhase === 'idle' }}">
           <div class="row-168">
             <text class="tag-em">2 分钟 4 步微活动</text>
@@ -234,6 +238,8 @@ export default {
     focusTicker: null,
     lastScoreText: "",
     lastScoreSub: "",
+    alertTitle: "",
+    alertBody: "",
 
     // Shared 6-axis IMU status
     imuModeLabel: "3轴加速",
@@ -408,6 +414,17 @@ export default {
               this.focusRunning = false;
               this.focusEndTsMs = 0;
             }
+            if (msg.pendingAlert && msg.pendingAlert.title) {
+              const pa = msg.pendingAlert;
+              this.alertTitle = pa.title || "";
+              this.alertBody = pa.body || "";
+              if (pa.tab && this.breakPhase !== "running" && this.kbPhase !== "running") {
+                this.tab = pa.tab;
+              }
+              this.buzz(320);
+              setTimeout(() => this.buzz(320), 480);
+              this.showToast(pa.title);
+            }
             this.saveLocal();
             this.refreshFocusDisplay();
             if (msg.actionResult) this.showToast(msg.actionResult);
@@ -557,6 +574,8 @@ export default {
   // ---- Tab 2: 2-Min Guided Break (Calibrated 6-Axis IMU) ----
   startBreak() {
     this.stopAllImu();
+    this.alertTitle = "";
+    this.alertBody = "";
     this.breakPhase = "running";
     this.breakRemSec = 120;
     this.breakStepIdx = 0;
@@ -974,6 +993,31 @@ export default {
   border-color: #d4e2da;
   padding: 14px 12px;
   flex-direction: column;
+}
+
+.alert-banner {
+  width: 192px;
+  border-radius: 18px;
+  background-color: #fef3c7;
+  border-width: 1px;
+  border-color: #fbbf24;
+  padding: 8px 10px;
+  flex-direction: column;
+  margin-bottom: 6px;
+}
+
+.alert-b-title {
+  color: #b45309;
+  font-size: 14px;
+  font-weight: bold;
+}
+
+.alert-b-body {
+  color: #78350f;
+  font-size: 12px;
+  margin-top: 2px;
+  lines: 2;
+  text-overflow: ellipsis;
 }
 
 .center-col { align-items: center; }

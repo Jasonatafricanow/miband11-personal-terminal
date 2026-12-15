@@ -561,14 +561,22 @@ def main(argv: list[str] | None = None) -> int:
                                         local_day=local_day,
                                     )
                                     if alert is not None:
+                                        FocusSessionStore(config.data_dir).set_pending_alert(
+                                            tab="break",
+                                            title=alert.title,
+                                            body=alert.body,
+                                            reason=alert.reason,
+                                        )
                                         await client.send_notification(
                                             alert.title,
                                             alert.body,
                                             app_name=alert.app_name,
                                             tz=config.tzinfo,
                                         )
+                                        if "com.jason.focus" in installed_pkgs:
+                                            await client.launch_rpk("com.jason.focus")
                                         log.info(
-                                            "DeskCoach alert fired (%s, seated=%dm): %s | %s",
+                                            "DeskCoach alert fired (%s, seated=%dm) + launched com.jason.focus: %s | %s",
                                             alert.reason,
                                             alert.seated_min,
                                             alert.title,
@@ -610,13 +618,21 @@ def main(argv: list[str] | None = None) -> int:
                                     local_day=_dt.now(config.tzinfo).strftime("%Y-%m-%d"),
                                 )
                                 if f_alert is not None:
+                                    fstore_due.set_pending_alert(
+                                        tab="focus",
+                                        title=f_alert.title,
+                                        body=f_alert.body,
+                                        reason=f_alert.reason,
+                                    )
                                     await client.send_notification(
                                         f_alert.title,
                                         f_alert.body,
                                         app_name=f_alert.app_name,
                                         tz=config.tzinfo,
                                     )
-                                    log.info("Focus Pomodoro due alert sent: %s | %s", f_alert.title, f_alert.body)
+                                    if "com.jason.focus" in installed_pkgs:
+                                        await client.launch_rpk("com.jason.focus")
+                                    log.info("Focus Pomodoro due alert sent + launched com.jason.focus: %s | %s", f_alert.title, f_alert.body)
                         except Exception as exc:
                             log.warning("Focus Pomodoro check error: %s", exc)
 

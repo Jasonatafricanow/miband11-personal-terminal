@@ -695,6 +695,36 @@ class FocusSessionStore:
             seated_min=mins,
         )
 
+    def set_pending_alert(
+        self,
+        *,
+        tab: str,
+        title: str,
+        body: str,
+        reason: str = "",
+        now_ts: float | None = None,
+    ) -> None:
+        cur = float(time.time() if now_ts is None else now_ts)
+        self._state["pendingAlert"] = {
+            "ts": round(cur, 1),
+            "tab": tab if tab in ("focus", "break", "kb") else "break",
+            "title": str(title or "")[:36],
+            "body": str(body or "")[:80],
+            "reason": str(reason or ""),
+        }
+        self._save()
+
+    def pop_pending_alert(self, *, now_ts: float | None = None, max_age_sec: int = 180) -> dict[str, Any] | None:
+        cur = float(time.time() if now_ts is None else now_ts)
+        pa = self._state.get("pendingAlert")
+        if not isinstance(pa, dict):
+            return None
+        self._state["pendingAlert"] = None
+        self._save()
+        if (cur - float(pa.get("ts") or 0.0)) > max_age_sec:
+            return None
+        return pa
+
     def snapshot(self, *, now_ts: float | None = None) -> dict[str, Any]:
         cur = float(time.time() if now_ts is None else now_ts)
         act = self._state.get("active")
