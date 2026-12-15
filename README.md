@@ -1,11 +1,13 @@
 # Mi Band 11 Personal Terminal（小米手环 11 去云端个人终端）
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-v1.5.5-0284c7.svg)](DEV_LOG.md)
+[![Version](https://img.shields.io/badge/version-v1.6.0%20(sealed)-0284c7.svg)](DEV_LOG.md)
 [![Device](https://img.shields.io/badge/device-Mi%20Band%2011%20(4.100.161)-334155.svg)](#验证矩阵单测覆盖-vs-实机验证边界)
 [![Tests](https://img.shields.io/badge/pytest-56%20passed-059669.svg)](#验证矩阵单测覆盖-vs-实机验证边界)
 
 > 彻底摆脱官方「小米运动健康（Mi Fitness）」强制账号绑定与云端依赖，把 **Xiaomi Smart Band 11（`miwear.watch.q66cn` / 固件 `4.100.161`）** 改造成直连家庭 NAS 与个人电脑的 **去云端健康、任务与专注护航腕上终端**。
+>
+> **状态说明（`v1.6.0` 阶段性封版）**：核心通信、健康采集、生物日饮食、智能静息血氧、办公护航与 4 套晨雾瓷白快应用均已全链路真机实测闭环并完成功能冻结，当前进入纯日常佩戴与长期续航观察阶段。
 
 ---
 
@@ -27,7 +29,7 @@
 
 ---
 
-## 核心特性（v1.5.5）
+## 核心特性（v1.6.0 封版）
 
 - **零小米云端、纯本地加密直连**：
   - 使用本地提取的 32 位 AuthKey，通过 **BT Classic SPP RFCOMM Channel 5** 完成 `SPPv2 (0xA5A5 + CRC-16)` 与 `HKDF-SHA256 + AES-128-CCM/CTR` 加密握手，NAS 常驻守护进程 `<0.7s` 无感重连。
@@ -36,7 +38,7 @@
   - 原始 `.bin` 归档 + SQLite 落库 + 幂等推送下游健康 Webhook（默认 `ack_on_device=False` 绝不误清手环队列）。
 - **免手机直推 OTA 通道 + 纯 Python WatchFace V2 编译器**：
   - 纯 Python 实现 `XiaomiDataUploadService`（`type=22` + `CHANNEL_DATA=2` 12KB 分片与 CRC-32）与 WatchFace V2（`0x5AA53412`）编译器，一行命令把 Lua + LVGL 表盘与 4 套自研 `.rpk` 直接刷入手环 11。
-  - **「个人中枢 v4.15」表盘**：顶部弧光升级为 **0–100% 实时电量进度弧**（`1°=1%` 按精确三角函数弧长裁切，满电翠青 / 中电琥珀 / 低电玫红），腾出首页瓷白胶囊清爽同显 **心率 · 血氧 · 步数**（`心64 · 氧98 · 4820步`，含全量 `dataman` 生理区间校验自动过滤 `0x7FFFFF` 无数据哨兵），底弧展示轻量三档 HRV 压力；内置生物日联动饮食明细与全天候距上次进食计时、补剂 5 秒撤销、常驻「喝水 ×8」及 WorkBench 腕上拍板 / 设 NOW 置顶。
+  - **「个人中枢 v4.15」表盘**：顶部弧光升级为 **0–100% 实时电量进度弧**（`1°=1%` 按精确三角函数弧长裁切，满电翠青 / 中电琥珀 / 低电玫红），腾出首页瓷白胶囊清爽同显 **心率 · 血氧 · 步数**（`心64 · 氧98 · 4820步`，含全量 `dataman` 生理区间校验自动过滤 `0x7FFFFF` 无数据哨兵），底弧展示轻量三档 HRV 压力；内置睡眠生物日跨午夜饮食与全天候距上次进食计时、补剂 5 秒撤销、常驻「喝水 ×8」及 WorkBench 腕上拍板 / 设 NOW 置顶；搭配 `<1.8KB` RPK 硬预算压缩器，杜绝手环 11 `@system.interconnect` 2 KB 静默丢包。
 - **跨设备「办公护航 + 专注起身」闭环（`band-focus-rpk v0.2.7`）**：
   - **Windows PC 在线心跳 + `DeskCoach`**：融合手环 4 态、键鼠活跃度、WorkBench `NOW` 心流保护与喝水余量；久坐达标（或高压 ≥75 且久坐 ≥35 分钟）时推送原生 MiWear 亮屏通知（无「在手机上打开」废按钮）并自动拉起「专注起身」。
   - **息屏安全番茄钟 + 真机标定 3 轴 20Hz 步态拉伸与壶铃**：NAS 兜底计时可放心息屏，结束后综合心率平稳度、防犯困、手腕微动、HRV 压力与电脑活跃度给出相对专注评分；2 分钟拉伸支持换节双脉冲震动（`mode: long + short`）、经手环 11 双轮真机标定的 3 轴 20Hz 非响应式牛顿物理判别器（动态重力基线 `g0 ≈ 9.27` + 向心均值门控隔离「绕臂」与「走路」+ 兼容端杯走路的 320–950ms 步频节律核验），并内置 2 分钟每日壶铃峰谷自动计次（12/16/20/24kg）。
@@ -111,11 +113,11 @@ miband11-personal-terminal/
 ├── band-workbench-rpk/           # Vela 快应用「WorkBench v0.1.10」（游标防重放 / 待我拍板 / NOW / 150ms 自动回退）
 ├── band-focus-rpk/               # Vela 快应用「专注起身 v0.2.8」（全瓷白浅色 / 压力感知番茄钟 / 真机标定3轴20Hz步态核验拉伸 & 壶铃）
 ├── band-football-rpk/            # Vela 快应用「足球状态 v0.2.1」（全瓷白浅色 / 50Hz IMU 15m 折返波形 / 赛后复盘）
-├── scripts/render_showcase.py    # 1:1 像素级手环 11 展示图渲染脚本（v1.5.5 全瓷白 12 屏）
+├── scripts/render_showcase.py    # 1:1 像素级手环 11 展示图渲染脚本（v1.6.0 全瓷白 12 屏）
 ├── docs/
 │   ├── screenshots/              # README 高保真展示图（hero-watchface / health-hub / quickapps-companion）
 │   └── BATTERY_OPTIMIZATION_REPORT.md  # 12.5h 实机续航审计与两轮省电优化报告（1.04%/h → ~0.12%/h）
-├── DEV_LOG.md                    # 从零接管到 v1.5.5 的全周期开发日志与 32 个实机踩坑/硬件卡点复盘
+├── DEV_LOG.md                    # 从零接管到 v1.6.0 封版的全周期开发日志与 37 个实机踩坑/硬件卡点复盘
 └── LICENSE                       # MIT 开源许可证
 ```
 
