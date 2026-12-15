@@ -698,6 +698,15 @@ end
 local bg_home = add_img(view_home, "bg_home_calm.png", 0, 0)
 local cur_home_bg = "bg_home_calm.png"
 
+-- Live top-dome battery progress arc (220..320 deg, 1 deg = 1% battery via clipped 4x PNG)
+MUI.bat_clip = add_box(view_home, {
+    x = 26, y = 0, w = 160, h = 50,
+    bg_color = 0xFFFFFF, bg_opa = 0,
+})
+bubble_only(MUI.bat_clip)
+MUI.img_bat_arc = add_img(MUI.bat_clip, "arc_bat_hi.png", 0, 0)
+MUI.bat_arc_src = "arc_bat_hi.png"
+
 -- Top date pill snugly inside luminous dome (non-clickable for smooth system long-press)
 local lbl_date = add_label(view_home, "--/-- 周日", "#334155", 17, {
     align = { type = lvgl.ALIGN.TOP_MID, x_ofs = 0, y_ofs = 18 },
@@ -714,8 +723,8 @@ local lbl_mm = add_label(view_home, "--", "#1D4ED8", 58, {
     align = { type = lvgl.ALIGN.TOP_MID, x_ofs = 44, y_ofs = 38 },
 }, true)
 
--- Live vitals inside frosted porcelain capsule (y=106..134): Bat · HR · SpO2 (3 clean items!)
-local lbl_vitals = add_label(view_home, "--% · 心-- · 氧--", "#334155", 16, {
+-- Live vitals inside frosted porcelain capsule (y=106..134): HR · SpO2 · Steps (clean 3 items!)
+local lbl_vitals = add_label(view_home, "心-- · 氧-- · 0步", "#334155", 15, {
     align = { type = lvgl.ALIGN.TOP_MID, x_ofs = 0, y_ofs = 110 },
 }, false)
 
@@ -2269,19 +2278,41 @@ function MUI.draw_home_apex(force)
         local txt, col
         if sv and sv > 0 then
             if slv == "high" or sv >= 75 then
-                txt, col = "压" .. tostring(sv) .. " · 需呼吸放松", "#BE123C"
+                txt, col = "压" .. tostring(sv) .. " · 需放松", "#BE123C"
             elseif slv == "warn" or sv >= 60 then
                 txt, col = "压" .. tostring(sv) .. " · 建议小休", "#D97706"
             else
-                txt, col = tostring(st.steps) .. "步 · 压" .. tostring(sv), "#64748B"
+                txt, col = "压" .. tostring(sv) .. " · " .. upd, "#64748B"
             end
         else
-            txt, col = tostring(st.steps) .. "步 · 同步" .. upd, "#64748B"
+            txt, col = "同步 " .. upd, "#64748B"
         end
         local key = txt .. "|" .. col
         if force or MUI.clk_apex ~= key then
             MUI.clk_apex = key
             lbl_home_apex:set({ text = txt, text_color = col })
+        end
+    end)
+end
+
+function MUI.draw_bat_arc(force)
+    pcall(function()
+        local pct = math.max(0, math.min(100, math.floor(tonumber(st.bat) or 0)))
+        if not force and MUI.clk_bat_pct == pct then return end
+        MUI.clk_bat_pct = pct
+        if not MUI.bat_clip then return end
+        if pct <= 0 then
+            set_hidden(MUI.bat_clip, true)
+            return
+        end
+        set_hidden(MUI.bat_clip, false)
+        local ang = math.rad(220 + pct)
+        local cw = math.max(6, math.min(160, math.floor(106 + 98 * math.cos(ang) - 26 + 3)))
+        MUI.bat_clip:set({ w = cw })
+        local want = (pct <= 20) and "arc_bat_low.png" or ((pct <= 50) and "arc_bat_mid.png" or "arc_bat_hi.png")
+        if MUI.img_bat_arc and MUI.bat_arc_src ~= want then
+            MUI.bat_arc_src = want
+            MUI.img_bat_arc:set({ src = DIR .. want })
         end
     end)
 end
@@ -2305,11 +2336,13 @@ local function draw_clock(force)
                 lbl_date:set({ text = date_s })
             end
             local spo2_s = (st.spo2 and st.spo2 > 0) and tostring(st.spo2) or "--"
-            local vit_s = string.format("%d%% · 心%d · 氧%s", st.bat, st.hr, spo2_s)
+            local stp_s = (st.steps >= 10000) and string.format("%.1f万步", st.steps / 10000) or (tostring(st.steps) .. "步")
+            local vit_s = string.format("心%d · 氧%s · %s", st.hr, spo2_s, stp_s)
             if force or MUI.clk_vit ~= vit_s then
                 MUI.clk_vit = vit_s
                 lbl_vitals:set({ text = vit_s })
             end
+            MUI.draw_bat_arc(force)
             MUI.draw_home_apex(force)
         elseif cur_view == 1 then
             if force or MUI.clk_h_hm ~= hm_s then
@@ -2570,7 +2603,14 @@ def build_dashboard_watchface(
         "lua/health_seed.txt": format_health_kv(health_summary).encode("utf-8"),
         "lua/wb_seed.txt": format_workbench_kv(wb_summary).encode("utf-8"),
     }
-    for asset_name in ("bg_home_calm.png", "bg_home_alert.png", "bg_detail.png"):
+    for asset_name in (
+        "bg_home_calm.png",
+        "bg_home_alert.png",
+        "bg_detail.png",
+        "arc_bat_hi.png",
+        "arc_bat_mid.png",
+        "arc_bat_low.png",
+    ):
         ap = WF_ASSETS_DIR / asset_name
         if ap.is_file():
             files[f"lua/{asset_name}"] = ap.read_bytes()

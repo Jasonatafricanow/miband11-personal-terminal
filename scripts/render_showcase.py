@@ -125,16 +125,25 @@ def clip_pill(im: Image.Image) -> Image.Image:
 
 # ==================== WATCHFACE SCREENS (EXACT v4.9 PIXEL COORDS) ====================
 
-def render_wf_home(alert_mode: bool = False, high_stress: bool = False) -> Image.Image:
+def render_wf_home(alert_mode: bool = False, high_stress: bool = False, bat_pct: int = 98) -> Image.Image:
+    import math
     bg_name = "bg_home_alert.png" if alert_mode else "bg_home_calm.png"
     im = Image.open(ASSETS / bg_name).convert("RGBA")
+
+    # Composite live top-bezel battery arc clipped proportionally to bat_pct (1 deg = 1%)
+    if bat_pct > 0:
+        arc_name = "arc_bat_low.png" if bat_pct <= 20 else ("arc_bat_mid.png" if bat_pct <= 50 else "arc_bat_hi.png")
+        arc_im = Image.open(ASSETS / arc_name).convert("RGBA")
+        ang = math.radians(220 + min(100, bat_pct))
+        cw = max(6, min(160, int(106 + 98 * math.cos(ang) - 26 + 3)))
+        im.alpha_composite(arc_im.crop((0, 0, cw, 50)), (26, 0))
 
     # Top dome date & editorial two-tone clock
     draw_text_top_mid(im, W / 2, 17, "12/15 周二", 15, "#334155", bold=True)
     draw_text_top_mid(im, W / 2 - 44, 34, "14", 52, "#0F172A", bold=True)
     draw_text_top_mid(im, W / 2, 30, ":", 48, "#0284C7", bold=True)
     draw_text_top_mid(im, W / 2 + 44, 34, "51", 52, "#1D4ED8", bold=True)
-    draw_text_top_mid(im, W / 2, 108, "98% · 心64 · 氧98", 14, "#334155", bold=False)
+    draw_text_top_mid(im, W / 2, 108, "心64 · 氧98 · 4820步", 13, "#334155", bold=False)
 
     # Module 1: Health porcelain card (x=8, y=144, w=196, h=164)
     ox, oy = 8, 144
@@ -188,9 +197,9 @@ def render_wf_home(alert_mode: bool = False, high_stress: bool = False) -> Image
 
     # v4.9 bottom curved apex: subtle lightweight HRV stress whisper (no extra card!)
     if high_stress:
-        draw_text_top_mid(im, wx + 98, wy + 156, "压78 · 需呼吸放松", 12, "#BE123C", bold=True)
+        draw_text_top_mid(im, wx + 98, wy + 156, "压78 · 需放松", 12, "#BE123C", bold=True)
     else:
-        draw_text_top_mid(im, wx + 98, wy + 156, "4820步 · 压42", 12, "#64748B", bold=False)
+        draw_text_top_mid(im, wx + 98, wy + 156, "压42 · 14:50", 12, "#64748B", bold=False)
     return clip_pill(im)
 
 
@@ -642,11 +651,11 @@ def compose_gallery(
 
 def main() -> None:
     compose_gallery(
-        title="个人中枢 v4.11 · 晨雾瓷白交互表盘",
-        subtitle="Xiaomi Smart Band 11 (212×520) · Lua + LVGL · 首页电/心/氧 3 项胶囊 · 底弧步数与轻量压力",
+        title="个人中枢 v4.12 · 晨雾瓷白交互表盘",
+        subtitle="Xiaomi Smart Band 11 (212×520) · 顶部弧长实时电量环 · 心/氧/步 3 项胶囊 · 底弧轻压力",
         items=[
-            (render_wf_home(alert_mode=False, high_stress=False), "主表盘 · 静谧 NOW 态", "待我清零 NOW 置顶 · 底弧松弛压42"),
-            (render_wf_home(alert_mode=True, high_stress=True), "主表盘 · 待我红警 + 高压", "待拍板红警 · 底弧轻提示需呼吸放松"),
+            (render_wf_home(alert_mode=False, high_stress=False, bat_pct=96), "主表盘 · 静谧 NOW 态", "顶弧96%翠青满电 · 心/氧/步清爽3项"),
+            (render_wf_home(alert_mode=True, high_stress=True, bat_pct=42), "主表盘 · 待我红警 + 42%电量", "顶弧42%琥珀半弧 · 底弧轻提示需放松"),
             (render_wf_wb_needsme(), "WorkBench · 腕上拍板", "精简提炼推荐方案 · 防误触按钮"),
             (render_wf_wb_task_detail(), "WorkBench · 任务详情", "全文展示 · 一键设 NOW / 完成 / 推迟"),
         ],

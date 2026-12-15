@@ -174,46 +174,86 @@ def _draw_ceramic_card(
     canvas.alpha_composite(card_masked, (sx, sy))
 
 
-def _draw_pill_arcs(canvas: Image.Image, *, draw_bottom: bool = False) -> None:
-    """Draw delicate hardware-hugging curved azure-teal daylight accent arcs at top (and optionally bottom) dome."""
+def _draw_smooth_arc_4x(
+    img: Image.Image,
+    cx: float,
+    cy: float,
+    r: float,
+    start_deg: float,
+    end_deg: float,
+    width: float,
+    col_start: tuple[int, int, int],
+    col_end: tuple[int, int, int],
+    alpha: int = 235,
+    ox: float = 0.0,
+    oy: float = 0.0,
+) -> None:
+    """Draw a silky rounded-cap gradient arc at 4x supersampling."""
+    d = ImageDraw.Draw(img)
+    steps = max(48, int(abs(end_deg - start_deg) * 3))
+    hw = width / 2.0
+    for i in range(steps + 1):
+        t = i / steps
+        ang = math.radians(start_deg + (end_deg - start_deg) * t)
+        px = cx + r * math.cos(ang) - ox
+        py = cy + r * math.sin(ang) - oy
+        rr = int(col_start[0] + (col_end[0] - col_start[0]) * t)
+        gg = int(col_start[1] + (col_end[1] - col_start[1]) * t)
+        bb = int(col_start[2] + (col_end[2] - col_start[2]) * t)
+        d.ellipse((px - hw, py - hw, px + hw, py + hw), fill=(rr, gg, bb, alpha))
+
+
+def _draw_pill_arcs(canvas: Image.Image, *, draw_bottom: bool = False, track_only: bool = False) -> None:
+    """Draw hardware-hugging top dome arc track (home uses live LVGL battery overlay; detail keeps static accent)."""
     arc_layer = Image.new("RGBA", (SW, SH), (0, 0, 0, 0))
-    d = ImageDraw.Draw(arc_layer)
-    # Top semicircle center (106, 106), R=98
     cx, cy, r = 106 * S, 106 * S, 98 * S
-    bbox = [cx - r, cy - r, cx + r, cy + r]
-    d.arc(bbox, start=212, end=328, fill=(15, 23, 42, 24), width=3 * S)
-    steps = 48
-    a0, a1 = 224.0, 316.0
-    for i in range(steps):
-        t = i / (steps - 1)
-        ang0 = a0 + (a1 - a0) * (i / steps)
-        ang1 = a0 + (a1 - a0) * ((i + 1.2) / steps)
-        fade = math.sin(math.pi * t) ** 0.7
-        rr = int(2 + (16 - 2) * t)
-        gg = int(132 + (185 - 132) * t)
-        bb = int(199 + (129 - 199) * t)
-        aa = int(215 * fade)
-        d.arc(bbox, start=ang0, end=ang1, fill=(rr, gg, bb, aa), width=3 * S)
+    # Recessed silver-slate track spanning 220..320 deg (exact 100 deg -> 1 deg per 1% battery!)
+    _draw_smooth_arc_4x(
+        arc_layer, cx, cy, r, 220.0, 320.0, 4.0 * S,
+        (100, 116, 139), (100, 116, 139), alpha=52,
+    )
+    if not track_only:
+        _draw_smooth_arc_4x(
+            arc_layer, cx, cy, r, 224.0, 316.0, 3.2 * S,
+            (2, 132, 199), (16, 185, 129), alpha=210,
+        )
 
     if draw_bottom:
-        # Matching subtle bottom semicircle accent hugging R=98 at (106, 414)
         bcy = (H - 106) * S
-        bb_bot = [cx - r, bcy - r, cx + r, bcy + r]
-        d.arc(bb_bot, start=36, end=144, fill=(15, 23, 42, 22), width=int(2.5 * S))
-        b0, b1 = 52.0, 128.0
-        for i in range(steps):
-            t = i / (steps - 1)
-            ang0 = b0 + (b1 - b0) * (i / steps)
-            ang1 = b0 + (b1 - b0) * ((i + 1.2) / steps)
-            fade = math.sin(math.pi * t) ** 0.8
-            d.arc(bb_bot, start=ang0, end=ang1, fill=(59, 130, 246, int(150 * fade)), width=int(2.5 * S))
+        _draw_smooth_arc_4x(
+            arc_layer, cx, bcy, r, 44.0, 136.0, 2.5 * S,
+            (15, 23, 42), (15, 23, 42), alpha=24,
+        )
+        _draw_smooth_arc_4x(
+            arc_layer, cx, bcy, r, 54.0, 126.0, 2.5 * S,
+            (59, 130, 246), (59, 130, 246), alpha=140,
+        )
 
     canvas.alpha_composite(arc_layer)
 
 
+def render_battery_arc_png(
+    col_start: tuple[int, int, int],
+    col_end: tuple[int, int, int],
+) -> Image.Image:
+    """Render a 160x50 4x-supersampled glowing top-bezel battery arc aligned to screen (x=26, y=0)."""
+    aw, ah = 160, 50
+    hi = Image.new("RGBA", (aw * S, ah * S), (0, 0, 0, 0))
+    cx, cy, r = 106 * S, 106 * S, 98 * S
+    ox, oy = 26 * S, 0.0
+    # Subtle halo behind arc
+    halo = Image.new("RGBA", (aw * S, ah * S), (0, 0, 0, 0))
+    _draw_smooth_arc_4x(halo, cx, cy, r, 220.0, 320.0, 7.0 * S, col_start, col_end, alpha=88, ox=ox, oy=oy)
+    halo = halo.filter(ImageFilter.GaussianBlur(radius=2.2 * S))
+    hi.alpha_composite(halo)
+    # Crisp 4.2px glowing gradient foreground arc
+    _draw_smooth_arc_4x(hi, cx, cy, r, 220.0, 320.0, 4.2 * S, col_start, col_end, alpha=245, ox=ox, oy=oy)
+    return hi.resize((aw, ah), Image.Resampling.LANCZOS)
+
+
 def render_home_bg(alert_bottom: bool) -> Image.Image:
     canvas = _make_base_porcelain(alert_bottom=alert_bottom, detail=False)
-    _draw_pill_arcs(canvas, draw_bottom=False)
+    _draw_pill_arcs(canvas, draw_bottom=False, track_only=True)
 
     # Frosted porcelain vitals capsule (x=14, y=106, w=184, h=28, r=14)
     _draw_ceramic_card(
@@ -367,7 +407,7 @@ def render_preview_mockup(bg: Image.Image, alert: bool = False) -> Image.Image:
         d.text((68, 345), "● 待我处理", font=f_pill, fill=(190, 18, 60, 255), anchor="mm")
         d.rounded_rectangle([154, 332, 192, 358], radius=13, fill=(225, 29, 72, 255))
         d.text((173, 345), "1", font=f_pill, fill=(255, 255, 255, 255), anchor="mm")
-        d.text((22, 368), "自用面板挂家庭网关", font=f_body, fill=(30, 41, 59, 255))
+        d.text((22, 368), "自用面板挂飞牛网关", font=f_body, fill=(30, 41, 59, 255))
         d.text((22, 394), "推荐：保留8791端口", font=f_body, fill=(30, 41, 59, 255))
         d.text((106, 452), "点按拍板 · 共1项", font=f_sub, fill=(159, 18, 57, 235), anchor="mm")
         d.text((106, 484), "同步 10:15 · 静息78", font=f_vit, fill=(100, 116, 139, 235), anchor="mm")
@@ -412,6 +452,9 @@ def main() -> None:
     calm.save(out_dir / "bg_home_calm.png", format="PNG", optimize=True)
     alert.save(out_dir / "bg_home_alert.png", format="PNG", optimize=True)
     detail.save(out_dir / "bg_detail.png", format="PNG", optimize=True)
+    render_battery_arc_png((2, 132, 199), (16, 185, 129)).save(out_dir / "arc_bat_hi.png", format="PNG", optimize=True)
+    render_battery_arc_png((245, 158, 11), (234, 88, 12)).save(out_dir / "arc_bat_mid.png", format="PNG", optimize=True)
+    render_battery_arc_png((244, 63, 94), (225, 29, 72)).save(out_dir / "arc_bat_low.png", format="PNG", optimize=True)
 
     preview = render_preview_mockup(calm, alert=False)
     preview_block = _encode_wf_v2_preview_block(preview)

@@ -94,8 +94,8 @@ def test_build_dashboard_watchface_with_live_seeds(tmp_path: Path) -> None:
     assert d[:4] == b"\x5a\xa5\x34\x12"
     assert d[0x28:0x68].split(b"\x00", 1)[0] == b"167299106"
     assert d[0x68:0xA8].split(b"\x00", 1)[0] == "个人中枢".encode("utf-8")
-    # 6 section-5 files: main.lua + 2 seeds + 3 porcelain PNG backgrounds
-    assert struct.unpack_from("<II", d, 0xD8) == (6, 0x110)
+    # 9 section-5 files: main.lua + 2 seeds + 3 porcelain PNG backgrounds + 3 battery arc overlays
+    assert struct.unpack_from("<II", d, 0xD8) == (9, 0x110)
     assert "rem_kcal=3186".encode("utf-8") in d
     assert "meal_count=1".encode("utf-8") in d
     assert "m1=晚餐|清炖羊肉|120|242|24|28|52".encode("utf-8") in d
