@@ -129,6 +129,30 @@ function calcExMin(kcal, weightKg) {
   };
 }
 
+function hydrateDietExercise(msg) {
+  if (!msg || !msg.diet) return msg;
+  const d = msg.diet;
+  const wkg = (msg.sleep && msg.sleep.weightKg) || 70;
+  const tot = calcExMin(d.intakeKcal, wkg);
+  if (d.intakeRunMin === undefined || d.intakeRunMin === null) d.intakeRunMin = tot.runMin;
+  if (d.intakeBallMin === undefined || d.intakeBallMin === null) d.intakeBallMin = tot.ballMin;
+  if (d.intakeWalkMin === undefined || d.intakeWalkMin === null) d.intakeWalkMin = tot.walkMin;
+  const lm = calcExMin(d.lastMealKcal, wkg);
+  if (d.lastMealRunMin === undefined || d.lastMealRunMin === null) d.lastMealRunMin = lm.runMin;
+  if (d.lastMealBallMin === undefined || d.lastMealBallMin === null) d.lastMealBallMin = lm.ballMin;
+  if (d.lastMealWalkMin === undefined || d.lastMealWalkMin === null) d.lastMealWalkMin = lm.walkMin;
+  const meals = d.meals || [];
+  for (let i = 0; i < meals.length; i++) {
+    const m = meals[i];
+    if (!m) continue;
+    const ex = calcExMin(m.kcal, wkg);
+    if (m.runMin === undefined || m.runMin === null) m.runMin = ex.runMin;
+    if (m.ballMin === undefined || m.ballMin === null) m.ballMin = ex.ballMin;
+    if (m.walkMin === undefined || m.walkMin === null) m.walkMin = ex.walkMin;
+  }
+  return msg;
+}
+
 function writeWatchfaceBridge(onDone) {
   let called = false;
   const done = () => {
@@ -432,6 +456,7 @@ function ensureConn() {
         const msg = typeof evt.data === "string" ? JSON.parse(evt.data) : evt.data;
         if (msg && msg.diet && msg.sleep) {
           const shouldClose = msg.autoClose === true;
+          hydrateDietExercise(msg);
           HS.state = msg;
           HS.connStatus = "在线";
           const finishAutoClose = () => {

@@ -13,6 +13,7 @@ matching EasyFace / band-face-pack / band10-toolkit layout:
 from __future__ import annotations
 
 import struct
+import time
 import zlib
 from pathlib import Path
 
@@ -326,6 +327,7 @@ def format_health_kv(summary: dict) -> str:
 
     lines = [
         f"updated={_v(summary.get('updatedAt'), '--:--')}",
+        f"updated_seq={int(time.time() * 1000)}",
         f"date={_v(d.get('date'), '')}",
         f"cycle_key={_clean_kv(cyc.get('key') or '')}",
         f"cycle_label={_clean_kv(cyc.get('anchorLabel') or '')}",
@@ -399,7 +401,7 @@ def format_workbench_kv(wb: dict) -> str:
     needs_me_n = len(nm_items) if "needsMeItems" in wb else int(c.get("needsMe") or 0)
     lines = [
         f"updated={_clean_kv(wb.get('updatedAt') or '--:--')}",
-        "updated_seq=0",
+        f"updated_seq={int(time.time() * 1000)}",
         f"doing={int(c.get('doing') or 0)}",
         f"needs_me={needs_me_n}",
         f"active_next={int(c.get('activeNext') or 0)}",
@@ -1105,7 +1107,7 @@ for i = 1, 3 do
 end
 
 -- Bottom curved dome status inside view_health (y=484)
-local lbl_h_apex = add_label(view_health, "--% · 同步 --:--", "#64748B", 14, {
+local lbl_h_apex = add_label(view_health, "同步 --:--", "#64748B", 14, {
     align = { type = lvgl.ALIGN.TOP_MID, x_ofs = 0, y_ofs = 484 },
 }, false)
 
@@ -2378,7 +2380,7 @@ local function draw_clock(force)
                 MUI.clk_h_hm = hm_s
                 lbl_h_time:set({ text = hm_s })
             end
-            local hapex = string.format("电%d%% · 同步%s", st.bat, h_data.updated or "--:--")
+            local hapex = "同步 " .. (h_data.updated or "--:--")
             if force or MUI.clk_h_apex ~= hapex then
                 MUI.clk_h_apex = hapex
                 lbl_h_apex:set({ text = hapex })
@@ -2422,10 +2424,26 @@ local function load_dashboard_files(force)
     MUI.last_file_sig = sig
 
     local h_live = parse_kv_str(h_raw)
-    h_data = merge_kv(MUI.h_seed, h_live)
+    local hs_seq = tonumber((MUI.h_seed and MUI.h_seed.updated_seq) or "0") or 0
+    local hl_seq = tonumber(h_live.updated_seq or "0") or 0
+    if hl_seq > 0 and hl_seq >= hs_seq then
+        h_data = merge_kv(MUI.h_seed, h_live)
+    elseif hs_seq > 0 then
+        h_data = merge_kv(nil, MUI.h_seed)
+    else
+        h_data = merge_kv(MUI.h_seed, h_live)
+    end
 
     local w_live = parse_kv_str(w_raw)
-    w_data = merge_kv(MUI.w_seed, w_live)
+    local ws_seq = tonumber((MUI.w_seed and MUI.w_seed.updated_seq) or "0") or 0
+    local wl_seq = tonumber(w_live.updated_seq or "0") or 0
+    if wl_seq > 0 and wl_seq >= ws_seq then
+        w_data = merge_kv(MUI.w_seed, w_live)
+    elseif ws_seq > 0 then
+        w_data = merge_kv(nil, MUI.w_seed)
+    else
+        w_data = merge_kv(MUI.w_seed, w_live)
+    end
 
     load_local_supp_state()
     load_local_wb_done()

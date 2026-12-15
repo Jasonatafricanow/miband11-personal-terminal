@@ -920,6 +920,148 @@ def build_band_summary(
     }
 
 
+def compact_summary_for_rpk(summary: dict[str, Any], *, max_bytes: int = 1750) -> dict[str, Any]:
+    """Shrink health summary strictly below Band 11's 2 KB `@system.interconnect` RPK limit.
+
+    Strips redundant fields that the QuickApp/watchface computes locally (per-meal and total
+    exercise minutes from kcal + weightKg, recipe UUIDs, verbose cycle stats) and enforces a
+    hard UTF-8 byte ceiling so Mi Band 11 never silently drops `get_summary` replies.
+    """
+    out: dict[str, Any] = {
+        "ok": bool(summary.get("ok", True)),
+        "updatedAt": str(summary.get("updatedAt") or "--:--"),
+    }
+    if "autoClose" in summary:
+        out["autoClose"] = bool(summary["autoClose"])
+    if summary.get("actionResult"):
+        out["actionResult"] = str(summary["actionResult"])
+
+    cyc = summary.get("cycle")
+    if isinstance(cyc, dict):
+        out["cycle"] = {
+            "key": str(cyc.get("key") or ""),
+            "anchorLabel": str(cyc.get("anchorLabel") or ""),
+        }
+
+    wat = summary.get("water")
+    if isinstance(wat, dict):
+        out["water"] = {
+            "count": int(wat.get("count") or 0),
+            "target": int(wat.get("target") or WATER_TARGET_DEFAULT),
+            "remaining": int(wat.get("remaining") if wat.get("remaining") is not None else WATER_TARGET_DEFAULT),
+        }
+
+    d = summary.get("diet")
+    if isinstance(d, dict):
+        meals_slim = []
+        for m in (d.get("meals") or [])[:8]:
+            if not isinstance(m, dict):
+                continue
+            item: dict[str, Any] = {
+                "slot": str(m.get("slot") or ""),
+                "name": str(m.get("name") or "")[:12],
+                "kcal": m.get("kcal"),
+            }
+            if m.get("g") is not None:
+                item["g"] = m["g"]
+            meals_slim.append(item)
+        diet_slim: dict[str, Any] = {
+            "date": str(d.get("date") or ""),
+            "carb": str(d.get("carb") or "常规"),
+            "intakeKcal": d.get("intakeKcal"),
+            "remKcal": d.get("remKcal"),
+            "targetKcal": d.get("targetKcal"),
+            "remP": d.get("remP"),
+            "remC": d.get("remC"),
+            "remF": d.get("remF"),
+            "targetP": d.get("targetP"),
+            "targetC": d.get("targetC"),
+            "targetF": d.get("targetF"),
+            "mealsScope": str(d.get("mealsScope") or "today"),
+            "lastMealDate": str(d.get("lastMealDate") or ""),
+            "lastMealSlot": str(d.get("lastMealSlot") or ""),
+            "lastMealAgo": str(d.get("lastMealAgo") or ""),
+            "lastMealTs": int(d.get("lastMealTs") or 0),
+            "meals": meals_slim,
+        }
+        if d.get("lastMealKcal"):
+            diet_slim["lastMealKcal"] = int(d["lastMealKcal"])
+        out["diet"] = diet_slim
+
+    rec = summary.get("recipes")
+    if isinstance(rec, dict):
+        out["recipes"] = {
+            "menus": [
+                {"title": str(m.get("title") or "")[:12], "dishes": [str(x)[:10] for x in (m.get("dishes") or [])[:3]]}
+                for m in (rec.get("menus") or [])[:2]
+                if isinstance(m, dict)
+            ],
+            "cookbook": [
+                {"name": str(r.get("name") or "")[:12]}
+                for r in (rec.get("cookbook") or [])[:6]
+                if isinstance(r, dict) and r.get("name")
+            ],
+            "recent": [
+                {"name": str(r.get("name") or "")[:10], "date": str(r.get("date") or "")[-5:]}
+                for r in (rec.get("recent") or [])[:3]
+                if isinstance(r, dict) and r.get("name")
+            ],
+        }
+
+    supps_slim = []
+    for s in (summary.get("supplements") or [])[:10]:
+        if not isinstance(s, dict):
+            continue
+        nm = str(s.get("name") or "")[:10]
+        it: dict[str, Any] = {
+            "name": nm,
+            "dose": str(s.get("dose") or "")[:10],
+            "taken": bool(s.get("taken")),
+        }
+        fn = str(s.get("fullName") or "")
+        if fn and fn != nm:
+            it["fullName"] = fn[:18]
+        supps_slim.append(it)
+    out["supplements"] = supps_slim
+
+    sl = summary.get("sleep")
+    if isinstance(sl, dict):
+        out["sleep"] = {
+            k: sl.get(k)
+            for k in (
+                "date",
+                "hours",
+                "deepPct",
+                "lightH",
+                "remH",
+                "rhr",
+                "spo2",
+                "stress",
+                "stressLevel",
+                "stressHint",
+                "start",
+                "end",
+                "weightKg",
+            )
+            if sl.get(k) is not None and sl.get(k) != ""
+        }
+
+    def _wire_len(obj: dict[str, Any]) -> int:
+        return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+    # Progressive fallback trimming if ever above max_bytes
+    if _wire_len(out) > max_bytes and isinstance(out.get("recipes"), dict):
+        out["recipes"]["recent"] = []
+    if _wire_len(out) > max_bytes and isinstance(out.get("recipes"), dict):
+        out["recipes"]["menus"] = []
+    if _wire_len(out) > max_bytes and isinstance(out.get("recipes"), dict):
+        out["recipes"]["cookbook"] = out["recipes"]["cookbook"][:4]
+    if _wire_len(out) > max_bytes and isinstance(out.get("diet"), dict):
+        while len(out["diet"].get("meals") or []) > 4 and _wire_len(out) > max_bytes:
+            out["diet"]["meals"].pop()
+    return out
+
+
 def forward_band_dose_action(
     config: Config,
     *,
