@@ -1,0 +1,812 @@
+<template>
+  <div class="page">
+    <!-- ==================== TAB 1: POMODORO FOCUS ==================== -->
+    <div class="static-page" if="{{ tab === 'focus' }}">
+      <div class="top-dome">
+        <text class="app-title">专注番茄</text>
+        <text class="{{ toast ? 'dome-toast' : 'app-sub' }}">{{ toast || (connStatus + ' · 今日' + todayPomodoros + '个') }}</text>
+      </div>
+
+      <div class="center-stage">
+        <!-- Linked WorkBench NOW Task Card -->
+        <div class="now-card">
+          <div class="row-164">
+            <text class="tag-rose">{{ focusRunning ? '专注进行中' : '关联 NOW' }}</text>
+            <text class="meta-r" if="{{ seatedMin > 0 }}">久坐{{ seatedMin }}分</text>
+          </div>
+          <text class="now-title">{{ nowTitle || '自由专注（未设NOW）' }}</text>
+        </div>
+
+        <!-- Giant Countdown Card -->
+        <div class="timer-card">
+          <text class="timer-num {{ focusRunning ? 'num-active' : 'num-idle' }}">{{ focusTimeStr }}</text>
+          <text class="timer-sub">{{ focusRunning ? '可息屏，到点NAS震动提醒' : '选时长后点开始，息屏0耗电' }}</text>
+        </div>
+
+        <!-- Duration Picker (Idle Only) -->
+        <div class="dur-row" if="{{ !focusRunning }}">
+          <div class="dur-pill {{ presetMin === 15 ? 'dur-on' : '' }}" onclick="pickDur(15)">
+            <text class="{{ presetMin === 15 ? 'dur-txt-on' : 'dur-txt' }}">15分</text>
+          </div>
+          <div class="dur-pill {{ presetMin === 25 ? 'dur-on' : '' }}" onclick="pickDur(25)">
+            <text class="{{ presetMin === 25 ? 'dur-txt-on' : 'dur-txt' }}">25分</text>
+          </div>
+          <div class="dur-pill {{ presetMin === 50 ? 'dur-on' : '' }}" onclick="pickDur(50)">
+            <text class="{{ presetMin === 50 ? 'dur-txt-on' : 'dur-txt' }}">50分</text>
+          </div>
+        </div>
+
+        <!-- Primary Action Button -->
+        <div class="btn-primary" if="{{ !focusRunning }}" onclick="startFocus">
+          <text class="btn-txt">开始专注</text>
+        </div>
+        <div class="btn-stop" if="{{ focusRunning }}" onclick="stopFocus">
+          <text class="btn-stop-txt">结束本次专注</text>
+        </div>
+      </div>
+
+      <!-- Bottom Curved Dome Tab Switch -->
+      <div class="bottom-dome">
+        <div class="tab-pill tab-on" onclick="setTab('focus')">
+          <text class="tab-txt-on">番茄</text>
+        </div>
+        <div class="tab-pill" onclick="setTab('break')">
+          <text class="tab-txt">拉伸</text>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== TAB 2: 2-MIN GUIDED DESK BREAK ==================== -->
+    <div class="static-page" if="{{ tab === 'break' }}">
+      <div class="top-dome">
+        <text class="app-title">起身拉伸</text>
+        <text class="{{ toast ? 'dome-toast' : 'app-sub' }}">{{ toast || ('今日已拉伸 ' + todayBreaks + ' 次') }}</text>
+      </div>
+
+      <div class="center-stage">
+        <!-- IDLE -->
+        <div class="card" if="{{ breakPhase === 'idle' }}">
+          <text class="tag-em">2 分钟 4 步微活动</text>
+          <text class="guide-line mt6">1. 站立扩胸深呼吸 (30s)</text>
+          <text class="guide-line">2. 肩颈画圈放松 (30s)</text>
+          <text class="guide-line">3. 走动并接杯水 (30s)</text>
+          <text class="guide-line">4. 远眺放松双眼 (30s)</text>
+          <text class="guide-sub mt6">换节自动震动 · 加速度计检活动</text>
+        </div>
+        <div class="btn-em" if="{{ breakPhase === 'idle' }}" onclick="startBreak">
+          <text class="btn-txt">开始 2 分钟起身</text>
+        </div>
+
+        <!-- RUNNING -->
+        <div class="card center-col" if="{{ breakPhase === 'running' }}">
+          <text class="tag-em">第 {{ breakStepIdx + 1 }}/4 步</text>
+          <text class="step-title">{{ breakStepTitle }}</text>
+          <text class="timer-num num-em">{{ breakTimeStr }}</text>
+          <text class="step-desc">{{ breakStepDesc }}</text>
+          <div class="imu-pill mt6">
+            <text class="imu-txt">活动度 {{ activeScore }}% · {{ activeLabel }}</text>
+          </div>
+        </div>
+        <div class="btn-stop" if="{{ breakPhase === 'running' }}" onclick="cancelBreak">
+          <text class="btn-stop-txt">取消拉伸</text>
+        </div>
+
+        <!-- DONE -->
+        <div class="card center-col" if="{{ breakPhase === 'done' }}">
+          <text class="tag-em">✓ 拉伸完成</text>
+          <text class="done-score">活动度 {{ activeScore }}%</text>
+          <text class="step-desc">久坐计时已清零</text>
+          <text class="guide-sub mt4" if="{{ waterRem > 0 }}">本周期喝水还差 {{ waterRem }} 杯</text>
+        </div>
+        <div class="btn-water" if="{{ breakPhase === 'done' && !waterLogged && waterRem > 0 }}" onclick="logBreakWater">
+          <text class="btn-txt">顺手喝了 1 杯 (+1)</text>
+        </div>
+        <div class="btn-em" if="{{ breakPhase === 'done' }}" onclick="resetBreak">
+          <text class="btn-txt">{{ waterLogged ? '已完成 · 返回' : '再来一组' }}</text>
+        </div>
+      </div>
+
+      <!-- Bottom Curved Dome Tab Switch -->
+      <div class="bottom-dome">
+        <div class="tab-pill" onclick="setTab('focus')">
+          <text class="tab-txt">番茄</text>
+        </div>
+        <div class="tab-pill tab-on-em" onclick="setTab('break')">
+          <text class="tab-txt-on">拉伸</text>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<script>
+import interconnect from "@system.interconnect";
+import storage from "@system.storage";
+import sensor from "@system.sensor";
+import vibrator from "@system.vibrator";
+import brightness from "@system.brightness";
+
+const LOCAL_KEY = "focus_pomodoro_v1";
+const BREAK_STEPS = [
+  { title: "站立扩胸呼吸", desc: "吸气4秒 · 停4秒 · 慢呼6秒" },
+  { title: "肩颈画圈放松", desc: "双肩向后绕环，左右轻转颈部" },
+  { title: "走动并接杯水", desc: "离开工位走几步，补一口温水" },
+  { title: "远眺放松双眼", desc: "看6米外远处，眨眼放松睫状肌" }
+];
+
+function fmtMMSS(sec) {
+  const s = Math.max(0, Math.floor(sec));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return (m < 10 ? "0" : "") + m + ":" + (r < 10 ? "0" : "") + r;
+}
+
+export default {
+  private: {
+    tab: "focus",
+    conn: null,
+    connStatus: "离线",
+    toast: "",
+    nowId: "",
+    nowTitle: "",
+    seatedMin: 0,
+    waterRem: 8,
+    todayPomodoros: 0,
+    todayBreaks: 0,
+
+    // Pomodoro state (wall-clock endTsMs persisted in storage so screen-off never drifts!)
+    presetMin: 25,
+    focusRunning: false,
+    focusEndTsMs: 0,
+    focusTimeStr: "25:00",
+    focusTicker: null,
+
+    // 2-min guided break state
+    breakPhase: "idle", // idle | running | done
+    breakRemSec: 120,
+    breakStepIdx: 0,
+    breakStepTitle: BREAK_STEPS[0].title,
+    breakStepDesc: BREAK_STEPS[0].desc,
+    breakTimeStr: "02:00",
+    breakTicker: null,
+    imuActiveTicks: 0,
+    imuTotalTicks: 0,
+    lastMag: 9.8,
+    activeScore: 0,
+    activeLabel: "准备中",
+    waterLogged: false
+  },
+
+  onInit() {
+    this.loadLocal();
+    this.initConn();
+  },
+
+  onShow() {
+    this.loadLocal();
+    this.syncFocusState();
+    this.refreshFocusDisplay();
+  },
+
+  onDestroy() {
+    this.stopFocusTicker();
+    this.stopBreakResources();
+  },
+
+  showToast(msg) {
+    this.toast = msg || "";
+    if (!msg) return;
+    setTimeout(() => {
+      this.toast = "";
+    }, 2400);
+  },
+
+  buzz(ms) {
+    try {
+      vibrator.vibrate({ duration: ms || 220 });
+    } catch (e) {}
+  },
+
+  setKeepOn(on) {
+    try {
+      brightness.setKeepScreenOn({ keepScreenOn: !!on });
+    } catch (e) {}
+  },
+
+  saveLocal() {
+    try {
+      storage.set({
+        key: LOCAL_KEY,
+        value: JSON.stringify({
+          presetMin: this.presetMin,
+          focusEndTsMs: this.focusEndTsMs,
+          nowTitle: this.nowTitle,
+          todayPomodoros: this.todayPomodoros,
+          todayBreaks: this.todayBreaks
+        })
+      });
+    } catch (e) {}
+  },
+
+  loadLocal() {
+    try {
+      storage.get({
+        key: LOCAL_KEY,
+        success: (val) => {
+          if (!val) return;
+          try {
+            const p = JSON.parse(val);
+            if (p.presetMin) this.presetMin = p.presetMin;
+            if (p.nowTitle && !this.nowTitle) this.nowTitle = p.nowTitle;
+            if (p.todayPomodoros) this.todayPomodoros = p.todayPomodoros;
+            if (p.todayBreaks) this.todayBreaks = p.todayBreaks;
+            if (p.focusEndTsMs && p.focusEndTsMs > Date.now()) {
+              this.focusEndTsMs = p.focusEndTsMs;
+              this.focusRunning = true;
+              this.ensureFocusTicker();
+            } else {
+              this.focusEndTsMs = 0;
+              this.focusRunning = false;
+            }
+            this.refreshFocusDisplay();
+          } catch (e) {}
+        }
+      });
+    } catch (e) {}
+  },
+
+  initConn() {
+    if (this.conn) return;
+    try {
+      this.conn = interconnect.instance();
+      this.conn.getReadyState({
+        success: (res) => {
+          this.connStatus = res && res.status === 1 ? "在线" : "离线";
+          if (res && res.status === 1) this.syncFocusState();
+        },
+        fail: () => {
+          this.connStatus = "本地";
+        }
+      });
+      this.conn.onopen = () => {
+        this.connStatus = "在线";
+        this.syncFocusState();
+      };
+      this.conn.onclose = () => {
+        this.connStatus = "离线";
+      };
+      this.conn.onmessage = (evt) => {
+        try {
+          const msg = typeof evt.data === "string" ? JSON.parse(evt.data) : evt.data;
+          if (msg && msg.kind === "focus_state") {
+            this.connStatus = "在线";
+            this.nowId = msg.nowId || "";
+            this.nowTitle = msg.nowTitle || "";
+            this.seatedMin = Number(msg.seatedMin) || 0;
+            this.waterRem = msg.waterRem !== undefined ? Number(msg.waterRem) : this.waterRem;
+            this.todayPomodoros = Number(msg.todayPomodoros) || 0;
+            this.todayBreaks = Number(msg.todayBreaks) || 0;
+            if (msg.active && msg.active.endTsMs && msg.active.endTsMs > Date.now()) {
+              this.focusEndTsMs = msg.active.endTsMs;
+              this.focusRunning = true;
+              this.ensureFocusTicker();
+            } else if (this.focusRunning && this.focusEndTsMs <= Date.now()) {
+              this.focusRunning = false;
+              this.focusEndTsMs = 0;
+            }
+            this.saveLocal();
+            this.refreshFocusDisplay();
+            if (msg.actionResult) this.showToast(msg.actionResult);
+          }
+        } catch (e) {}
+      };
+    } catch (e) {
+      this.connStatus = "本地";
+    }
+  },
+
+  sendCmd(data) {
+    if (!this.conn) return;
+    try {
+      this.conn.send({ data: data });
+    } catch (e) {}
+  },
+
+  syncFocusState() {
+    this.sendCmd({ cmd: "focus_state" });
+  },
+
+  setTab(t) {
+    if (this.breakPhase === "running" && t !== "break") {
+      this.showToast("请先完成或取消拉伸");
+      return;
+    }
+    this.tab = t;
+  },
+
+  pickDur(m) {
+    if (this.focusRunning) return;
+    this.presetMin = m;
+    this.focusTimeStr = fmtMMSS(m * 60);
+    this.saveLocal();
+  },
+
+  refreshFocusDisplay() {
+    if (this.focusRunning && this.focusEndTsMs > 0) {
+      const rem = Math.ceil((this.focusEndTsMs - Date.now()) / 1000);
+      if (rem <= 0) {
+        this.focusRunning = false;
+        this.focusEndTsMs = 0;
+        this.focusTimeStr = "00:00";
+        this.stopFocusTicker();
+        this.saveLocal();
+        this.buzz(450);
+        setTimeout(() => this.buzz(450), 650);
+        this.showToast("专注完成 · 去拉伸吧");
+        this.tab = "break";
+      } else {
+        this.focusTimeStr = fmtMMSS(rem);
+      }
+    } else {
+      this.focusTimeStr = fmtMMSS(this.presetMin * 60);
+    }
+  },
+
+  ensureFocusTicker() {
+    if (this.focusTicker) return;
+    this.focusTicker = setInterval(() => {
+      this.refreshFocusDisplay();
+    }, 1000);
+  },
+
+  stopFocusTicker() {
+    if (this.focusTicker) {
+      clearInterval(this.focusTicker);
+      this.focusTicker = null;
+    }
+  },
+
+  startFocus() {
+    const mins = this.presetMin || 25;
+    this.focusEndTsMs = Date.now() + mins * 60 * 1000;
+    this.focusRunning = true;
+    this.saveLocal();
+    this.ensureFocusTicker();
+    this.refreshFocusDisplay();
+    this.buzz(180);
+    this.sendCmd({
+      cmd: "focus_start",
+      minutes: mins,
+      taskId: this.nowId || "",
+      title: this.nowTitle || "自由专注"
+    });
+    this.showToast("已开始 · 可放心息屏");
+  },
+
+  stopFocus() {
+    this.focusRunning = false;
+    this.focusEndTsMs = 0;
+    this.stopFocusTicker();
+    this.saveLocal();
+    this.refreshFocusDisplay();
+    this.sendCmd({ cmd: "focus_stop" });
+    this.showToast("已结束专注");
+  },
+
+  // ---- Tab 2: 2-Min Guided Break with Haptic Cues + Accelerometer Verification ----
+  startBreak() {
+    this.breakPhase = "running";
+    this.breakRemSec = 120;
+    this.breakStepIdx = 0;
+    this.breakStepTitle = BREAK_STEPS[0].title;
+    this.breakStepDesc = BREAK_STEPS[0].desc;
+    this.breakTimeStr = "02:00";
+    this.imuActiveTicks = 0;
+    this.imuTotalTicks = 0;
+    this.activeScore = 0;
+    this.activeLabel = "动起来";
+    this.waterLogged = false;
+    this.setKeepOn(true);
+    this.buzz(220);
+
+    try {
+      sensor.subscribeAccelerometer({
+        interval: "normal",
+        callback: (res) => {
+          const x = Number(res.x) || 0;
+          const y = Number(res.y) || 0;
+          const z = Number(res.z) || 0;
+          const mag = Math.sqrt(x * x + y * y + z * z);
+          const delta = Math.abs(mag - this.lastMag);
+          this.lastMag = mag;
+          this.imuTotalTicks++;
+          if (delta > 0.65) this.imuActiveTicks++;
+          if (this.imuTotalTicks >= 3) {
+            const sc = Math.min(100, Math.round((this.imuActiveTicks / this.imuTotalTicks) * 140));
+            this.activeScore = sc;
+            this.activeLabel = sc >= 55 ? "很棒" : (sc >= 25 ? "继续动" : "多摆动");
+          }
+        }
+      });
+    } catch (e) {}
+
+    this.breakTicker = setInterval(() => {
+      this.breakRemSec--;
+      if (this.breakRemSec <= 0) {
+        this.finishBreak();
+        return;
+      }
+      this.breakTimeStr = fmtMMSS(this.breakRemSec);
+      const elapsed = 120 - this.breakRemSec;
+      const idx = Math.min(3, Math.floor(elapsed / 30));
+      if (idx !== this.breakStepIdx) {
+        this.breakStepIdx = idx;
+        this.breakStepTitle = BREAK_STEPS[idx].title;
+        this.breakStepDesc = BREAK_STEPS[idx].desc;
+        this.buzz(260);
+      }
+    }, 1000);
+  },
+
+  stopBreakResources() {
+    if (this.breakTicker) {
+      clearInterval(this.breakTicker);
+      this.breakTicker = null;
+    }
+    try {
+      sensor.unsubscribeAccelerometer();
+    } catch (e) {}
+    this.setKeepOn(false);
+  },
+
+  cancelBreak() {
+    this.stopBreakResources();
+    this.breakPhase = "idle";
+    this.showToast("已取消拉伸");
+  },
+
+  finishBreak() {
+    this.stopBreakResources();
+    this.breakPhase = "done";
+    this.breakTimeStr = "00:00";
+    this.todayBreaks++;
+    this.seatedMin = 0;
+    this.saveLocal();
+    this.buzz(360);
+    setTimeout(() => this.buzz(360), 500);
+    this.sendCmd({
+      cmd: "focus_break_done",
+      activeScore: this.activeScore,
+      drankWater: false
+    });
+  },
+
+  logBreakWater() {
+    if (this.waterLogged) return;
+    this.waterLogged = true;
+    if (this.waterRem > -99) this.waterRem--;
+    this.sendCmd({
+      cmd: "log_water",
+      delta: 1
+    });
+    this.buzz(150);
+    this.showToast("✓ 喝水 +1");
+  },
+
+  resetBreak() {
+    this.breakPhase = "idle";
+  }
+};
+</script>
+
+<style>
+.page {
+  width: 212px;
+  height: 520px;
+  background-color: #eef4f1;
+  flex-direction: column;
+}
+
+.static-page {
+  width: 212px;
+  height: 520px;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  padding: 20px 10px 24px 10px;
+}
+
+.top-dome {
+  width: 192px;
+  height: 54px;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+}
+
+.app-title {
+  color: #0f172a;
+  font-size: 23px;
+  font-weight: bold;
+}
+
+.app-sub {
+  color: #64748b;
+  font-size: 14px;
+  margin-top: 2px;
+}
+
+.dome-toast {
+  color: #059669;
+  font-size: 14px;
+  font-weight: bold;
+  margin-top: 2px;
+}
+
+.center-stage {
+  width: 192px;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+}
+
+.now-card {
+  width: 192px;
+  border-radius: 20px;
+  background-color: #ffffff;
+  border-width: 1px;
+  border-color: #fecdd3;
+  padding: 10px 12px;
+  flex-direction: column;
+  margin-bottom: 10px;
+}
+
+.row-164 {
+  width: 168px;
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.tag-rose {
+  color: #e11d48;
+  font-size: 14px;
+  font-weight: bold;
+}
+
+.tag-em {
+  color: #059669;
+  font-size: 15px;
+  font-weight: bold;
+}
+
+.meta-r {
+  color: #d97706;
+  font-size: 13px;
+  font-weight: bold;
+}
+
+.now-title {
+  color: #0f172a;
+  font-size: 17px;
+  font-weight: bold;
+  margin-top: 4px;
+  lines: 2;
+  text-overflow: ellipsis;
+}
+
+.timer-card {
+  width: 192px;
+  border-radius: 24px;
+  background-color: #ffffff;
+  border-width: 1px;
+  border-color: #d4e2da;
+  padding: 14px 10px;
+  flex-direction: column;
+  align-items: center;
+  margin-bottom: 10px;
+}
+
+.timer-num {
+  font-size: 46px;
+  font-weight: bold;
+}
+
+.num-idle { color: #0f172a; }
+.num-active { color: #e11d48; }
+.num-em { color: #059669; }
+
+.timer-sub {
+  color: #64748b;
+  font-size: 13px;
+  margin-top: 4px;
+  text-align: center;
+}
+
+.dur-row {
+  width: 192px;
+  flex-direction: row;
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
+
+.dur-pill {
+  width: 60px;
+  height: 36px;
+  border-radius: 18px;
+  background-color: #ffffff;
+  border-width: 1px;
+  border-color: #cbd5e1;
+  justify-content: center;
+  align-items: center;
+}
+
+.dur-on {
+  background-color: #ffe4e6;
+  border-color: #fb7185;
+}
+
+.dur-txt {
+  color: #475569;
+  font-size: 15px;
+  font-weight: bold;
+}
+
+.dur-txt-on {
+  color: #be123c;
+  font-size: 15px;
+  font-weight: bold;
+}
+
+.card {
+  width: 192px;
+  border-radius: 22px;
+  background-color: #ffffff;
+  border-width: 1px;
+  border-color: #d4e2da;
+  padding: 14px 12px;
+  flex-direction: column;
+  margin-bottom: 10px;
+}
+
+.center-col {
+  align-items: center;
+}
+
+.guide-line {
+  color: #1e293b;
+  font-size: 15px;
+  margin-top: 4px;
+}
+
+.guide-sub {
+  color: #64748b;
+  font-size: 13px;
+  text-align: center;
+}
+
+.step-title {
+  color: #0f172a;
+  font-size: 20px;
+  font-weight: bold;
+  margin-top: 6px;
+  text-align: center;
+}
+
+.step-desc {
+  color: #475569;
+  font-size: 14px;
+  margin-top: 4px;
+  text-align: center;
+}
+
+.imu-pill {
+  border-radius: 14px;
+  background-color: #dcfce7;
+  padding: 5px 12px;
+}
+
+.imu-txt {
+  color: #047857;
+  font-size: 14px;
+  font-weight: bold;
+}
+
+.done-score {
+  color: #059669;
+  font-size: 28px;
+  font-weight: bold;
+  margin-top: 6px;
+}
+
+.btn-primary {
+  width: 192px;
+  height: 54px;
+  border-radius: 27px;
+  background-color: #e11d48;
+  justify-content: center;
+  align-items: center;
+}
+
+.btn-em {
+  width: 192px;
+  height: 52px;
+  border-radius: 26px;
+  background-color: #059669;
+  justify-content: center;
+  align-items: center;
+  margin-top: 6px;
+}
+
+.btn-water {
+  width: 192px;
+  height: 48px;
+  border-radius: 24px;
+  background-color: #0284c7;
+  justify-content: center;
+  align-items: center;
+}
+
+.btn-stop {
+  width: 192px;
+  height: 50px;
+  border-radius: 25px;
+  background-color: #ffffff;
+  border-width: 1px;
+  border-color: #fda4af;
+  justify-content: center;
+  align-items: center;
+}
+
+.btn-txt {
+  color: #ffffff;
+  font-size: 19px;
+  font-weight: bold;
+}
+
+.btn-stop-txt {
+  color: #be123c;
+  font-size: 17px;
+  font-weight: bold;
+}
+
+.bottom-dome {
+  width: 156px;
+  height: 42px;
+  border-radius: 21px;
+  background-color: #ffffff;
+  border-width: 1px;
+  border-color: #d4e2da;
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+  padding: 3px 4px;
+}
+
+.tab-pill {
+  width: 72px;
+  height: 34px;
+  border-radius: 17px;
+  justify-content: center;
+  align-items: center;
+}
+
+.tab-on { background-color: #e11d48; }
+.tab-on-em { background-color: #059669; }
+
+.tab-txt {
+  color: #475569;
+  font-size: 16px;
+  font-weight: bold;
+}
+
+.tab-txt-on {
+  color: #ffffff;
+  font-size: 16px;
+  font-weight: bold;
+}
+
+.mt4 { margin-top: 4px; }
+.mt6 { margin-top: 6px; }
+</style>

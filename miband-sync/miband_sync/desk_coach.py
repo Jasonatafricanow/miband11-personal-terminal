@@ -254,3 +254,135 @@ class DeskCoach:
             reason=reason,
             seated_min=seated_int,
         )
+
+    def mark_break_taken(self, *, now_ts: float | None = None) -> None:
+        """Reset sedentary timer when user completes a guided stand-up/stretch break."""
+        cur = float(time.time() if now_ts is None else now_ts)
+        self._state["sedentaryStartTs"] = None
+        self._state["lastBreakTs"] = round(cur, 1)
+        self._save_state()
+
+
+FOCUS_STATE_FILE = "focus_state.json"
+
+
+class FocusSessionStore:
+    """NAS-side Pomodoro & 2-min break state so wrist focus timers fire on time with screen OFF."""
+
+    def __init__(self, data_dir: Path) -> None:
+        self.data_dir = Path(data_dir)
+        self.path = self.data_dir / FOCUS_STATE_FILE
+        self._state = self._load()
+
+    def _load(self) -> dict[str, Any]:
+        if self.path.is_file():
+            try:
+                raw = json.loads(self.path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    return raw
+            except Exception:
+                pass
+        return {
+            "active": None,
+            "todayDate": "",
+            "todayPomodoros": 0,
+            "todayBreaks": 0,
+            "todayFocusMin": 0,
+        }
+
+    def _save(self) -> None:
+        _atomic_write_json(self.path, self._state)
+
+    def _roll_day(self, local_day: str) -> None:
+        if local_day and self._state.get("todayDate") != local_day:
+            self._state["todayDate"] = local_day
+            self._state["todayPomodoros"] = 0
+            self._state["todayBreaks"] = 0
+            self._state["todayFocusMin"] = 0
+
+    def start_pomodoro(
+        self,
+        minutes: int,
+        *,
+        title: str = "",
+        task_id: str = "",
+        now_ts: float | None = None,
+        local_day: str = "",
+    ) -> dict[str, Any]:
+        cur = float(time.time() if now_ts is None else now_ts)
+        self._roll_day(local_day)
+        mins = max(1, min(120, int(minutes)))
+        self._state["active"] = {
+            "mode": "focus",
+            "title": (title or "自由专注")[:40],
+            "taskId": str(task_id or "")[:64],
+            "totalMin": mins,
+            "startTs": round(cur, 1),
+            "endTs": round(cur + mins * 60.0, 1),
+            "notified": False,
+        }
+        self._save()
+        return self.snapshot(now_ts=cur)
+
+    def stop_pomodoro(self, *, now_ts: float | None = None) -> dict[str, Any]:
+        self._state["active"] = None
+        self._save()
+        return self.snapshot(now_ts=now_ts)
+
+    def record_break_done(
+        self,
+        *,
+        active_score: int = 0,
+        now_ts: float | None = None,
+        local_day: str = "",
+    ) -> dict[str, Any]:
+        cur = float(time.time() if now_ts is None else now_ts)
+        self._roll_day(local_day)
+        self._state["todayBreaks"] = int(self._state.get("todayBreaks") or 0) + 1
+        self._state["lastBreakScore"] = max(0, min(100, int(active_score)))
+        self._state["lastBreakTs"] = round(cur, 1)
+        self._save()
+        return self.snapshot(now_ts=cur)
+
+    def pop_due_alert(self, *, now_ts: float | None = None, local_day: str = "") -> DeskAlert | None:
+        """Check whether an active Pomodoro reached endTs; fires once and increments stats."""
+        cur = float(time.time() if now_ts is None else now_ts)
+        self._roll_day(local_day)
+        act = self._state.get("active")
+        if not isinstance(act, dict) or act.get("notified"):
+            return None
+        end_ts = float(act.get("endTs") or 0.0)
+        if cur < end_ts:
+            return None
+        mins = int(act.get("totalMin") or 25)
+        ttl = str(act.get("title") or "专注")
+        self._state["todayPomodoros"] = int(self._state.get("todayPomodoros") or 0) + 1
+        self._state["todayFocusMin"] = int(self._state.get("todayFocusMin") or 0) + mins
+        self._state["active"] = None
+        self._save()
+        return DeskAlert(
+            title=f"番茄完成 · {mins}分钟",
+            body=f"「{ttl[:16]}」已到点，起身做 2 分钟拉伸并喝口水",
+            app_name="专注起身",
+            reason="pomodoro_done",
+            seated_min=mins,
+        )
+
+    def snapshot(self, *, now_ts: float | None = None) -> dict[str, Any]:
+        cur = float(time.time() if now_ts is None else now_ts)
+        act = self._state.get("active")
+        active_out = None
+        if isinstance(act, dict):
+            rem = max(0, int(round(float(act.get("endTs") or 0.0) - cur)))
+            if rem > 0:
+                active_out = {
+                    **act,
+                    "remainSec": rem,
+                    "endTsMs": int(round(float(act.get("endTs") or 0.0) * 1000)),
+                }
+        return {
+            "active": active_out,
+            "todayPomodoros": int(self._state.get("todayPomodoros") or 0),
+            "todayBreaks": int(self._state.get("todayBreaks") or 0),
+            "todayFocusMin": int(self._state.get("todayFocusMin") or 0),
+        }

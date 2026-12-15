@@ -147,7 +147,8 @@ CMD_TYPE_RPK = 20
 CMD_TYPE_DATA_UPLOAD = 22
 
 NOTIF_SUBTYPE_SEND = 0
-NOTIF_SUBTYPE_SCREEN_ON = 1
+NOTIF_SUBTYPE_GET_SCREEN_ON = 6
+NOTIF_SUBTYPE_SCREEN_ON = 7
 
 AUTH_SUBTYPE_NONCE = 26
 AUTH_SUBTYPE_AUTH = 27
@@ -628,10 +629,8 @@ def encode_notification_push(
             pb_string(5, clean_body),
             pb_string(6, timestamp),
             pb_varint(7, int(notif_id) & 0x7FFFFFFF),
-            pb_bool(8, False),
-            pb_bool(11, False),
             pb_string(12, f"miband-{int(notif_id)}"),
-            pb_bool(13, False),
+            pb_bool(13, True),
         ]
     )
     n2 = pb_bytes(1, n3)

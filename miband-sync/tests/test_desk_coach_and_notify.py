@@ -183,3 +183,32 @@ def test_desk_coach_flow_protection_hydration_and_sleep_guard(tmp_path: Path) ->
     # 5. User stands/walks -> resets sedentary timer cleanly
     assert coach.evaluate({"state": "ACTIVE", "sedentary_minutes": 0}, now_ts=t0 + 900) is None
     assert coach.snapshot()["sedentaryStartTs"] is None
+
+
+def test_focus_pomodoro_due_alert_and_break_resets_desk_coach(tmp_path: Path) -> None:
+    from miband_sync.desk_coach import FocusSessionStore
+
+    t0 = 1_797_310_000.0
+    fstore = FocusSessionStore(tmp_path)
+    snap = fstore.start_pomodoro(25, title="写架构文档", task_id="task-1", now_ts=t0, local_day="2026-12-15")
+    assert snap["active"] is not None
+    assert snap["active"]["remainSec"] == 1500
+
+    # Before end -> not due
+    assert fstore.pop_due_alert(now_ts=t0 + 1400, local_day="2026-12-15") is None
+    # At end -> fires once, increments todayPomodoros & clears active
+    alert = fstore.pop_due_alert(now_ts=t0 + 1501, local_day="2026-12-15")
+    assert alert is not None
+    assert alert.reason == "pomodoro_done"
+    assert "25分钟" in alert.title
+    assert fstore.pop_due_alert(now_ts=t0 + 1505, local_day="2026-12-15") is None
+    assert fstore.snapshot(now_ts=t0 + 1505)["todayPomodoros"] == 1
+
+    # Completing 2-min break resets DeskCoach sedentary timer
+    coach = DeskCoach(tmp_path)
+    coach.evaluate({"state": "AWAKE_SEDENTARY", "sedentary_minutes": 40}, now_ts=t0)
+    assert coach.snapshot()["sedentaryStartTs"] is not None
+    coach.mark_break_taken(now_ts=t0 + 1600)
+    assert coach.snapshot()["sedentaryStartTs"] is None
+    fstore.record_break_done(active_score=82, now_ts=t0 + 1600, local_day="2026-12-15")
+    assert fstore.snapshot(now_ts=t0 + 1600)["todayBreaks"] == 1

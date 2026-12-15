@@ -1050,6 +1050,9 @@ class XiaomiBleV2Client:
     async def sync_calendar_events(self, events: list[BandCalendarEvent]) -> None:
         await self._send_command(encode_calendar_sync(events), encrypted=True)
 
+    async def set_notification_screen_on(self, enabled: bool = True) -> None:
+        await self._send_command(encode_notification_screen_on(enabled), encrypted=True)
+
     async def send_notification(
         self,
         title: str,

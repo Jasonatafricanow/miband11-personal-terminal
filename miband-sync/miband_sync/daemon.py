@@ -23,6 +23,7 @@ from .band_bridge import (
     resolve_sleep_cycle,
 )
 from .config import Config
+from .desk_coach import DeskCoach, FocusSessionStore
 from .football_bridge import build_football_summary, save_football_sprint_test
 from .raw_store import HealthRawStore
 from .workbench_bridge import (
@@ -443,6 +444,64 @@ async def handle_rpk_command(
         fb = await asyncio.to_thread(build_football_summary, store, config, action_result="已入库更新基线")
         if ref:
             await client.reply_rpk_json(ref, fb)
+        return result
+
+    if cmd_name in ("focus_state", "focus_start", "focus_stop", "focus_break_done"):
+        from datetime import datetime as _dt
+
+        local_day = _dt.now(config.tzinfo).strftime("%Y-%m-%d")
+        fstore = FocusSessionStore(config.data_dir)
+        action_res = ""
+        if cmd_name == "focus_start":
+            mins = int(msg.get("minutes") or 25)
+            fstore.start_pomodoro(
+                mins,
+                title=str(msg.get("title") or ""),
+                task_id=str(msg.get("taskId") or ""),
+                local_day=local_day,
+            )
+            action_res = f"已开启 {mins} 分钟番茄钟"
+            logger.info("Started wrist Pomodoro: %dm (%s)", mins, msg.get("title") or "自由专注")
+        elif cmd_name == "focus_stop":
+            fstore.stop_pomodoro()
+            action_res = "已结束番茄钟"
+            logger.info("Stopped wrist Pomodoro")
+        elif cmd_name == "focus_break_done":
+            score = int(msg.get("activeScore") or 0)
+            fstore.record_break_done(active_score=score, local_day=local_day)
+            DeskCoach(config.data_dir).mark_break_taken()
+            if msg.get("drankWater"):
+                summary_now = await asyncio.to_thread(build_health_fn, store, config)
+                cyc_key = str(((summary_now.get("cycle") or {}).get("key")) or "") or resolve_sleep_cycle(
+                    store, config, today_str=str((summary_now.get("diet") or {}).get("date") or "")
+                )["key"]
+                await asyncio.to_thread(record_water_drink, config.data_dir, cyc_key, delta=1)
+                action_res = "拉伸完成 + 喝水+1"
+            else:
+                action_res = "起身拉伸完成 · 久坐已清零"
+            logger.info("Completed 2-min guided break (score=%d, water=%s)", score, bool(msg.get("drankWater")))
+
+        wb_s = await asyncio.to_thread(build_wb_fn, config)
+        now_slot = wb_s.get("nowSlot") if isinstance(wb_s, dict) else None
+        bstate = await asyncio.to_thread(store.classify_band_activity_state, config.device_id)
+        summary_h = await asyncio.to_thread(build_health_fn, store, config)
+        wat = summary_h.get("water") if isinstance(summary_h, dict) else {}
+        f_snap = fstore.snapshot()
+        reply = {
+            "ok": True,
+            "kind": "focus_state",
+            "updatedAt": _dt.now(config.tzinfo).strftime("%H:%M"),
+            "nowId": str((now_slot or {}).get("id") or ""),
+            "nowTitle": str((now_slot or {}).get("title") or ""),
+            "seatedMin": int(bstate.get("sedentary_minutes") or 0),
+            "bandState": str(bstate.get("state") or "UNKNOWN"),
+            "waterRem": int((wat or {}).get("remaining") if (wat or {}).get("remaining") is not None else 8),
+            "waterCnt": int((wat or {}).get("count") or 0),
+            "actionResult": action_res,
+            **f_snap,
+        }
+        if ref:
+            await client.reply_rpk_json(ref, reply)
         return result
 
     if cmd_name == "wb_decision":

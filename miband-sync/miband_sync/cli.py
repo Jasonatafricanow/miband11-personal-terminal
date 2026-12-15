@@ -21,7 +21,7 @@ from .daemon import (
     handle_rpk_command,
     maybe_auto_push_once,
 )
-from .desk_coach import DeskCoach, load_pc_presence
+from .desk_coach import DeskCoach, FocusSessionStore, load_pc_presence
 from .football_web import run_football_web
 from .gb_importer import import_gadgetbridge_file
 from .miwear_ble import load_auth_key, redact_auth_key
@@ -133,7 +133,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_dm.add_argument(
         "--rpk-packages",
-        default="com.jason.healthband,com.jason.workbench,com.jason.football",
+        default="com.jason.healthband,com.jason.workbench,com.jason.football,com.jason.focus",
         help="Comma-separated Vela QuickApp package IDs to keep CONNECTED",
     )
 
@@ -415,6 +415,10 @@ def main(argv: list[str] | None = None) -> int:
                     for pkg in [p.strip() for p in args.rpk_packages.split(",") if p.strip()]:
                         if await client.sync_rpk_status(pkg, connected=True):
                             log.info("Notified band: %s companion status = CONNECTED", pkg)
+                    try:
+                        await client.set_notification_screen_on(True)
+                    except Exception:
+                        pass
                     log.info("Daemon online with %s (battery=%s%%)", mac, bat.level if bat else "?")
 
                     init_m = time.monotonic()
@@ -572,6 +576,24 @@ def main(argv: list[str] | None = None) -> int:
                                         )
                                 except Exception as exc:
                                     log.warning("DeskCoach check error: %s", exc)
+
+                        # 2d. Check due NAS-backed Focus Pomodoro completion every loop (<=2s precision, screen OFF)
+                        try:
+                            from datetime import datetime as _dt
+
+                            f_alert = FocusSessionStore(config.data_dir).pop_due_alert(
+                                local_day=_dt.now(config.tzinfo).strftime("%Y-%m-%d")
+                            )
+                            if f_alert is not None:
+                                await client.send_notification(
+                                    f_alert.title,
+                                    f_alert.body,
+                                    app_name=f_alert.app_name,
+                                    tz=config.tzinfo,
+                                )
+                                log.info("Focus Pomodoro due alert sent: %s | %s", f_alert.title, f_alert.body)
+                        except Exception as exc:
+                            log.warning("Focus Pomodoro check error: %s", exc)
 
                         # 3. Wait briefly for incoming RPK messages or disconnect
                         try:
