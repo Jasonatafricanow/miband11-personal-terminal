@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS activity_minutes (
     energy              INTEGER,
     raw_intensity       INTEGER,
     raw_kind            INTEGER,
+    is_worn             INTEGER,
     source              TEXT NOT NULL,
     updated_at          TEXT NOT NULL,
     PRIMARY KEY (device_id, ts_ms)
@@ -175,6 +176,7 @@ class ActivityMinuteRow:
     raw_intensity: int | None
     raw_kind: int | None
     source: str
+    is_worn: int | None = None
 
 
 @dataclass(frozen=True)
@@ -224,6 +226,9 @@ class HealthRawStore:
     def _init_db(self) -> None:
         with self._connect() as conn:
             conn.executescript(SCHEMA_SQL)
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(activity_minutes)").fetchall()}
+            if "is_worn" not in cols:
+                conn.execute("ALTER TABLE activity_minutes ADD COLUMN is_worn INTEGER")
 
     def upsert_sleep_sessions(self, rows: Iterable[SleepSessionRow]) -> int:
         now = utc_now_iso()
@@ -306,6 +311,7 @@ class HealthRawStore:
                 r.energy,
                 r.raw_intensity,
                 r.raw_kind,
+                r.is_worn,
                 r.source,
                 now,
             )
@@ -316,8 +322,8 @@ class HealthRawStore:
         sql = """
         INSERT INTO activity_minutes (
             device_id, ts_ms, local_date, steps, heart_rate, spo2, stress,
-            distance_cm, active_calories, energy, raw_intensity, raw_kind, source, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            distance_cm, active_calories, energy, raw_intensity, raw_kind, is_worn, source, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(device_id, ts_ms) DO UPDATE SET
             local_date      = excluded.local_date,
             steps           = COALESCE(excluded.steps, activity_minutes.steps),
@@ -329,6 +335,7 @@ class HealthRawStore:
             energy          = COALESCE(excluded.energy, activity_minutes.energy),
             raw_intensity   = COALESCE(excluded.raw_intensity, activity_minutes.raw_intensity),
             raw_kind        = COALESCE(excluded.raw_kind, activity_minutes.raw_kind),
+            is_worn         = COALESCE(excluded.is_worn, activity_minutes.is_worn),
             source          = excluded.source,
             updated_at      = excluded.updated_at
         """
@@ -726,6 +733,130 @@ class HealthRawStore:
                 return ep
         return None
 
+    def classify_band_activity_state(
+        self,
+        device_id: str,
+        *,
+        now_ms: int | None = None,
+        window_min: int = 30,
+        max_stale_min: int = 90,
+        min_samples: int = 3,
+    ) -> dict[str, Any]:
+        """Classify current wrist state into SLEEP / OFF_WRIST / AWAKE_SEDENTARY / ACTIVE / UNKNOWN.
+
+        Uses Mi Band 11 hardware DailyDetails v4 signals (`is_worn`, `raw_kind`, `raw_intensity`)
+        fused with minute-level `heart_rate`, `active_calories`, and `steps`.
+        """
+        cur_ms = int(datetime.now(timezone.utc).timestamp() * 1000) if now_ms is None else int(now_ms)
+        stale_cutoff = cur_ms - int(max_stale_min) * 60_000
+        lookback_cutoff = cur_ms - 180 * 60_000
+        win_cutoff = cur_ms - int(window_min) * 60_000
+
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT ts_ms, steps, heart_rate, active_calories, raw_intensity, raw_kind, is_worn
+                FROM activity_minutes
+                WHERE device_id = ? AND ts_ms >= ? AND ts_ms <= ?
+                ORDER BY ts_ms ASC
+                """,
+                (device_id, lookback_cutoff, cur_ms + 300_000),
+            ).fetchall()
+            rhr_row = conn.execute(
+                """
+                SELECT hr_resting FROM daily_summaries
+                WHERE device_id = ? AND hr_resting IS NOT NULL AND hr_resting > 35
+                ORDER BY day_date DESC LIMIT 1
+                """,
+                (device_id,),
+            ).fetchone()
+
+        rhr = int(rhr_row["hr_resting"]) if rhr_row else 66
+        sleep_hr_thresh = min(max(rhr - 2, 58), 68)
+
+        def _classify_slice(grp: list[sqlite3.Row]) -> tuple[str, dict[str, Any]]:
+            n = len(grp)
+            steps_sum = sum(int(r["steps"] or 0) for r in grp)
+            kcal_sum = sum(int(r["active_calories"] or 0) for r in grp)
+            hrs = [int(r["heart_rate"]) for r in grp if r["heart_rate"] and int(r["heart_rate"]) > 0]
+            hr_cov = len(hrs) / n if n else 0.0
+            hr_mean = (sum(hrs) / len(hrs)) if hrs else 0.0
+            worn_vals = [int(r["is_worn"]) for r in grp if r["is_worn"] is not None]
+            worn_ratio = (sum(worn_vals) / len(worn_vals)) if worn_vals else None
+            kinds = [int(r["raw_kind"]) for r in grp if r["raw_kind"] is not None]
+            sleep_kind_ratio = (sum(1 for k in kinds if k == 7) / len(kinds)) if kinds else None
+            awake_kind_ratio = (sum(1 for k in kinds if k == 1) / len(kinds)) if kinds else None
+            active_kind_ratio = (sum(1 for k in kinds if k in (2, 3)) / len(kinds)) if kinds else None
+            ints = [int(r["raw_intensity"]) for r in grp if r["raw_intensity"] is not None]
+            motion_ratio = (sum(1 for v in ints if v >= 1) / len(ints)) if ints else None
+
+            metrics = {
+                "samples": n,
+                "steps": steps_sum,
+                "kcal": kcal_sum,
+                "hr_mean": round(hr_mean, 1),
+                "hr_cov": round(hr_cov, 2),
+                "rhr_ref": sleep_hr_thresh,
+                "worn_ratio": round(worn_ratio, 2) if worn_ratio is not None else None,
+                "sleep_kind_ratio": round(sleep_kind_ratio, 2) if sleep_kind_ratio is not None else None,
+                "awake_kind_ratio": round(awake_kind_ratio, 2) if awake_kind_ratio is not None else None,
+                "motion_ratio": round(motion_ratio, 2) if motion_ratio is not None else None,
+            }
+
+            if steps_sum == 0 and hr_cov < 0.45:
+                return "OFF_WRIST", metrics
+            if steps_sum >= 25 or (active_kind_ratio is not None and active_kind_ratio >= 0.2):
+                return "ACTIVE", metrics
+
+            strong_awake = (
+                kcal_sum >= 3
+                or (motion_ratio is not None and motion_ratio >= 0.14)
+                or (hr_mean > sleep_hr_thresh)
+                or (awake_kind_ratio is not None and awake_kind_ratio >= 0.55 and hr_mean >= sleep_hr_thresh - 2)
+            )
+            if not strong_awake and kcal_sum <= 2 and (hr_mean == 0 or hr_mean <= sleep_hr_thresh):
+                if sleep_kind_ratio is None or sleep_kind_ratio >= 0.35 or hr_mean <= sleep_hr_thresh - 4:
+                    return "SLEEP", metrics
+            return "AWAKE_SEDENTARY", metrics
+
+        if not rows:
+            return {"state": "UNKNOWN", "sedentary_minutes": 0, "samples": 0}
+        latest_ts = int(rows[-1]["ts_ms"])
+        if latest_ts < stale_cutoff:
+            return {"state": "UNKNOWN", "sedentary_minutes": 0, "samples": 0, "stale_min": round((cur_ms - latest_ts) / 60_000, 1)}
+
+        recent = [r for r in rows if int(r["ts_ms"]) >= win_cutoff]
+        if len(recent) < int(min_samples):
+            anchor_cut = latest_ts - int(window_min) * 60_000
+            recent = [r for r in rows if int(r["ts_ms"]) >= anchor_cut]
+        if len(recent) < int(min_samples):
+            return {"state": "UNKNOWN", "sedentary_minutes": 0, "samples": len(recent)}
+
+        state, metrics = _classify_slice(recent)
+
+        sedentary_minutes = 0
+        if state == "AWAKE_SEDENTARY":
+            buckets: dict[int, list[sqlite3.Row]] = {}
+            for r in rows:
+                b = int(r["ts_ms"]) // (15 * 60_000)
+                buckets.setdefault(b, []).append(r)
+            for b in sorted(buckets.keys(), reverse=True):
+                grp = buckets[b]
+                if len(grp) < 3:
+                    continue
+                b_steps = sum(int(r["steps"] or 0) for r in grp)
+                b_state, _ = _classify_slice(grp)
+                if b_steps >= 20 or b_state in ("ACTIVE", "SLEEP", "OFF_WRIST"):
+                    break
+                sedentary_minutes += max(len(grp), 15) if len(grp) >= 10 else len(grp)
+
+        return {
+            "state": state,
+            "sedentary_minutes": sedentary_minutes,
+            "latest_ts_ms": latest_ts,
+            **metrics,
+        }
+
     def is_band_recently_idle(
         self,
         device_id: str,
@@ -735,30 +866,12 @@ class HealthRawStore:
         max_stale_min: int = 90,
         min_samples: int = 3,
     ) -> bool:
-        """Return True when recent band activity shows zero steps (sleep or off-wrist).
-
-        Requires fresh activity samples within `max_stale_min` so an empty DB or long
-        disconnect never falsely triggers idle sleep-saving mode.
-        """
-        cur_ms = int(datetime.now(timezone.utc).timestamp() * 1000) if now_ms is None else int(now_ms)
-        stale_cutoff = cur_ms - int(max_stale_min) * 60_000
-        win_cutoff = cur_ms - int(window_min) * 60_000
-        with self._connect() as conn:
-            row = conn.execute(
-                """
-                SELECT
-                    COUNT(*) AS cnt,
-                    COALESCE(SUM(COALESCE(steps, 0)), 0) AS steps_sum,
-                    MAX(ts_ms) AS max_ts
-                FROM activity_minutes
-                WHERE device_id = ? AND ts_ms >= ? AND ts_ms <= ?
-                """,
-                (device_id, win_cutoff, cur_ms + 300_000),
-            ).fetchone()
-            if not row or row["max_ts"] is None:
-                return False
-            if int(row["max_ts"]) < stale_cutoff:
-                return False
-            if int(row["cnt"] or 0) < int(min_samples):
-                return False
-            return int(row["steps_sum"] or 0) == 0
+        """Return True ONLY when band is truly sleeping or off-wrist (NOT awake at a desk)."""
+        info = self.classify_band_activity_state(
+            device_id,
+            now_ms=now_ms,
+            window_min=window_min,
+            max_stale_min=max_stale_min,
+            min_samples=min_samples,
+        )
+        return info.get("state") in ("SLEEP", "OFF_WRIST")

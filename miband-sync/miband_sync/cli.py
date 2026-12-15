@@ -21,6 +21,7 @@ from .daemon import (
     handle_rpk_command,
     maybe_auto_push_once,
 )
+from .desk_coach import DeskCoach, load_pc_presence
 from .football_web import run_football_web
 from .gb_importer import import_gadgetbridge_file
 from .miwear_ble import load_auth_key, redact_auth_key
@@ -29,7 +30,7 @@ from .server import IngestPipeline, run_server
 from .webhook_pusher import push_days_to_nutrition
 from .watchface_builder import build_dashboard_watchface
 from .workbench_bridge import build_workbench_summary
-from .xiaomi_health import commit_parsed_files, parse_activity_file
+from .xiaomi_health import ActivityFileId, commit_parsed_files, parse_activity_file
 from .xiaomi_v2 import XiaomiBleV2Client, build_health_calendar_events
 
 
@@ -120,6 +121,17 @@ def main(argv: list[str] | None = None) -> int:
         help="Seconds between idle watchface queue sweeps per QuickApp (default 2700; 0 disables)",
     )
     p_dm.add_argument(
+        "--no-desk-coach",
+        action="store_true",
+        help="Disable sedentary/hydration/flow native wrist notifications",
+    )
+    p_dm.add_argument(
+        "--sedentary-min",
+        type=int,
+        default=55,
+        help="Continuous awake sedentary minutes before native wrist stand-up reminder (default 55)",
+    )
+    p_dm.add_argument(
         "--rpk-packages",
         default="com.jason.healthband,com.jason.workbench,com.jason.football",
         help="Comma-separated Vela QuickApp package IDs to keep CONNECTED",
@@ -146,6 +158,16 @@ def main(argv: list[str] | None = None) -> int:
     p_wfb.add_argument("--name", default="个人中枢", help="Watchface display name")
     p_wfb.add_argument("--install", action="store_true", help="Also OTA-install directly onto Mi Band 11")
     p_wfb.add_argument("--activate", action="store_true", help="Also activate after install")
+
+    p_ntf = sub.add_parser("notify", help="Push a native MiWear notification + vibration directly to Mi Band 11")
+    p_ntf.add_argument("--title", required=True, help="Notification title (max 32 chars)")
+    p_ntf.add_argument("--body", default="", help="Notification body (max 240 chars)")
+    p_ntf.add_argument("--app-name", default="个人中枢", help="App display name")
+    p_ntf.add_argument("--mac", default="", help="Override MIBAND_BLE_MAC")
+    p_ntf.add_argument("--timeout", type=float, default=15.0, help="Connect timeout seconds")
+
+    sub.add_parser("backfill-raw", help="Re-parse all archived raw_bin/*.bin files into health_raw.db (upgrades v4 g2/g6 fields)")
+    sub.add_parser("desk-status", help="Show current 4-state wrist classifier, PC presence, and Desk Coach state")
 
     args = parser.parse_args(argv)
     config = Config.from_env(Path(args.data_dir) if args.data_dir else None)
@@ -357,6 +379,11 @@ def main(argv: list[str] | None = None) -> int:
             backoff = 5
             last_cal_hash = ""
             auto_push_enabled = not args.no_auto_push_rpk
+            desk_coach_enabled = not args.no_desk_coach
+            desk_coach = DeskCoach(
+                config.data_dir,
+                sedentary_min=int(args.sedentary_min),
+            )
             coordinator = AutoPushCoordinator(
                 AutoPushStateStore(config.data_dir / "auto_push_state.json"),
                 cooldown_sec=float(args.auto_push_cooldown),
@@ -449,12 +476,16 @@ def main(argv: list[str] | None = None) -> int:
                                         counts["activity_minutes"],
                                         ps.pushed_ok,
                                     )
-                                new_idle = await asyncio.to_thread(store.is_band_recently_idle, config.device_id)
+                                bstate_info = await asyncio.to_thread(
+                                    store.classify_band_activity_state, config.device_id
+                                )
+                                new_idle = bstate_info.get("state") in ("SLEEP", "OFF_WRIST")
                                 if new_idle != band_idle:
                                     band_idle = new_idle
                                     log.info(
-                                        "Band activity state -> %s (queue_sweep %s, health_interval=%ds)",
-                                        "IDLE/SLEEP" if band_idle else "ACTIVE",
+                                        "Band activity state -> %s (%s: queue_sweep %s, health_interval=%ds)",
+                                        bstate_info.get("state"),
+                                        "IDLE/SLEEP" if band_idle else "ACTIVE/AWAKE",
                                         "paused" if band_idle else "active",
                                         max(args.health_interval, 2700) if band_idle else args.health_interval,
                                     )
@@ -509,6 +540,38 @@ def main(argv: list[str] | None = None) -> int:
                                 follow_up_push = more_pending
                             except Exception as exc:
                                 log.warning("Auto-push check error: %s", exc)
+
+                            # 2c. Desk Coach: 4-state wrist + PC heartbeat + WorkBench/Water native alert
+                            if desk_coach_enabled:
+                                try:
+                                    from datetime import datetime as _dt
+
+                                    binfo = await asyncio.to_thread(
+                                        store.classify_band_activity_state, config.device_id
+                                    )
+                                    wb_snap = await asyncio.to_thread(build_workbench_summary, config)
+                                    local_day = _dt.now(config.tzinfo).strftime("%Y-%m-%d")
+                                    alert = desk_coach.evaluate(
+                                        binfo,
+                                        wb_summary=wb_snap if wb_snap.get("ok") else None,
+                                        local_day=local_day,
+                                    )
+                                    if alert is not None:
+                                        await client.send_notification(
+                                            alert.title,
+                                            alert.body,
+                                            app_name=alert.app_name,
+                                            tz=config.tzinfo,
+                                        )
+                                        log.info(
+                                            "DeskCoach alert fired (%s, seated=%dm): %s | %s",
+                                            alert.reason,
+                                            alert.seated_min,
+                                            alert.title,
+                                            alert.body,
+                                        )
+                                except Exception as exc:
+                                    log.warning("DeskCoach check error: %s", exc)
 
                         # 3. Wait briefly for incoming RPK messages or disconnect
                         try:
@@ -639,6 +702,78 @@ def main(argv: list[str] | None = None) -> int:
 
             res["install"] = asyncio.run(_run_inst())
         print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "notify":
+        mac = (args.mac or config.ble_mac).strip()
+        if not mac:
+            print(json.dumps({"ok": False, "error": "MIBAND_BLE_MAC is required"}, ensure_ascii=False), file=sys.stderr)
+            return 1
+        key = load_auth_key(config.ble_authkey_hex, config.ble_authkey_file)
+
+        async def _run_notify() -> dict:
+            client = XiaomiBleV2Client(mac, key, adapter=config.ble_adapter, transport="spp")
+            try:
+                await client.connect_and_authenticate(timeout=args.timeout)
+                nid = await client.send_notification(
+                    args.title,
+                    args.body,
+                    app_name=args.app_name,
+                    tz=config.tzinfo,
+                )
+                await asyncio.sleep(0.5)
+                return {"ok": True, "notifId": nid, "title": args.title, "body": args.body}
+            finally:
+                await client.disconnect()
+
+        try:
+            out = asyncio.run(_run_notify())
+        except Exception as exc:
+            print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False, indent=2), file=sys.stderr)
+            return 1
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "backfill-raw":
+        raw_dir = config.data_dir / "raw_bin"
+        parsed = []
+        if raw_dir.is_dir():
+            for fp in sorted(raw_dir.glob("*.bin")):
+                data = fp.read_bytes()
+                if len(data) < 12:
+                    continue
+                fid = ActivityFileId.from_bytes(data[:7])
+                if not fid.is_valid:
+                    continue
+                parsed.append(
+                    parse_activity_file(
+                        fid,
+                        data,
+                        device_id=config.device_id,
+                        tz=config.tzinfo,
+                        source="nas_ble",
+                    )
+                )
+        counts = commit_parsed_files(store, parsed, source="nas_ble")
+        print(json.dumps({"ok": True, "backfilled": counts}, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "desk-status":
+        bstate = store.classify_band_activity_state(config.device_id)
+        pc = load_pc_presence(config.data_dir)
+        coach = DeskCoach(config.data_dir)
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "bandState": bstate,
+                    "pcPresence": pc,
+                    "coachState": coach.snapshot(),
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
         return 0
 
     return 2

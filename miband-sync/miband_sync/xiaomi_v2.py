@@ -97,6 +97,8 @@ from .xiaomi_proto import (
     encode_health_fetch_past,
     encode_health_fetch_today,
     encode_health_request_file,
+    encode_notification_push,
+    encode_notification_screen_on,
     encode_rpk_install,
     encode_rpk_launch,
     encode_rpk_list_request,
@@ -754,6 +756,7 @@ class XiaomiBleV2Client:
         self._last_launched_rpk: RpkAppRef | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._tx_lock = asyncio.Lock()
+        self._notif_seq: int = int(time.time()) & 0xFFFF
 
     @property
     def disconnected_event(self) -> asyncio.Event:
@@ -1046,6 +1049,36 @@ class XiaomiBleV2Client:
 
     async def sync_calendar_events(self, events: list[BandCalendarEvent]) -> None:
         await self._send_command(encode_calendar_sync(events), encrypted=True)
+
+    async def send_notification(
+        self,
+        title: str,
+        body: str,
+        *,
+        app_name: str = "个人中枢",
+        package: str = "nodomain.freeyourgadget.gadgetbridge",
+        notif_id: int | None = None,
+        tz: Any = None,
+    ) -> int:
+        """Push a native MiWear notification + vibration directly to the band."""
+        if notif_id is None:
+            self._notif_seq = (self._notif_seq + 1) & 0x7FFFFFFF
+            nid = self._notif_seq
+        else:
+            nid = int(notif_id) & 0x7FFFFFFF
+        now_dt = datetime.now(tz) if tz is not None else datetime.now()
+        ts_str = now_dt.strftime("%Y%m%dT%H%M%S")
+        cmd = encode_notification_push(
+            title,
+            body,
+            app_name=app_name,
+            package=package,
+            notif_id=nid,
+            timestamp=ts_str,
+        )
+        await self._send_command(cmd, encrypted=True)
+        logger.info("Sent native wrist notification #%d [%s] %s", nid, app_name, title)
+        return nid
 
     async def send_rpk_json(
         self,

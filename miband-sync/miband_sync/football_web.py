@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from .config import Config
+from .desk_coach import DeskCoach, load_pc_presence, save_pc_presence
 from .football_bridge import build_football_dashboard_data, get_football_store
 from .football_store import analyze_gpx_bytes, build_quick_match_from_band_hr, generate_demo_gpx_bytes
 from .raw_store import HealthRawStore
@@ -1098,6 +1100,20 @@ def make_football_handler(config: Config, store: HealthRawStore):
             if path == "/api/data":
                 self._send_json(200, build_football_dashboard_data(store, config))
                 return
+            if path == "/api/desk-status":
+                bstate = store.classify_band_activity_state(config.device_id)
+                pc = load_pc_presence(config.data_dir)
+                coach = DeskCoach(config.data_dir)
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "bandState": bstate,
+                        "pcPresence": pc,
+                        "coachState": coach.snapshot(),
+                    },
+                )
+                return
             self._send_json(404, {"ok": False, "error": "not found"})
 
         def do_POST(self) -> None:
@@ -1119,6 +1135,16 @@ def make_football_handler(config: Config, store: HealthRawStore):
                     return
 
                 body = json.loads(raw.decode("utf-8"))
+                if path == "/api/pc-presence":
+                    expected_tok = os.environ.get("MIBAND_PRESENCE_TOKEN", "").strip()
+                    got_tok = (self.headers.get("X-Presence-Token") or self.headers.get("X-API-Token") or "").strip()
+                    if expected_tok and got_tok != expected_tok:
+                        self._send_json(401, {"ok": False, "error": "unauthorized"})
+                        return
+                    saved_pc = save_pc_presence(config.data_dir, body)
+                    self._send_json(200, {"ok": True, "pcPresence": saved_pc})
+                    return
+
                 if path == "/api/quick-match":
                     rec = build_quick_match_from_band_hr(
                         store,

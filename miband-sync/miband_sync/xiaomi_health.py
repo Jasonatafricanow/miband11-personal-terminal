@@ -278,8 +278,16 @@ def parse_sleep_details(
             data_len = (data[hdr_pos + 11] << 8) | data[hdr_pos + 12]
             payload_pos = hdr_pos + 13
 
-            # Reject false magic matches inside inline HR/SpO2 arrays
-            if hdr_len > 16 or ts_val < 1_000_000_000 or ts_val > 4_102_444_800 or payload_pos + data_len > end_limit:
+            # Reject false magic matches inside inline HR/SpO2 arrays.
+            # Real Mi Band 11 SleepDetails v6 packets carry hdr_len=17 (4B magic + 13B header),
+            # while legacy/synthetic packets use hdr_len=4..16; telemetry packets use nanosecond
+            # timestamps (~1e18) and empty type-17 packets may carry ts=0.
+            ts_ok = (
+                (1_000_000_000 <= ts_val <= 4_102_444_800)
+                or (1_000_000_000_000_000_000 <= ts_val <= 4_102_444_800_000_000_000)
+                or (ts_val == 0 and data_len == 0)
+            )
+            if hdr_len > 32 or not ts_ok or payload_pos + data_len > end_limit:
                 pos = m_idx + 4
                 continue
 
@@ -332,7 +340,7 @@ def parse_sleep_details(
                     # Prefer staged summaries over unstaged/zero-stage packets, then larger duration
                     if prev is None or (cand_staged, sleep_dur) >= (prev_staged, prev.total_min or 0):
                         summaries_by_start[start_ms] = cand
-            elif pkt_type == 17 and len(pkt_data) >= 2:
+            elif pkt_type == 17 and len(pkt_data) >= 2 and 1_000_000_000 <= ts_val <= 4_102_444_800:
                 # Sleep stages (BIG ENDIAN uint16 pairs); keep latest non-empty stage packet
                 parsed_stages: list[SleepStageRow] = []
                 cur_ms = ts_val * 1000
@@ -621,6 +629,9 @@ def parse_daily_details(
         energy = None
         spo2 = None
         stress = None
+        raw_kind = None
+        raw_intensity = None
+        is_worn = None
         extra_entry = 0
 
         if reader.next_group(16):
@@ -633,7 +644,8 @@ def parse_daily_details(
             if reader.is_valid(1):
                 active_cal = reader.get(2, 6)
 
-        reader.next_group(8)
+        if reader.next_group(8):
+            raw_kind = (reader.current_val >> 5) & 0x07
 
         if reader.next_group(16):
             if reader.is_valid(0):
@@ -648,7 +660,10 @@ def parse_daily_details(
             if reader.is_valid(0):
                 energy = reader.get(0, 8)
 
-        reader.next_group(16)
+        if reader.next_group(16):
+            g6 = reader.current_val
+            raw_intensity = (g6 >> 10) & 0x3F
+            is_worn = 1 if (g6 & 0x3FF) > 0 else 0
 
         if version >= 3:
             if reader.next_group(8):
@@ -680,8 +695,9 @@ def parse_daily_details(
                 distance_cm=dist_cm,
                 active_calories=active_cal,
                 energy=energy,
-                raw_intensity=None,
-                raw_kind=None,
+                raw_intensity=raw_intensity,
+                raw_kind=raw_kind,
+                is_worn=is_worn,
                 source=source,
             )
         )

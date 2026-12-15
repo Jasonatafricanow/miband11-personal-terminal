@@ -140,10 +140,14 @@ def _first_str(fmap: dict[int, list[tuple[int, Any]]], fnum: int) -> str | None:
 CMD_TYPE_AUTH = 1
 CMD_TYPE_SYSTEM = 2
 CMD_TYPE_WATCHFACE = 4
+CMD_TYPE_NOTIFICATION = 7
 CMD_TYPE_HEALTH = 8
 CMD_TYPE_CALENDAR = 12
 CMD_TYPE_RPK = 20
 CMD_TYPE_DATA_UPLOAD = 22
+
+NOTIF_SUBTYPE_SEND = 0
+NOTIF_SUBTYPE_SCREEN_ON = 1
 
 AUTH_SUBTYPE_NONCE = 26
 AUTH_SUBTYPE_AUTH = 27
@@ -188,6 +192,7 @@ def encode_command(
     auth: bytes | None = None,
     system: bytes | None = None,
     watchface: bytes | None = None,
+    notification: bytes | None = None,
     health: bytes | None = None,
     calendar: bytes | None = None,
     rpk: bytes | None = None,
@@ -202,6 +207,8 @@ def encode_command(
         parts.append(pb_bytes(4, system))
     if watchface is not None:
         parts.append(pb_bytes(6, watchface))
+    if notification is not None:
+        parts.append(pb_bytes(9, notification))
     if health is not None:
         parts.append(pb_bytes(10, health))
     if calendar is not None:
@@ -231,6 +238,10 @@ class DecodedCommand:
     @property
     def watchface_bytes(self) -> bytes | None:
         return _first_bytes(self.raw_fields, 6)
+
+    @property
+    def notification_bytes(self) -> bytes | None:
+        return _first_bytes(self.raw_fields, 9)
 
     @property
     def health_bytes(self) -> bytes | None:
@@ -286,7 +297,7 @@ def decode_auth_device_verify(auth_bytes: bytes) -> tuple[bytes, bytes] | None:
 
 
 def encode_companion_device(
-    phone_name: str = "NAS-MiBandSync",
+    phone_name: str = "NAS-trim012b",
     phone_api_level: float = 34.0,
     region: str = "CN",
 ) -> bytes:
@@ -592,3 +603,42 @@ def encode_watchface_set(wf_id: str) -> bytes:
 
 def decode_watchface_install_status(wf_bytes: bytes) -> int | None:
     return _first_varint(fields_dict(wf_bytes), 5)
+
+
+# ---- Native Notifications (Notification / Notification2 / Notification3, type=7) ----
+
+def encode_notification_push(
+    title: str,
+    body: str,
+    *,
+    app_name: str = "个人中枢",
+    package: str = "nodomain.freeyourgadget.gadgetbridge",
+    notif_id: int = 1,
+    timestamp: str = "",
+) -> bytes:
+    """Encode a native MiWear wrist notification + haptic alert (type=7, subtype=0)."""
+    clean_title = (title or app_name)[:32]
+    clean_body = (body or "")[:240]
+    n3 = b"".join(
+        [
+            pb_string(1, package or "nodomain.freeyourgadget.gadgetbridge"),
+            pb_string(2, app_name or "个人中枢"),
+            pb_string(3, clean_title),
+            pb_string(4, ""),
+            pb_string(5, clean_body),
+            pb_string(6, timestamp),
+            pb_varint(7, int(notif_id) & 0x7FFFFFFF),
+            pb_bool(8, False),
+            pb_bool(11, False),
+            pb_string(12, f"miband-{int(notif_id)}"),
+            pb_bool(13, False),
+        ]
+    )
+    n2 = pb_bytes(1, n3)
+    notif = pb_bytes(3, n2)
+    return encode_command(CMD_TYPE_NOTIFICATION, NOTIF_SUBTYPE_SEND, notification=notif)
+
+
+def encode_notification_screen_on(enabled: bool = True) -> bytes:
+    notif = pb_bool(7, enabled)
+    return encode_command(CMD_TYPE_NOTIFICATION, NOTIF_SUBTYPE_SCREEN_ON, notification=notif)
