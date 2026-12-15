@@ -18,6 +18,7 @@ from typing import Any, Callable
 
 from .band_bridge import (
     build_band_summary,
+    compact_summary_for_rpk,
     forward_band_dose_action,
     record_water_drink,
     resolve_sleep_cycle,
@@ -390,7 +391,7 @@ async def handle_rpk_command(
             coordinator.mark_synced(HEALTH_PKG, content_hash(summary))
         coordinator.note_sync_activity(HEALTH_PKG, now_m)
         if ref:
-            await client.reply_rpk_json(ref, summary)
+            await client.reply_rpk_json(ref, compact_summary_for_rpk(summary))
         if sync_calendar:
             events = build_health_calendar_events(summary, config.tzinfo)
             await client.sync_calendar_events(events)
@@ -446,7 +447,7 @@ async def handle_rpk_command(
                 coordinator.mark_synced(HEALTH_PKG, content_hash(summary))
             coordinator.note_sync_activity(HEALTH_PKG, now_m)
         if ref:
-            await client.reply_rpk_json(ref, summary)
+            await client.reply_rpk_json(ref, compact_summary_for_rpk(summary))
         return result
 
     if cmd_name == "get_summary":
@@ -459,7 +460,7 @@ async def handle_rpk_command(
             result["auto_closed"] = True
             logger.info("Replying get_summary with autoClose=True")
         if ref:
-            await client.reply_rpk_json(ref, summary)
+            await client.reply_rpk_json(ref, compact_summary_for_rpk(summary))
         return result
 
     if cmd_name == "wb_today":

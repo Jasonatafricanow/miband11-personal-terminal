@@ -130,3 +130,13 @@ def test_cross_midnight_biological_day_keeps_all_meals_and_last_meal_ago(tmp_pat
     assert diet["lastMealTs"] == int(datetime(2026, 12, 15, 19, 50, 2, tzinfo=timezone.utc).timestamp())
     assert diet["lastMealAgo"] == "1时14分前"
     assert diet["lastMealSlot"] == "加餐"
+
+    # Compact RPK wire payload must stay strictly under Band 11's 2KB interconnect limit
+    import json
+
+    compact = band_bridge.compact_summary_for_rpk(res, max_bytes=1750)
+    wire = json.dumps(compact, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    assert len(wire) <= 1750
+    assert len(compact["diet"]["meals"]) == 4
+    assert compact["diet"]["intakeKcal"] == 1245
+    assert compact["diet"]["lastMealTs"] == diet["lastMealTs"]
