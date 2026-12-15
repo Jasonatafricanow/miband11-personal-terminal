@@ -134,7 +134,7 @@ def render_wf_home(alert_mode: bool = False, high_stress: bool = False) -> Image
     draw_text_top_mid(im, W / 2 - 44, 34, "14", 52, "#0F172A", bold=True)
     draw_text_top_mid(im, W / 2, 30, ":", 48, "#0284C7", bold=True)
     draw_text_top_mid(im, W / 2 + 44, 34, "51", 52, "#1D4ED8", bold=True)
-    draw_text_top_mid(im, W / 2, 108, "98% · 心64 · 4820步", 14, "#334155", bold=False)
+    draw_text_top_mid(im, W / 2, 108, "98% · 心64 · 氧98 · 4.8k", 13, "#334155", bold=False)
 
     # Module 1: Health porcelain card (x=8, y=144, w=196, h=164)
     ox, oy = 8, 144
@@ -642,8 +642,8 @@ def compose_gallery(
 
 def main() -> None:
     compose_gallery(
-        title="个人中枢 v4.9 · 晨雾瓷白交互表盘",
-        subtitle="Xiaomi Smart Band 11 (212×520) · Lua + LVGL · 25s 脏检查省电 · 底弧轻量 HRV 压力感知",
+        title="个人中枢 v4.10 · 晨雾瓷白交互表盘",
+        subtitle="Xiaomi Smart Band 11 (212×520) · Lua + LVGL · 首页心率/血氧同显 · 底弧轻量 HRV 压力感知",
         items=[
             (render_wf_home(alert_mode=False, high_stress=False), "主表盘 · 静谧 NOW 态", "待我清零 NOW 置顶 · 底弧松弛压42"),
             (render_wf_home(alert_mode=True, high_stress=True), "主表盘 · 待我红警 + 高压", "待拍板红警 · 底弧轻提示需呼吸放松"),

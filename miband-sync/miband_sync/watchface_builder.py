@@ -714,9 +714,9 @@ local lbl_mm = add_label(view_home, "--", "#1D4ED8", 58, {
     align = { type = lvgl.ALIGN.TOP_MID, x_ofs = 44, y_ofs = 38 },
 }, true)
 
--- Live vitals inside frosted porcelain capsule (y=106..134)
-local lbl_vitals = add_label(view_home, "--% · 心-- · 0步", "#334155", 16, {
-    align = { type = lvgl.ALIGN.TOP_MID, x_ofs = 0, y_ofs = 110 },
+-- Live vitals inside frosted porcelain capsule (y=106..134): Bat · HR · SpO2 · Steps
+local lbl_vitals = add_label(view_home, "--% · 心-- · 氧-- · 0", "#334155", 14, {
+    align = { type = lvgl.ALIGN.TOP_MID, x_ofs = 0, y_ofs = 111 },
 }, false)
 
 -- ----- MODULE 1: HEALTH PORCELAIN COMPLICATION (x=8, y=144, w=196, h=164) -----
@@ -2293,7 +2293,9 @@ local function draw_clock(force)
                 MUI.clk_date = date_s
                 lbl_date:set({ text = date_s })
             end
-            local vit_s = string.format("%d%% · 心%d · %d步", st.bat, st.hr, st.steps)
+            local spo2_s = (st.spo2 and st.spo2 > 0) and tostring(st.spo2) or "--"
+            local stp_s = (st.steps >= 1000) and string.format("%.1fk", st.steps / 1000) or tostring(st.steps)
+            local vit_s = string.format("%d%% · 心%d · 氧%s · %s", st.bat, st.hr, spo2_s, stp_s)
             if force or MUI.clk_vit ~= vit_s then
                 MUI.clk_vit = vit_s
                 lbl_vitals:set({ text = vit_s })
