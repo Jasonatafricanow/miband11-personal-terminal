@@ -91,7 +91,7 @@
           </div>
           <text class="step-title">{{ breakStepTitle }}</text>
           <text class="timer-num num-em">{{ breakTimeStr }}</text>
-          <text class="step-desc">{{ breakStepIdx === 2 ? (step3WalkSteps >= 8 ? ('第3步已走 ' + step3WalkSteps + ' 步 · 步态确认✓') : (step3WalkSteps > 0 ? ('第3步已走 ' + step3WalkSteps + ' 步 · 继续走') : '尚未检测到迈步 · 离座走几步')) : breakStepDesc }}</text>
+          <text class="step-desc">{{ breakStepIdx === 2 ? (step3WalkSteps >= 6 ? ('第3步已走 ' + step3WalkSteps + ' 步 · 步态确认✓') : (step3WalkSteps > 0 ? ('第3步已走 ' + step3WalkSteps + ' 步 · 继续走') : '尚未检测到迈步 · 离座走几步')) : breakStepDesc }}</text>
           <div class="{{ liveActivityWarn ? 'imu-pill-amber mt8' : 'imu-pill mt8' }}">
             <text class="{{ liveActivityWarn ? 'imu-txt-amber' : 'imu-txt' }}">{{ liveActivityLabel }}</text>
           </div>
@@ -460,8 +460,7 @@ export default {
               if (pa.tab && this.breakPhase !== "running" && this.kbPhase !== "running") {
                 this.tab = pa.tab;
               }
-              this.buzz(320);
-              setTimeout(() => this.buzz(320), 480);
+              this.buzz("short");
               this.showToast(pa.title);
             }
             this.saveLocal();
@@ -678,32 +677,34 @@ export default {
             }
           }
 
-          // Centripetal gate: high sustained mean excess (>= 2.5 m/s^2) = arm circle, NOT walking!
+          // Centripetal gate: high sustained mean excess (>= 2.35 m/s^2) = arm circle, NOT walking!
           let rMean = b.g0;
           if (b.recentMags.length >= 6) {
             let rs = 0;
             for (let i = 0; i < b.recentMags.length; i++) rs += b.recentMags[i];
             rMean = rs / b.recentMags.length;
           }
-          if (rMean - b.g0 >= 2.5) {
+          if (rMean - b.g0 >= 2.35) {
             b.gaitInPeak = false;
             b.gaitStreak = 0;
           } else {
-            // Foot-strike peak-valley gait detector (works for BOTH normal walk & cup-carry walk!)
+            // Relaxed indoor foot-strike peak-valley gait detector (slippers, cup-carry, glancing at wrist):
+            // Peak >= g0 + 1.35 m/s^2, valley <= g0 + 0.45 m/s^2, cadence 280..1150ms, regularity +/-380ms.
+            // Triggers on 2 consecutive strides so 3-4 step room turns + water-pour pauses never drop steps.
             if (!b.gaitInPeak) {
-              if (mag >= b.g0 + 2.2) b.gaitInPeak = true;
-            } else if (mag <= b.g0 + 0.8) {
+              if (mag >= b.g0 + 1.35) b.gaitInPeak = true;
+            } else if (mag <= b.g0 + 0.45) {
               b.gaitInPeak = false;
               const dt = b.lastPeakMs > 0 ? (now - b.lastPeakMs) : 0;
-              if (dt >= 320 && dt <= 950) {
-                if (b.lastDt > 0 && Math.abs(dt - b.lastDt) > 280) {
-                  // Irregular wrist shake -> reset streak
+              if (dt >= 280 && dt <= 1150) {
+                if (b.lastDt > 0 && Math.abs(dt - b.lastDt) > 380) {
+                  // Irregular wrist jolt -> soft-reset streak
                   b.gaitStreak = 1;
                 } else {
                   b.gaitStreak++;
                   let add = 0;
-                  if (b.gaitStreak === 3) add = 3;
-                  else if (b.gaitStreak > 3) add = 1;
+                  if (b.gaitStreak === 2) add = 2;
+                  else if (b.gaitStreak > 2) add = 1;
                   if (add > 0) {
                     b.totalWalkSteps += add;
                     b.winSteps += add;
@@ -711,7 +712,8 @@ export default {
                   }
                 }
                 b.lastDt = dt;
-              } else if (b.lastPeakMs === 0 || dt > 1350) {
+              } else if (b.lastPeakMs === 0 || dt > 1150) {
+                // Turn-around or pour-water pause -> soft-reset without losing counted steps
                 b.gaitStreak = 1;
                 b.lastDt = 0;
               }
@@ -753,22 +755,24 @@ export default {
 
       const meanExcess = mean - b.g0;
       const peakExcess = maxM - b.g0;
-      if (b.totalTicks >= 8) {
-        this.activeScore = Math.min(100, Math.round((b.activeTicks / b.totalTicks) * 115));
-      }
       this.breakPeakG = b.peakDynG.toFixed(1);
       this.step3WalkSteps = b.step3Steps;
 
-      if (meanExcess >= 2.5 && std >= 3.2) {
+      if (meanExcess >= 2.35 && std >= 3.0) {
         b.circleSec[sIdx]++;
         this.liveActivityLabel = "实测: 大幅绕环/摆臂";
         this.liveActivityWarn = (sIdx === 2);
-      } else if (meanExcess < 2.5 && (b.winSteps >= 1 || (std >= 1.75 && peakExcess >= 2.6 && b.gaitStreak >= 2))) {
+      } else if (
+        meanExcess < 2.35 &&
+        (b.winSteps >= 1 ||
+          (std >= 1.20 && peakExcess >= 1.75 && b.gaitStreak >= 2) ||
+          (sIdx === 2 && std >= 1.35 && peakExcess >= 1.90))
+      ) {
         b.walkSec[sIdx]++;
         const shownSteps = sIdx === 2 ? b.step3Steps : b.totalWalkSteps;
         this.liveActivityLabel = "实测: 走动步态 · " + shownSteps + "步";
         this.liveActivityWarn = false;
-      } else if (std >= 0.80 || peakExcess >= 1.8) {
+      } else if (std >= 0.70 || peakExcess >= 1.55) {
         b.moveSec[sIdx]++;
         this.liveActivityLabel = "实测: 上肢舒展活动";
         this.liveActivityWarn = (sIdx === 2 && b.step3Steps < 4);
@@ -784,6 +788,23 @@ export default {
       }
       b.winMags = [];
       b.winSteps = 0;
+
+      // Fair per-step goal-weighted activity score (0..100):
+      // Step 0 breathe/stretch (25) + Step 1 arm circles (25) + Step 2 walk & water (30) + Step 3 eye-rest stillness (20)
+      const act0 = b.moveSec[0] + b.circleSec[0] + b.walkSec[0];
+      const sc0 = Math.min(25, Math.round(Math.min(1, act0 / 9) * 18 + Math.min(1, b.postureMax[0] / 0.24) * 7));
+      const act1 = b.circleSec[1] * 1.5 + b.moveSec[1] + b.walkSec[1];
+      const sc1 = Math.min(25, Math.round(Math.min(1, act1 / 12) * 25));
+      const sc2 = Math.min(30, Math.round(Math.min(1, b.step3Steps / 7) * 22 + Math.min(1, (b.walkSec[2] + b.moveSec[2] * 0.5) / 8) * 8));
+      const sc3 = Math.min(20, Math.round(Math.min(1, b.stillSec[3] / 10) * 20));
+      const elapsedSec = Math.max(1, 121 - this.breakRemSec);
+      const maxAvail = Math.min(100, Math.max(15,
+        Math.min(30, elapsedSec) * (25 / 30) +
+        Math.min(30, Math.max(0, elapsedSec - 30)) * (25 / 30) +
+        Math.min(30, Math.max(0, elapsedSec - 60)) * (30 / 30) +
+        Math.min(30, Math.max(0, elapsedSec - 90)) * (20 / 30)
+      ));
+      this.activeScore = Math.min(100, Math.round(((sc0 + sc1 + sc2 + sc3) / maxAvail) * 100));
 
       // Countdown & unmistakable double-pulse haptic cue on step switch
       this.breakRemSec--;
@@ -823,18 +844,29 @@ export default {
     this.breakPhase = "done";
     this.breakTimeStr = "00:00";
 
-    const ok0 = b ? ((b.moveSec[0] + b.circleSec[0] + b.walkSec[0] >= 5) || (b.postureMax[0] >= 0.28)) : false;
-    const ok1 = b ? ((b.circleSec[1] >= 4) || (b.moveSec[1] + b.circleSec[1] >= 8)) : false;
+    const ok0 = b ? ((b.moveSec[0] + b.circleSec[0] + b.walkSec[0] >= 4) || (b.postureMax[0] >= 0.24)) : false;
+    const ok1 = b ? ((b.circleSec[1] >= 3) || (b.moveSec[1] + b.circleSec[1] >= 7)) : false;
     const s3Steps = b ? b.step3Steps : 0;
-    // Strict Step-3-only walking audit (zero bleed from Step 2 arm circles!)
-    const walkOk = s3Steps >= 8;
-    const ok3 = b ? (b.stillSec[3] >= 10) : false;
+    const s3WalkSec = b ? b.walkSec[2] : 0;
+    // Strict Step-3-only walking audit (zero bleed from Step 2 arm circles, tuned for indoor room + cup-carry)
+    const walkOk = (s3Steps >= 6) || (s3Steps >= 4 && s3WalkSec >= 6);
+    const ok3 = b ? (b.stillSec[3] >= 8) : false;
+
+    if (b) {
+      const act0 = b.moveSec[0] + b.circleSec[0] + b.walkSec[0];
+      const sc0 = Math.min(25, Math.round(Math.min(1, act0 / 9) * 18 + Math.min(1, b.postureMax[0] / 0.24) * 7));
+      const act1 = b.circleSec[1] * 1.5 + b.moveSec[1] + b.walkSec[1];
+      const sc1 = Math.min(25, Math.round(Math.min(1, act1 / 12) * 25));
+      const sc2 = Math.min(30, Math.round(Math.min(1, s3Steps / 7) * 22 + Math.min(1, (s3WalkSec + b.moveSec[2] * 0.5) / 8) * 8));
+      const sc3 = Math.min(20, Math.round(Math.min(1, b.stillSec[3] / 10) * 20));
+      this.activeScore = Math.min(100, sc0 + sc1 + sc2 + sc3);
+    }
 
     this.step3WalkSteps = s3Steps;
     this.walkVerified = walkOk;
     this.walkVerdict = walkOk
       ? ("✓ 第3步实测走动 · " + s3Steps + " 步")
-      : (s3Steps >= 4 ? ("△ 第3步仅挪动 " + s3Steps + " 步") : ("⚠ 第3步未检测到走动 (" + s3Steps + " 步)"));
+      : (s3Steps >= 3 ? ("△ 第3步仅挪动 " + s3Steps + " 步") : ("⚠ 第3步未检测到走动 (" + s3Steps + " 步)"));
     this.stepAuditLine =
       "舒展" + (ok0 ? "✓" : "△") +
       " 绕臂" + (ok1 ? "✓" : "△") +

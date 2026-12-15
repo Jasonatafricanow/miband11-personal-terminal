@@ -343,3 +343,135 @@ def test_stress_awareness_tiers_hash_jitter_and_focus_scoring(tmp_path: Path) ->
     sc_lo_s = compute_focus_score(planned_min=20, actual_min=20.0, activity_rows=act_lo, rhr=66)
     assert sc_lo_s["score"] > sc_hi_s["score"]
     assert "压力偏高" in sc_hi_s["summary"]
+
+
+def test_desk_coach_cross_instance_break_reset_no_time_travel_and_pc_away(tmp_path: Path) -> None:
+    """Regression: external mark_break_taken() must NOT be clobbered by long-lived daemon DeskCoach,
+    must clamp sedentaryStartTs >= lastBreakTs even if stale band history still reports 120m,
+    must reset on PC away (locked / idle>=240s), and must back off repeated alerts."""
+    t0 = 1_797_370_000.0
+    daemon_coach = DeskCoach(tmp_path, sedentary_min=55, cooldown_min=45)
+    save_pc_presence(tmp_path, {"host": "PC", "idleSec": 5, "locked": False}, now_ts=t0)
+
+    # 1. Initial alert fires at 55m seated (seed_back caps at sedentary_min=55)
+    a1 = daemon_coach.evaluate({"state": "AWAKE_SEDENTARY", "sedentary_minutes": 60}, now_ts=t0, local_day="2026-12-16")
+    assert a1 is not None and a1.seated_min == 55
+
+    # 2. Separate instance (like daemon.py RPK handler) marks break taken 2 minutes later
+    t_brk = t0 + 120
+    DeskCoach(tmp_path).mark_break_taken(now_ts=t_brk)
+
+    # 3. Long-lived daemon_coach evaluates 5 min later while stale band DB still reports 120m seated
+    t_after = t_brk + 300
+    save_pc_presence(tmp_path, {"host": "PC", "idleSec": 5, "locked": False}, now_ts=t_after)
+    assert daemon_coach.evaluate({"state": "AWAKE_SEDENTARY", "sedentary_minutes": 120}, now_ts=t_after, local_day="2026-12-16") is None
+    snap = daemon_coach.snapshot()
+    assert snap["lastBreakTs"] == round(t_brk, 1)
+    # sedentaryStartTs MUST NOT time-travel earlier than lastBreakTs!
+    assert snap["sedentaryStartTs"] is not None and float(snap["sedentaryStartTs"]) >= t_brk
+    assert daemon_coach.current_seated_minutes(band_state={"state": "AWAKE_SEDENTARY", "sedentary_minutes": 120}, now_ts=t_after) == 5
+
+    # 4. At 46 min after break (past old 45m alert cooldown, but < 55m since break) -> STILL must not fire!
+    t_46 = t_brk + 46 * 60
+    save_pc_presence(tmp_path, {"host": "PC", "idleSec": 5, "locked": False}, now_ts=t_46)
+    assert daemon_coach.evaluate({"state": "AWAKE_SEDENTARY", "sedentary_minutes": 160}, now_ts=t_46, local_day="2026-12-16") is None
+
+    # 5. At 56 min after break -> fires cleanly with seated_min == 56 (NOT 170!)
+    t_56 = t_brk + 56 * 60
+    save_pc_presence(tmp_path, {"host": "PC", "idleSec": 5, "locked": False}, now_ts=t_56)
+    a2 = daemon_coach.evaluate({"state": "AWAKE_SEDENTARY", "sedentary_minutes": 170}, now_ts=t_56, local_day="2026-12-16")
+    assert a2 is not None and a2.seated_min == 56
+
+    # 6. User steps away from PC (idleSec=300) while band state is UNKNOWN -> resets sedentaryStartTs!
+    t_away = t_56 + 600
+    save_pc_presence(tmp_path, {"host": "PC", "idleSec": 300, "locked": False}, now_ts=t_away)
+    assert daemon_coach.evaluate({"state": "UNKNOWN", "sedentary_minutes": 0}, now_ts=t_away, local_day="2026-12-16") is None
+    assert daemon_coach.snapshot()["sedentaryStartTs"] is None
+
+
+def test_fetch_activity_files_paginates_past_10_file_band_cap(tmp_path: Path) -> None:
+    """Regression: Mi Band 11 caps FETCH_TODAY at 10 un-acked IDs. With ack_archived=True,
+    archived old chunks must be ACKed so page 2 drains newer live chunks while keeping
+    the newest live (<20m) chunk un-acked."""
+    import asyncio, struct, time as _time
+    from miband_sync.xiaomi_health import ActivityFileId
+    from miband_sync.xiaomi_v2 import XiaomiBleV2Client
+
+    now_sec = int(_time.time())
+
+    def _mk_fid(ts_sec: int) -> ActivityFileId:
+        raw = struct.pack("<IBBB", ts_sec, 0, 0, 4)
+        fid = ActivityFileId.from_bytes(raw)
+        assert fid.is_valid
+        return fid
+
+    # Page 1: 10 old chunks from 4h..1h ago; Page 2: 2 recent chunks (30m ago + 2m ago live)
+    page1_fids = [_mk_fid(now_sec - (14 - i) * 900) for i in range(10)]
+    live_fid = _mk_fid(now_sec - 120)
+    page2_fids = [_mk_fid(now_sec - 1800), live_fid]
+
+    raw_dir = tmp_path / "raw_bin"
+    raw_dir.mkdir()
+    # Pre-archive first 8 chunks on disk (simulating skip_existing_past)
+    for f in page1_fids[:8]:
+        (raw_dir / f.filename).write_bytes(b"\x01\x02\x03\x04")
+
+    acked: list[bytes] = []
+    client = object.__new__(XiaomiBleV2Client)
+    client._health_today_ev = asyncio.Event()
+    client._health_past_ev = asyncio.Event()
+    client._activity_file_ev = asyncio.Event()
+    client._health_today_ids = []
+    client._health_past_ids = []
+    client._activity_last_file = None
+
+    class _DummyAsm:
+        def reset(self) -> None:
+            pass
+
+    client._activity_assembler = _DummyAsm()
+    remaining_today = list(page1_fids) + list(page2_fids)
+
+    async def _fake_send(cmd_bytes: bytes, encrypted: bool = True) -> None:
+        from miband_sync.xiaomi_proto import (
+            HEALTH_SUBTYPE_FETCH_ACK,
+            HEALTH_SUBTYPE_FETCH_PAST,
+            HEALTH_SUBTYPE_FETCH_REQUEST,
+            HEALTH_SUBTYPE_FETCH_TODAY,
+            decode_command,
+            fields_dict,
+        )
+
+        cmd = decode_command(cmd_bytes)
+        if cmd.subtype == HEALTH_SUBTYPE_FETCH_TODAY:
+            client._health_today_ids = [f for f in remaining_today if f.raw not in acked][:10]
+            client._health_today_ev.set()
+        elif cmd.subtype == HEALTH_SUBTYPE_FETCH_PAST:
+            client._health_past_ids = []
+            client._health_past_ev.set()
+        elif cmd.subtype == HEALTH_SUBTYPE_FETCH_REQUEST:
+            fid_raw = fields_dict(cmd.health_bytes)[2][0][1]
+            client._activity_last_file = (ActivityFileId.from_bytes(fid_raw), b"\xaa\xbb\xcc\xdd")
+            client._activity_file_ev.set()
+        elif cmd.subtype == HEALTH_SUBTYPE_FETCH_ACK:
+            fid_raw = fields_dict(cmd.health_bytes)[3][0][1]
+            acked.append(fid_raw)
+
+    client._send_command = _fake_send
+
+    res = asyncio.run(
+        client.fetch_activity_files(
+            raw_bin_dir=raw_dir,
+            ack_on_device=False,
+            ack_archived=True,
+            skip_existing_past=True,
+        )
+    )
+    fetched_raws = {f.raw for f, _ in res}
+    # Page 2's live chunk MUST have been reached and downloaded!
+    assert live_fid.raw in fetched_raws
+    # All 10 old page-1 chunks (both pre-archived and newly downloaded) were ACKed to unblock page 2
+    for f in page1_fids:
+        assert f.raw in acked
+    # Newest live (<20m) chunk MUST stay un-acked so live minutes continue appending safely!
+    assert live_fid.raw not in acked

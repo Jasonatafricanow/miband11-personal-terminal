@@ -389,7 +389,7 @@ def build_health_calendar_events(summary: dict[str, Any], tz: Any) -> list[BandC
     return events
 
 
-# Verified Mi Band 11 (firmware 4.100.161) GATT handles under 0xFE95:
+# Verified Mi Band 11 GATT handles under 0xFE95:
 #   0x0016 = 0000005e (RX Notify), 0x0017 = CCCD (0x2902)
 #   0x0019 = 0000005f (TX Write Without Response)
 MIBAND11_RX_HANDLE = 0x0016
@@ -1404,104 +1404,166 @@ class XiaomiBleV2Client:
         *,
         raw_bin_dir: Path | None = None,
         ack_on_device: bool = False,
+        ack_archived: bool = False,
+        max_pages: int = 6,
         file_timeout: float = 8.0,
         skip_existing_past: bool = False,
         past_immutable_age_sec: int = 7200,
     ) -> list[tuple[ActivityFileId, bytes]]:
         """Fetch today + past activity/sleep/vitals files over encrypted channel 5.
 
-        By default `ack_on_device=False` so files stay intact on the band (safe for fallback).
-        When `skip_existing_past=True` and `raw_bin_dir` is set, already-archived immutable past
-        files (not in FETCH_TODAY and older than `past_immutable_age_sec`) are skipped to avoid
-        re-downloading historical segments over BT Classic SPP on every health sync.
+        Mi Band 11 caps each FETCH_TODAY and FETCH_PAST response to at most 10 un-acked
+        file IDs. When `ack_archived=True` (with `raw_bin_dir` set), older files that are
+        already safely persisted on NAS disk are acknowledged via FETCH_ACK so the band's
+        10-slot sync window slides forward instead of deadlocking on old chunks, while
+        keeping the current live (<20 min) DAILY/DETAILS chunk un-acked.
         """
-        self._health_today_ev.clear()
-        self._health_today_ids = []
-        await self._send_command(encode_health_fetch_today(mode=0), encrypted=True)
-        try:
-            await asyncio.wait_for(self._health_today_ev.wait(), timeout=file_timeout)
-        except asyncio.TimeoutError:
-            logger.warning("Timed out waiting for Health FETCH_TODAY response")
-
-        self._health_past_ev.clear()
-        self._health_past_ids = []
-        await self._send_command(encode_health_fetch_past(), encrypted=True)
-        try:
-            await asyncio.wait_for(self._health_past_ev.wait(), timeout=file_timeout)
-        except asyncio.TimeoutError:
-            logger.warning("Timed out waiting for Health FETCH_PAST response")
-
-        today_raw_ids = {f.raw for f in self._health_today_ids}
-        # Among FETCH_TODAY DailyDetails (ftype=0, subtype=0), keep the 2 newest live segments
-        # and allow skipping older (>3600s) already-archived segments so 15-min chunks from earlier
-        # in the day are not re-downloaded over BT SPP on every single health sync.
-        today_dd = sorted(
-            [f for f in self._health_today_ids if f.file_type == 0 and f.subtype == 0 and f.detail_type == 0],
-            key=lambda f: f.ts_sec,
-        )
-        recent_today_dd_raws = {f.raw for f in today_dd[-2:]}
-        now_sec = int(time.time())
-
-        # Deduplicate while preserving deterministic chronological order
-        seen: set[bytes] = set()
-        queue: list[ActivityFileId] = []
-        skipped_archived = 0
-        for fid in self._health_today_ids + self._health_past_ids:
-            if fid.raw in seen:
-                continue
-            seen.add(fid.raw)
-            is_immutable_past = (
-                fid.raw not in today_raw_ids
-                and fid.ts_sec > 0
-                and (now_sec - fid.ts_sec) >= past_immutable_age_sec
-            )
-            is_immutable_old_today_dd = (
-                fid.raw in today_raw_ids
-                and fid.file_type == 0
-                and fid.subtype == 0
-                and fid.detail_type == 0
-                and fid.raw not in recent_today_dd_raws
-                and fid.ts_sec > 0
-                and (now_sec - fid.ts_sec) >= 3600
-            )
-            if skip_existing_past and raw_bin_dir is not None and (is_immutable_past or is_immutable_old_today_dd):
-                archived = raw_bin_dir / fid.filename
-                try:
-                    if archived.is_file() and archived.stat().st_size > 0:
-                        skipped_archived += 1
-                        continue
-                except OSError:
-                    pass
-            queue.append(fid)
-        queue.sort(key=lambda f: (f.ts_sec, f.file_type, f.subtype, f.detail_type, f.version))
-
-        logger.info(
-            "Fetching %d activity files from Mi Band 11 (skipped %d archived immutable files)...",
-            len(queue),
-            skipped_archived,
-        )
         if raw_bin_dir is not None:
             raw_bin_dir.mkdir(parents=True, exist_ok=True)
 
         results: list[tuple[ActivityFileId, bytes]] = []
-        for idx, fid in enumerate(queue, start=1):
-            self._activity_assembler.reset()
-            self._activity_last_file = None
-            self._activity_file_ev.clear()
-            logger.debug("[%d/%d] Requesting %s", idx, len(queue), fid.label)
-            await self._send_command(encode_health_request_file(fid.raw), encrypted=True)
+        downloaded_raws: set[bytes] = set()
+        acked_raws: set[bytes] = set()
+        total_pages = max(1, int(max_pages)) if ack_archived else 1
+
+        for page in range(1, total_pages + 1):
+            self._health_today_ev.clear()
+            self._health_today_ids = []
+            await self._send_command(encode_health_fetch_today(mode=0), encrypted=True)
             try:
-                await asyncio.wait_for(self._activity_file_ev.wait(), timeout=file_timeout)
+                await asyncio.wait_for(self._health_today_ev.wait(), timeout=file_timeout)
             except asyncio.TimeoutError:
-                logger.warning("Timed out waiting for activity file %s", fid.label)
-                continue
-            item = self._activity_last_file
-            if item is None:
-                continue
-            rx_fid, data = item
-            if raw_bin_dir is not None:
-                (raw_bin_dir / rx_fid.filename).write_bytes(data)
-            if ack_on_device:
-                await self._send_command(encode_health_ack_file(rx_fid.raw), encrypted=True)
-            results.append((rx_fid, data))
+                logger.warning("Timed out waiting for Health FETCH_TODAY response")
+
+            self._health_past_ev.clear()
+            self._health_past_ids = []
+            await self._send_command(encode_health_fetch_past(), encrypted=True)
+            try:
+                await asyncio.wait_for(self._health_past_ev.wait(), timeout=file_timeout)
+            except asyncio.TimeoutError:
+                logger.warning("Timed out waiting for Health FETCH_PAST response")
+
+            today_ids = list(self._health_today_ids)
+            past_ids = list(self._health_past_ids)
+            today_raw_ids = {f.raw for f in today_ids}
+            today_full = len(today_ids) >= 10
+            past_full = len(past_ids) >= 10
+
+            # Among FETCH_TODAY DailyDetails (ftype=0, subtype=0), keep the 2 newest live segments
+            # from skipping and keep the single newest (<20m) chunk un-acked so live minutes finish writing.
+            today_dd = sorted(
+                [f for f in today_ids if f.file_type == 0 and f.subtype == 0 and f.detail_type == 0],
+                key=lambda f: f.ts_sec,
+            )
+            recent_today_dd_raws = {f.raw for f in today_dd[-2:]}
+            newest_live_dd_raw = today_dd[-1].raw if today_dd else None
+            now_sec = int(time.time())
+
+            def _is_safe_to_ack(fid: ActivityFileId) -> bool:
+                if fid.raw in acked_raws or fid.ts_sec <= 0:
+                    return False
+                age = now_sec - fid.ts_sec
+                if fid.raw not in today_raw_ids:
+                    return age >= 1800
+                if fid.raw == newest_live_dd_raw:
+                    # Only ACK the newest returned chunk when the 10-slot window is saturated
+                    # and even this chunk is already >= 20 min old (newer chunks trapped behind it).
+                    return today_full and age >= 1200
+                return age >= (1200 if today_full else 1800)
+
+            seen: set[bytes] = set()
+            queue: list[ActivityFileId] = []
+            pending_archived_acks: list[ActivityFileId] = []
+            skipped_archived = 0
+            for fid in today_ids + past_ids:
+                if fid.raw in seen:
+                    continue
+                seen.add(fid.raw)
+                if fid.raw in downloaded_raws:
+                    if ack_archived and raw_bin_dir is not None and _is_safe_to_ack(fid):
+                        archived = raw_bin_dir / fid.filename
+                        if archived.is_file() and archived.stat().st_size > 0:
+                            pending_archived_acks.append(fid)
+                    continue
+
+                is_immutable_past = (
+                    fid.raw not in today_raw_ids
+                    and fid.ts_sec > 0
+                    and (now_sec - fid.ts_sec) >= past_immutable_age_sec
+                )
+                is_immutable_old_today_dd = (
+                    fid.raw in today_raw_ids
+                    and fid.file_type == 0
+                    and fid.subtype == 0
+                    and fid.detail_type == 0
+                    and fid.raw not in recent_today_dd_raws
+                    and fid.ts_sec > 0
+                    and (now_sec - fid.ts_sec) >= 3600
+                )
+                if skip_existing_past and raw_bin_dir is not None and (is_immutable_past or is_immutable_old_today_dd):
+                    archived = raw_bin_dir / fid.filename
+                    try:
+                        if archived.is_file() and archived.stat().st_size > 0:
+                            skipped_archived += 1
+                            if ack_archived and _is_safe_to_ack(fid):
+                                pending_archived_acks.append(fid)
+                            continue
+                    except OSError:
+                        pass
+                queue.append(fid)
+            queue.sort(key=lambda f: (f.ts_sec, f.file_type, f.subtype, f.detail_type, f.version))
+
+            logger.info(
+                "Fetching %d activity files from Mi Band 11 (page %d, skipped %d archived immutable files)...",
+                len(queue),
+                page,
+                skipped_archived,
+            )
+
+            page_acked = 0
+            for fid in pending_archived_acks:
+                await self._send_command(encode_health_ack_file(fid.raw), encrypted=True)
+                acked_raws.add(fid.raw)
+                page_acked += 1
+                await asyncio.sleep(0.05)
+
+            for idx, fid in enumerate(queue, start=1):
+                self._activity_assembler.reset()
+                self._activity_last_file = None
+                self._activity_file_ev.clear()
+                logger.debug("[%d/%d] Requesting %s", idx, len(queue), fid.label)
+                await self._send_command(encode_health_request_file(fid.raw), encrypted=True)
+                try:
+                    await asyncio.wait_for(self._activity_file_ev.wait(), timeout=file_timeout)
+                except asyncio.TimeoutError:
+                    logger.warning("Timed out waiting for activity file %s", fid.label)
+                    continue
+                item = self._activity_last_file
+                if item is None:
+                    continue
+                rx_fid, data = item
+                downloaded_raws.add(rx_fid.raw)
+                persisted = False
+                if raw_bin_dir is not None and data:
+                    (raw_bin_dir / rx_fid.filename).write_bytes(data)
+                    persisted = True
+                if ack_on_device or (ack_archived and persisted and _is_safe_to_ack(rx_fid)):
+                    await self._send_command(encode_health_ack_file(rx_fid.raw), encrypted=True)
+                    acked_raws.add(rx_fid.raw)
+                    page_acked += 1
+                    await asyncio.sleep(0.05)
+                results.append((rx_fid, data))
+
+            if page_acked > 0:
+                logger.info(
+                    "Health sync page %d: ACKed %d archived files (today_ids=%d past_ids=%d)",
+                    page,
+                    page_acked,
+                    len(today_ids),
+                    len(past_ids),
+                )
+            if not ack_archived or page_acked == 0 or (not today_full and not past_full):
+                break
+            await asyncio.sleep(0.25)
+
         return results

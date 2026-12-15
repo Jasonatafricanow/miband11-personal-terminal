@@ -184,13 +184,42 @@ class DeskCoach:
             "lastBandState": "UNKNOWN",
             "alertsToday": 0,
             "lastResetDay": "",
+            "consecutiveAlerts": 0,
         }
 
     def _save_state(self) -> None:
         _atomic_write_json(self.state_path, self._state)
 
+    def _reload_state(self) -> None:
+        """Reload persisted state so external updates (e.g. mark_break_taken) are never clobbered."""
+        self._state = self._load_state()
+
     def snapshot(self) -> dict[str, Any]:
+        self._reload_state()
         return dict(self._state)
+
+    def current_seated_minutes(
+        self,
+        *,
+        band_state: dict[str, Any] | None = None,
+        now_ts: float | None = None,
+    ) -> int:
+        """Return effective continuous seated minutes aligned with DeskCoach's own timer & lastBreakTs."""
+        self._reload_state()
+        cur = float(time.time() if now_ts is None else now_ts)
+        last_break = float(self._state.get("lastBreakTs") or 0.0)
+        start_ts = self._state.get("sedentaryStartTs")
+        if start_ts is not None:
+            eff_start = max(float(start_ts), last_break) if last_break > 0 else float(start_ts)
+            return max(0, int(round((cur - eff_start) / 60.0)))
+        if band_state and str(band_state.get("state") or "") == "AWAKE_SEDENTARY":
+            band_sed = int(band_state.get("sedentary_minutes") or 0)
+            if band_sed > 0:
+                if last_break > 0:
+                    since_break = max(0.0, (cur - last_break) / 60.0)
+                    return int(round(min(float(band_sed), since_break)))
+                return band_sed
+        return 0
 
     def evaluate(
         self,
@@ -204,6 +233,8 @@ class DeskCoach:
         local_day: str = "",
     ) -> DeskAlert | None:
         """Evaluate fused Band + PC + WorkBench + Water state; return a DeskAlert when due."""
+        # Always reload disk state first so mark_break_taken() from another instance/process is respected.
+        self._reload_state()
         cur = float(time.time() if now_ts is None else now_ts)
         if local_day and self._state.get("lastResetDay") != local_day:
             self._state["alertsToday"] = 0
@@ -215,45 +246,71 @@ class DeskCoach:
         pc = pc_presence if pc_presence is not None else load_pc_presence(
             self.data_dir, now_ts=cur, max_age_sec=self.pc_fresh_sec
         )
-        pc_working = bool(pc and not pc.get("locked") and int(pc.get("idleSec", 999)) < 300)
+        pc_idle_sec = int(pc.get("idleSec", 999)) if pc else 999
+        pc_working = bool(pc and not pc.get("locked") and pc_idle_sec < 300)
+        pc_away = bool(pc and (pc.get("locked") or pc_idle_sec >= 240))
 
         # 1. Hard stop on sleep, off-wrist, or active walking
         if bstate in ("SLEEP", "OFF_WRIST", "ACTIVE"):
-            if self._state.get("sedentaryStartTs") is not None:
+            if self._state.get("sedentaryStartTs") is not None or int(self._state.get("consecutiveAlerts") or 0) > 0:
                 self._state["sedentaryStartTs"] = None
+                self._state["consecutiveAlerts"] = 0
                 self._save_state()
             return None
 
         # 2. Must have awake-sedentary proof from either wrist or active PC
         band_awake_sed = bstate == "AWAKE_SEDENTARY"
         if not band_awake_sed and not pc_working:
+            # If user stepped away from PC (>=4m idle or locked) while band isn't confirming desk sitting,
+            # reset the continuous seated clock so returning doesn't carry over an old streak.
+            if pc_away and self._state.get("sedentaryStartTs") is not None:
+                self._state["sedentaryStartTs"] = None
+                self._state["consecutiveAlerts"] = 0
+                self._save_state()
             return None
 
-        # 3. Anchor or maintain continuous seated timer
+        # 3. Anchor or maintain continuous seated timer (NEVER back-date earlier than lastBreakTs!)
+        last_break_ts = float(self._state.get("lastBreakTs") or 0.0)
         band_sed_min = int(band_state.get("sedentary_minutes") or 0)
         start_ts = self._state.get("sedentaryStartTs")
         if start_ts is None:
             seed_back = min(band_sed_min, self.sedentary_min) if band_awake_sed else 0
-            start_ts = cur - seed_back * 60.0
+            cand = cur - seed_back * 60.0
+            if last_break_ts > 0 and cand < last_break_ts:
+                cand = last_break_ts
+            start_ts = cand
             self._state["sedentaryStartTs"] = round(start_ts, 1)
             self._save_state()
         else:
-            # If band history shows even longer unbroken seated streak, keep earlier anchor
+            start_ts = float(start_ts)
+            dirty = False
+            if last_break_ts > 0 and start_ts < last_break_ts:
+                start_ts = last_break_ts
+                self._state["sedentaryStartTs"] = round(start_ts, 1)
+                dirty = True
+            # If band history shows even longer unbroken seated streak, keep earlier anchor (bounded by lastBreakTs)
             if band_awake_sed and band_sed_min > 0:
                 hist_start = cur - band_sed_min * 60.0
-                if hist_start < float(start_ts):
+                if last_break_ts > 0 and hist_start < last_break_ts:
+                    hist_start = last_break_ts
+                if hist_start < start_ts:
                     start_ts = hist_start
                     self._state["sedentaryStartTs"] = round(start_ts, 1)
-                    self._save_state()
+                    dirty = True
+            if dirty:
+                self._save_state()
 
         seated_min = max(0.0, (cur - float(start_ts)) / 60.0)
 
-        # 4. Respect video meetings and cooldown window
+        # 4. Respect video meetings and progressive anti-nag cooldown window
         if pc and pc.get("inMeeting"):
             return None
 
+        consec = int(self._state.get("consecutiveAlerts") or 0)
+        cooldown_mult = 1.0 if consec <= 1 else (1.5 if consec == 2 else 2.0)
+        eff_cooldown_sec = self.cooldown_min * 60.0 * cooldown_mult
         last_alert = self._state.get("lastAlertTs")
-        if last_alert is not None and (cur - float(last_alert)) < self.cooldown_min * 60.0:
+        if last_alert is not None and (cur - float(last_alert)) < eff_cooldown_sec:
             return None
 
         # 5. Flow protection & high-stress early relaxation cue
@@ -297,6 +354,7 @@ class DeskCoach:
 
         self._state["lastAlertTs"] = round(cur, 1)
         self._state["alertsToday"] = int(self._state.get("alertsToday") or 0) + 1
+        self._state["consecutiveAlerts"] = int(self._state.get("consecutiveAlerts") or 0) + 1
         self._save_state()
 
         reason = "high_stress" if high_stress else ("flow_cap" if in_deep_flow else ("pc_band_fused" if pc_working else "band_awake_sedentary"))
@@ -310,9 +368,11 @@ class DeskCoach:
 
     def mark_break_taken(self, *, now_ts: float | None = None) -> None:
         """Reset sedentary timer when user completes a guided stand-up/stretch break."""
+        self._reload_state()
         cur = float(time.time() if now_ts is None else now_ts)
         self._state["sedentaryStartTs"] = None
         self._state["lastBreakTs"] = round(cur, 1)
+        self._state["consecutiveAlerts"] = 0
         self._save_state()
 
 
