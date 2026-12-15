@@ -1,8 +1,8 @@
-"""Render 1:1 pixel-accurate Xiaomi Smart Band 11 (212x520) device-framed showcase galleries.
+"""Render 1:1 pixel-accurate Xiaomi Smart Band 11 (212x520) device-framed showcase galleries (v1.5.5).
 
 Uses the real 4x-supersampled WatchFace V2 backgrounds (`miband_sync/wf_assets/bg_*.png`)
-and exact LVGL widget coordinates from `watchface_builder.py` plus both Vela QuickApps,
-populated with clean, anonymized demonstration data for the public README.
+and exact LVGL / Vela Morning Mist Porcelain Light (`#eef4f1`) layouts across WatchFace v4.9
+and our Porcelain Light Vela QuickApps, populated with clean, anonymized demonstration data.
 """
 
 from __future__ import annotations
@@ -123,26 +123,26 @@ def clip_pill(im: Image.Image) -> Image.Image:
     return out
 
 
-# ==================== WATCHFACE SCREENS (EXACT v4.2 PIXEL COORDS) ====================
+# ==================== WATCHFACE SCREENS (EXACT v4.9 PIXEL COORDS) ====================
 
-def render_wf_home(alert_mode: bool = False) -> Image.Image:
+def render_wf_home(alert_mode: bool = False, high_stress: bool = False) -> Image.Image:
     bg_name = "bg_home_alert.png" if alert_mode else "bg_home_calm.png"
     im = Image.open(ASSETS / bg_name).convert("RGBA")
 
     # Top dome date & editorial two-tone clock
-    draw_text_top_mid(im, W / 2, 17, "12/13 周日", 15, "#334155", bold=True)
-    draw_text_top_mid(im, W / 2 - 44, 34, "09", 52, "#0F172A", bold=True)
+    draw_text_top_mid(im, W / 2, 17, "12/15 周二", 15, "#334155", bold=True)
+    draw_text_top_mid(im, W / 2 - 44, 34, "14", 52, "#0F172A", bold=True)
     draw_text_top_mid(im, W / 2, 30, ":", 48, "#0284C7", bold=True)
-    draw_text_top_mid(im, W / 2 + 44, 34, "42", 52, "#1D4ED8", bold=True)
-    draw_text_top_mid(im, W / 2, 108, "94% · 心64 · 4820步", 14, "#334155", bold=False)
+    draw_text_top_mid(im, W / 2 + 44, 34, "51", 52, "#1D4ED8", bold=True)
+    draw_text_top_mid(im, W / 2, 108, "98% · 心64 · 4820步", 14, "#334155", bold=False)
 
     # Module 1: Health porcelain card (x=8, y=144, w=196, h=164)
     ox, oy = 8, 144
     draw_rr(im, (ox + 12, oy + 12, ox + 78, oy + 38), 13, fill=hex_rgba(0xD1FAE5))
     draw_text_center(im, ox + 45, oy + 25, "高碳日", 14, "#047857", bold=True)
 
-    draw_rr(im, (ox + 96, oy + 12, ox + 184, oy + 38), 13, fill=hex_rgba(0xFEF3C7))
-    draw_text_center(im, ox + 140, oy + 25, "补剂 2/3", 14, "#B45309", bold=True)
+    draw_rr(im, (ox + 96, oy + 12, ox + 184, oy + 38), 13, fill=hex_rgba(0xE0F2FE))
+    draw_text_center(im, ox + 140, oy + 25, "水5 · 补2/3", 13, "#0369A1", bold=True)
 
     draw_text_tl(im, ox + 14, oy + 44, "1620", 34, "#0F172A", bold=True)
     draw_text_tr(im, ox + 196 - 14, oy + 62, "余kcal", 15, "#64748B", bold=False)
@@ -168,7 +168,7 @@ def render_wf_home(alert_mode: bool = False) -> Image.Image:
             bold=True,
             spacing=4,
         )
-        draw_text_top_mid(im, wx + 98, wy + 130, "NOW: 补齐 Sleep v6 单测", 13, "#9F1239", bold=False)
+        draw_text_top_mid(im, wx + 98, wy + 130, "NOW: 标定 3 轴步态算法", 13, "#9F1239", bold=False)
     else:
         draw_rr(im, (wx + 14, wy + 14, wx + 112, wy + 40), 13, fill=hex_rgba(0x2563EB))
         draw_text_center(im, wx + 63, wy + 27, "★ 当前 NOW", 13, "#FFFFFF", bold=True)
@@ -178,7 +178,7 @@ def render_wf_home(alert_mode: bool = False) -> Image.Image:
             im,
             wx + 16,
             wy + 48,
-            "补齐 SleepDetails v6\n二进制解析与自动回填\n单元测试用例",
+            "完成 3 轴 20Hz 步态\n实机标定与续航报告\n归档发布",
             16,
             "#0F172A",
             bold=True,
@@ -186,18 +186,21 @@ def render_wf_home(alert_mode: bool = False) -> Image.Image:
         )
         draw_text_top_mid(im, wx + 98, wy + 130, "进行1 · 可做6", 13, "#475569", bold=False)
 
-    draw_text_top_mid(im, wx + 98, wy + 156, "同步09:40 · 静58", 12, "#64748B", bold=False)
+    # v4.9 bottom curved apex: subtle lightweight HRV stress whisper (no extra card!)
+    if high_stress:
+        draw_text_top_mid(im, wx + 98, wy + 156, "压78 · 需呼吸放松", 12, "#BE123C", bold=True)
+    else:
+        draw_text_top_mid(im, wx + 98, wy + 156, "压42 · 同步14:50", 12, "#64748B", bold=False)
     return clip_pill(im)
 
 
 def _draw_detail_chrome(im: Image.Image, hdr: str, hdr_color: str, pg: str, tabs: list[str], active_tab: int, apex: str) -> None:
-    draw_text_top_mid(im, W / 2, 10, "09:42", 14, "#0F172A", bold=True)
+    draw_text_top_mid(im, W / 2, 10, "14:51", 14, "#0F172A", bold=True)
     draw_rr(im, (24, 34, 188, 78), 22, fill=hex_rgba(0xFFFFFF, 242), outline=hex_rgba(0xCBD5E1, 200))
     draw_text_center(im, 106, 56, "< 返回表盘", 16, "#0F172A", bold=True)
     draw_text_tl(im, 14, 83, hdr, 16, hdr_color, bold=True)
     draw_text_tr(im, W - 14, 85, pg, 14, "#64748B", bold=False)
 
-    # Bottom dock
     for i, label in enumerate(tabs):
         x = 18 + i * 60
         is_act = i == active_tab
@@ -254,9 +257,9 @@ def render_wf_wb_task_detail() -> Image.Image:
     py = 108
     draw_rr(im, (10, py + 2, 202, py + 160), 24, fill=hex_rgba(0xFFFFFF, 248), outline=hex_rgba(0x93C5FD, 230))
     draw_text_tl(im, 24, py + 12, "★ NOW 焦点", 14, "#1D4ED8", bold=True)
-    draw_text_tr(im, 188, py + 13, "12-15", 12, "#64748B")
-    draw_text_tl(im, 24, py + 36, "补齐 SleepDetails v6\n二进制解析与回填单测", 16, "#0F172A", bold=True, spacing=4)
-    draw_text_tl(im, 24, py + 104, "下一步：验证午睡与分段\n时长累加边界条件", 13, "#475569", spacing=3)
+    draw_text_tr(im, 188, py + 13, "12-16", 12, "#64748B")
+    draw_text_tl(im, 24, py + 36, "完成 3 轴 20Hz 步态\n标定与续航优化报告", 16, "#0F172A", bold=True, spacing=4)
+    draw_text_tl(im, 24, py + 104, "下一步：满电零 OTA\n实测 72h 净续航曲线", 13, "#475569", spacing=3)
 
     draw_rr(im, (10, py + 172, 202, py + 220), 24, fill=hex_rgba(0x2563EB))
     draw_text_center(im, 106, py + 196, "★ 设为 NOW", 16, "#FFFFFF", bold=True)
@@ -270,45 +273,49 @@ def render_wf_wb_task_detail() -> Image.Image:
     return clip_pill(im)
 
 
-def render_wf_health_supp() -> Image.Image:
+def render_wf_health_supp_water() -> Image.Image:
     im = Image.open(ASSETS / "bg_detail.png").convert("RGBA")
-    _draw_detail_chrome(im, "补剂打卡 2/3", "#0F172A", "1/1", ["补剂", "饮食", "体征"], 0, "电94% · 同步09:40")
+    _draw_detail_chrome(im, "补剂与喝水", "#0F172A", "周期12-15", ["补剂", "饮食", "体征"], 0, "电98% · 同步14:50")
 
     py = 112
-    items = [
-        ("维生素 D3", "2000 IU · 随餐", True),
-        ("复合维生素 B 族", "1粒 · 晨起", True),
-        ("高纯度深海鱼油", "2000mg · 晚餐", False),
-    ]
-    for i, (name, dose, taken) in enumerate(items):
-        y = py + 2 + i * 74
-        if taken:
-            draw_rr(im, (10, y, 202, y + 66), 18, fill=hex_rgba(0xECFDF5), outline=hex_rgba(0x10B981, 190))
-            draw_rr(im, (166, y + 19, 194, y + 47), 14, fill=hex_rgba(0x10B981))
-            draw_checkmark(im, 180, y + 33, size=5.5, color="#FFFFFF", width=2)
-            nc, dc = "#047857", "#059669"
-        else:
-            draw_rr(im, (10, y, 202, y + 66), 18, fill=hex_rgba(0xFFFFFF, 244), outline=hex_rgba(0xCBD5E1, 200))
-            draw_rr(im, (166, y + 19, 194, y + 47), 14, fill=hex_rgba(0xF1F5F9), outline=hex_rgba(0x94A3B8, 180))
-            nc, dc = "#0F172A", "#64748B"
-        draw_text_tl(im, 24, y + 11, name, 16, nc, bold=True)
-        draw_text_tl(im, 24, y + 37, dose, 13, dc, bold=False)
+    # Permanent sky-blue Water x8 card (v1.3+)
+    draw_rr(im, (10, py + 2, 202, py + 72), 18, fill=hex_rgba(0xE0F2FE), outline=hex_rgba(0x38BDF8, 220))
+    draw_text_tl(im, 24, py + 12, "喝水 ×5", 17, "#0369A1", bold=True)
+    draw_text_tl(im, 24, py + 40, "已喝 3/8 杯 · 点按+1", 12, "#0284C7")
+    draw_rr(im, (166, py + 23, 194, py + 51), 14, fill=hex_rgba(0xFFFFFF, 235), outline=hex_rgba(0x38BDF8, 200))
+    draw_text_center(im, 180, py + 37, "+1", 12, "#0284C7", bold=True)
 
-    draw_rr(im, (10, py + 236, 98, py + 272), 18, fill=hex_rgba(0xFFFFFF, 240), outline=hex_rgba(0xCBD5E1, 200))
-    draw_text_center(im, 54, py + 254, "‹ 上页", 14, "#334155", bold=True)
-    draw_rr(im, (114, py + 236, 202, py + 272), 18, fill=hex_rgba(0xFFFFFF, 240), outline=hex_rgba(0xCBD5E1, 200))
-    draw_text_center(im, 158, py + 254, "下页 ›", 14, "#334155", bold=True)
+    # Supplement in 5s undo countdown (green check!)
+    y1 = py + 82
+    draw_rr(im, (10, y1, 202, y1 + 70), 18, fill=hex_rgba(0xECFDF5), outline=hex_rgba(0x10B981, 210))
+    draw_text_tl(im, 24, y1 + 11, "维生素 D3", 16, "#047857", bold=True)
+    draw_text_tl(im, 24, y1 + 38, "3s 后消除 · 再点撤销", 12, "#059669", bold=True)
+    draw_rr(im, (166, y1 + 21, 194, y1 + 49), 14, fill=hex_rgba(0x10B981))
+    draw_checkmark(im, 180, y1 + 35, size=5.5, color="#FFFFFF", width=2)
+
+    # Pending supplement
+    y2 = py + 162
+    draw_rr(im, (10, y2, 202, y2 + 68), 18, fill=hex_rgba(0xFFFFFF, 246), outline=hex_rgba(0xCBD5E1, 210))
+    draw_text_tl(im, 24, y2 + 11, "高纯度深海鱼油", 16, "#0F172A", bold=True)
+    draw_text_tl(im, 24, y2 + 38, "2000mg · 晚餐随服", 12, "#64748B")
+    draw_rr(im, (166, y2 + 20, 194, y2 + 48), 14, fill=hex_rgba(0xF1F5F9), outline=hex_rgba(0x94A3B8, 180))
+
+    # Confirmed footer pill (vector checkmark — avoids msyh.ttc missing U+2713 glyph!)
+    draw_rr(im, (10, py + 244, 202, py + 278), 17, fill=hex_rgba(0xFFFFFF, 235), outline=hex_rgba(0xA7F3D0, 220))
+    draw_checkmark(im, 32, py + 261, size=4.5, color="#059669", width=2)
+    draw_text_center(im, 114, py + 261, "2项已由 NAS 确认入库", 12, "#059669", bold=True)
     return clip_pill(im)
 
 
 def render_wf_health_diet() -> Image.Image:
     im = Image.open(ASSETS / "bg_detail.png").convert("RGBA")
-    _draw_detail_chrome(im, "饮食与菜谱", "#0F172A", "高碳日", ["补剂", "饮食", "体征"], 1, "电94% · 同步09:40")
+    _draw_detail_chrome(im, "饮食与菜谱", "#0F172A", "高碳日", ["补剂", "饮食", "体征"], 1, "电98% · 同步14:50")
 
     py = 112
-    # Calorie + 3 macro bars card
-    draw_rr(im, (10, py + 2, 202, py + 158), 22, fill=hex_rgba(0xFFFFFF, 246), outline=hex_rgba(0xBFDBFE, 210))
+    # Calorie + 3 macro bars + tap for meal details
+    draw_rr(im, (10, py + 2, 202, py + 174), 22, fill=hex_rgba(0xFFFFFF, 246), outline=hex_rgba(0xBFDBFE, 210))
     draw_text_tl(im, 24, py + 12, "今日剩余热量", 13, "#64748B")
+    draw_text_tr(im, 188, py + 12, "已吃明细 ›", 12, "#2563EB", bold=True)
     draw_text_tl(im, 24, py + 32, "1620 kcal", 24, "#0F172A", bold=True)
 
     bars = [
@@ -317,34 +324,67 @@ def render_wf_health_diet() -> Image.Image:
         ("脂", "余46g", 0.56, 0xF59E0B),
     ]
     for i, (k, val, frac, col) in enumerate(bars):
-        by = py + 76 + i * 25
+        by = py + 76 + i * 24
         draw_text_tl(im, 24, by, k, 13, "#334155", bold=True)
         draw_rr(im, (46, by + 5, 134, by + 13), 4, fill=hex_rgba(0xE2E8F0))
         draw_rr(im, (46, by + 5, 46 + int(88 * frac), by + 13), 4, fill=hex_rgba(col))
         draw_text_tr(im, 190, by, val, 12, "#475569")
 
+    draw_text_tl(im, 24, py + 150, "已入 680kcal · 跑58分", 12, "#059669", bold=True)
+
     # Family cookbook card
-    draw_rr(im, (10, py + 168, 202, py + 306), 22, fill=hex_rgba(0xFFFFFF, 246), outline=hex_rgba(0xFDE68A, 220))
-    draw_text_tl(im, 24, py + 180, "家庭菜谱", 14, "#B45309", bold=True)
-    draw_text_tr(im, 188, py + 181, "换一组 ›", 13, "#2563EB", bold=True)
-    draw_text_tl(im, 24, py + 208, "· 番茄牛腩罗宋汤", 15, "#0F172A", bold=True)
-    draw_text_tl(im, 24, py + 246, "· 东北酸菜炖五花肉", 15, "#0F172A", bold=True)
+    draw_rr(im, (10, py + 184, 202, py + 306), 22, fill=hex_rgba(0xFFFFFF, 246), outline=hex_rgba(0xFDE68A, 220))
+    draw_text_tl(im, 24, py + 195, "家庭菜谱", 14, "#B45309", bold=True)
+    draw_text_tr(im, 188, py + 196, "换一组 ›", 13, "#2563EB", bold=True)
+    draw_text_tl(im, 24, py + 224, "· 番茄牛腩罗宋汤", 15, "#0F172A", bold=True)
+    draw_text_tl(im, 24, py + 258, "· 东北酸菜炖五花肉", 15, "#0F172A", bold=True)
+    return clip_pill(im)
+
+
+def render_wf_health_meal_detail() -> Image.Image:
+    im = Image.open(ASSETS / "bg_detail.png").convert("RGBA")
+    _draw_detail_chrome(im, "已吃明细 · 运动量", "#0F172A", "1/2", ["补剂", "饮食", "体征"], 1, "电98% · 同步14:50")
+
+    py = 112
+    # Meal exercise equivalence detail card (tap to return!)
+    draw_rr(im, (10, py + 2, 202, py + 210), 22, fill=hex_rgba(0xFFFFFF, 248), outline=hex_rgba(0x93C5FD, 230))
+    draw_rr(im, (22, py + 14, 78, py + 36), 11, fill=hex_rgba(0xDBEAFE))
+    draw_text_center(im, 50, py + 25, "午餐", 12, "#1D4ED8", bold=True)
+    draw_text_tr(im, 188, py + 17, "点卡返回", 11, "#64748B")
+    draw_text_tl(im, 22, py + 44, "香煎鸡胸配糙米饭", 17, "#0F172A", bold=True)
+    draw_text_tl(im, 22, py + 72, "540 kcal", 24, "#059669", bold=True)
+
+    # 3 equivalent exercise rows
+    ex_rows = [
+        ("慢跑 (MET 8.3)", "46 分钟", 0xECFDF5, "#047857"),
+        ("踢球 (MET 7.0)", "55 分钟", 0xEFF6FF, "#1D4ED8"),
+        ("快走 (MET 3.8)", "101 分钟", 0xFEF3C7, "#B45309"),
+    ]
+    for i, (lbl, mins, bg, col) in enumerate(ex_rows):
+        ry = py + 110 + i * 31
+        draw_rr(im, (20, ry, 192, ry + 25), 10, fill=hex_rgba(bg))
+        draw_text_tl(im, 28, ry + 4, lbl, 12, "#334155")
+        draw_text_tr(im, 184, ry + 4, mins, 12, col, bold=True)
+
+    # Second meal preview card
+    draw_rr(im, (10, py + 222, 202, py + 294), 20, fill=hex_rgba(0xFFFBEB, 245), outline=hex_rgba(0xFDE68A, 220))
+    draw_text_tl(im, 22, py + 232, "早餐 · 140 kcal", 12, "#B45309", bold=True)
+    draw_text_tl(im, 22, py + 254, "水煮蛋 ×2 + 美式黑咖", 14, "#0F172A", bold=True)
     return clip_pill(im)
 
 
 def render_wf_health_body() -> Image.Image:
     im = Image.open(ASSETS / "bg_detail.png").convert("RGBA")
-    _draw_detail_chrome(im, "睡眠与体征", "#0F172A", "实时", ["补剂", "饮食", "体征"], 2, "电94% · 同步09:40")
+    _draw_detail_chrome(im, "睡眠与体征", "#0F172A", "实时", ["补剂", "饮食", "体征"], 2, "电98% · 同步14:50")
 
     py = 112
-    # Sleep card
+    # Sleep + subtle HRV stress subtitle (v4.9)
     draw_rr(im, (10, py + 2, 202, py + 128), 22, fill=hex_rgba(0xFFFFFF, 246), outline=hex_rgba(0xC7D2FE, 220))
     draw_text_tl(im, 24, py + 13, "昨晚睡眠", 14, "#4F46E5", bold=True)
     draw_text_tr(im, 188, py + 13, "71.4kg", 13, "#64748B")
     draw_text_tl(im, 24, py + 40, "7.6 小时", 26, "#0F172A", bold=True)
-    draw_text_tl(im, 24, py + 88, "深睡24% · 静息58", 14, "#475569")
+    draw_text_tl(im, 24, py + 88, "深24% · 静58 · 压42", 13, "#475569", bold=True)
 
-    # 2x2 real-time vitals tiles
     tiles = [
         (10, py + 140, "实时心率", "64", 0xFDA4AF),
         (110, py + 140, "血氧 %", "98", 0x7DD3FC),
@@ -358,60 +398,147 @@ def render_wf_health_body() -> Image.Image:
     return clip_pill(im)
 
 
-# ==================== DARK VELA QUICKAPP SCREENS ====================
+# ==================== PORCELAIN LIGHT VELA QUICKAPP SCREENS (v1.5.5) ====================
 
-def render_rpk_health() -> Image.Image:
-    im = Image.new("RGBA", (W, H), hex_rgba(0x000000))
-    draw_text_top_mid(im, W / 2, 42, "个人健康", 22, "#F8FAFC", bold=True)
-    draw_text_top_mid(im, W / 2, 72, "在线 · 09:40", 13, "#34D399")
+def _porcelain_canvas() -> Image.Image:
+    return Image.new("RGBA", (W, H), hex_rgba(0xEEF4F1))
 
-    cards = [
-        ("饮食 · 高碳日", "余 1620 kcal", "蛋98  碳184  脂46", 0x064E3B, 0x10B981),
-        ("补剂打卡", "已完成 2 / 3", "待服：高纯度深海鱼油", 0x451A03, 0xF59E0B),
-        ("昨晚睡眠", "7.6 小时", "深睡 24% · 静息 58 bpm", 0x1E1B4B, 0x818CF8),
-        ("家庭菜谱", "今日推荐 5 道", "罗宋汤 · 酸菜炖五花肉", 0x1E293B, 0x38BDF8),
-    ]
-    for i, (t1, big, sub, bg, bdr) in enumerate(cards):
-        y = 100 + i * 94
-        draw_rr(im, (10, y, 202, y + 84), 20, fill=hex_rgba(bg, 220), outline=hex_rgba(bdr, 180))
-        draw_text_tl(im, 22, y + 10, t1, 13, "#CBD5E1", bold=True)
-        draw_text_tl(im, 22, y + 30, big, 19, "#FFFFFF", bold=True)
-        draw_text_tl(im, 22, y + 57, sub, 12, "#94A3B8")
+
+def render_rpk_health_porcelain() -> Image.Image:
+    """band-health-rpk v0.5.7 — single-screen Morning Mist Porcelain Light home."""
+    im = _porcelain_canvas()
+    draw_text_top_mid(im, W / 2, 18, "个人健康", 20, "#0F172A", bold=True)
+    draw_text_top_mid(im, W / 2, 44, "在线 · 14:50 · 周期12-15", 11, "#059669", bold=True)
+
+    # Hero diet card (y=68..236)
+    draw_rr(im, (10, 68, 202, 236), 22, fill=hex_rgba(0xFFFFFF), outline=hex_rgba(0xD4E2DA))
+    draw_text_tl(im, 22, 78, "今日饮食 · 高碳日", 13, "#059669", bold=True)
+    draw_text_tr(im, 190, 78, "明细 ›", 12, "#0284C7", bold=True)
+    draw_text_tl(im, 22, 100, "1620", 34, "#0F172A", bold=True)
+    draw_text_tl(im, 114, 118, "余 kcal", 13, "#64748B")
+    draw_rr(im, (22, 148, 190, 156), 4, fill=hex_rgba(0xE2E8F0))
+    draw_rr(im, (22, 148, 132, 156), 4, fill=hex_rgba(0x10B981))
+    draw_text_tl(im, 22, 166, "蛋98  碳184  脂46", 13, "#334155")
+    # Dedicated full-width last-meal bar (zero overlap, clean horizontal margin!)
+    draw_rr(im, (18, 194, 194, 224), 12, fill=hex_rgba(0xFEF3C7))
+    draw_text_center(im, 106, 209, "上次进食 2h15m前 · 540千卡", 11, "#B45309", bold=True)
+
+    # Side-by-side Supplements/Water + Sleep tiles (y=246..364)
+    draw_rr(im, (10, 246, 102, 364), 20, fill=hex_rgba(0xFFFFFF), outline=hex_rgba(0xBAE6FD))
+    draw_text_tl(im, 20, 256, "补剂 & 水", 12, "#0284C7", bold=True)
+    draw_text_tl(im, 20, 280, "水 ×5", 20, "#0369A1", bold=True)
+    draw_text_tl(im, 20, 310, "补剂 2/3", 13, "#059669", bold=True)
+    draw_text_tl(im, 20, 334, "点按打卡 ›", 11, "#64748B")
+
+    draw_rr(im, (110, 246, 202, 364), 20, fill=hex_rgba(0xFFFFFF), outline=hex_rgba(0xC7D2FE))
+    draw_text_tl(im, 120, 256, "昨晚睡眠", 12, "#4F46E5", bold=True)
+    draw_text_tl(im, 120, 280, "7.6h", 22, "#0F172A", bold=True)
+    draw_text_tl(im, 120, 310, "深睡 24%", 13, "#475569")
+    draw_text_tl(im, 120, 334, "静58 · 压42", 11, "#64748B")
+
+    # Cookbook 2-line preview card (y=374..468)
+    draw_rr(im, (10, 374, 202, 468), 20, fill=hex_rgba(0xFFFFFF), outline=hex_rgba(0xFDE68A))
+    draw_text_tl(im, 22, 384, "今日推荐菜谱", 13, "#B45309", bold=True)
+    draw_text_tr(im, 190, 384, "全部 ›", 12, "#0284C7", bold=True)
+    draw_text_tl(im, 22, 410, "· 番茄牛腩罗宋汤", 14, "#0F172A", bold=True)
+    draw_text_tl(im, 22, 436, "· 东北酸菜炖五花肉", 14, "#0F172A", bold=True)
+
+    draw_text_top_mid(im, W / 2, 484, "150ms 静默同步", 11, "#64748B")
     return clip_pill(im)
 
 
-def render_rpk_workbench() -> Image.Image:
-    im = Image.new("RGBA", (W, H), hex_rgba(0x000000))
-    draw_text_top_mid(im, W / 2, 42, "WorkBench", 22, "#F8FAFC", bold=True)
-    draw_text_top_mid(im, W / 2, 72, "在线 · 09:40", 13, "#38BDF8")
+def _draw_focus_chrome(im: Image.Image, title: str, sub: str, active_tab: int) -> None:
+    draw_text_top_mid(im, W / 2, 18, title, 20, "#0F172A", bold=True)
+    draw_text_top_mid(im, W / 2, 44, sub, 11, "#64748B")
 
-    # Needs-me red alert card
-    draw_rr(im, (10, 98, 202, 202), 20, fill=hex_rgba(0x3B0A18), outline=hex_rgba(0xF43F5E, 220))
-    draw_text_tl(im, 22, 108, "待我 · 拍板", 13, "#FDA4AF", bold=True)
-    draw_text_tl(im, 22, 128, "家庭网关端口收敛策略", 15, "#FFFFFF", bold=True)
-    draw_text_tl(im, 22, 152, "推荐：保留内网回环映射", 12, "#FDE68A")
-    draw_text_tl(im, 22, 176, "点按去拍板 ›", 12, "#FB7185", bold=True)
+    # Flat full-width 3-tab bar (y=66..110, w=192)
+    draw_rr(im, (10, 66, 202, 110), 22, fill=hex_rgba(0xFFFFFF), outline=hex_rgba(0xD4E2DA))
+    tab_defs = [("番茄", 0xE11D48), ("拉伸", 0x059669), ("壶铃", 0xEA580C)]
+    for i, (lbl, col) in enumerate(tab_defs):
+        tx = 14 + i * 62
+        if i == active_tab:
+            draw_rr(im, (tx, 70, tx + 60, 106), 18, fill=hex_rgba(col))
+            draw_text_center(im, tx + 30, 88, lbl, 14, "#FFFFFF", bold=True)
+        else:
+            draw_text_center(im, tx + 30, 88, lbl, 14, "#475569", bold=True)
+
+    draw_text_top_mid(im, W / 2, 486, "番茄2 · 拉伸3 · 壶铃1", 11, "#64748B")
+
+
+def render_rpk_focus_pomodoro() -> Image.Image:
+    """band-focus-rpk v0.2.7 — Pomodoro tab with lightweight amber stress whisper."""
+    im = _porcelain_canvas()
+    _draw_focus_chrome(im, "专注番茄", "在线 · 久坐42分 · 压66", 0)
 
     # NOW card
-    draw_rr(im, (10, 212, 202, 304), 20, fill=hex_rgba(0x0F254A), outline=hex_rgba(0x3B82F6, 220))
-    draw_text_tl(im, 22, 222, "NOW 焦点", 13, "#93C5FD", bold=True)
-    draw_text_tl(im, 22, 242, "补齐 SleepDetails v6\n解析与回填单测", 15, "#FFFFFF", bold=True, spacing=3)
-    draw_text_tl(im, 22, 282, "点开可完成 / 清空", 11, "#60A5FA")
+    draw_rr(im, (10, 120, 202, 198), 20, fill=hex_rgba(0xFFFFFF), outline=hex_rgba(0xFECDD3))
+    draw_text_tl(im, 22, 130, "关联 NOW", 13, "#E11D48", bold=True)
+    draw_text_tr(im, 190, 131, "今日 2 个", 12, "#64748B", bold=True)
+    draw_text_tl(im, 22, 152, "整理 3 轴步态标定与\n续航审计报告", 14, "#0F172A", bold=True, spacing=3)
 
-    # 3-stat row
-    stats = [("1", "进行中", 0x1E3A8A), ("1", "待我", 0x7F1D1D), ("6", "待办", 0x1E293B)]
-    for i, (num, lbl, bg) in enumerate(stats):
-        sx = 10 + i * 66
-        draw_rr(im, (sx, 314, sx + 60, 368), 16, fill=hex_rgba(bg))
-        draw_text_center(im, sx + 30, 332, num, 18, "#FFFFFF", bold=True)
-        draw_text_center(im, sx + 30, 354, lbl, 11, "#CBD5E1")
+    # Timer card with lightweight stress whisper (NO extra stress card!)
+    draw_rr(im, (10, 208, 202, 344), 24, fill=hex_rgba(0xFFFFFF), outline=hex_rgba(0xD4E2DA))
+    draw_text_center(im, W / 2, 250, "15:00", 46, "#0F172A", bold=True)
+    draw_text_top_mid(im, W / 2, 286, "上次 92分(S) · 较均值 +6分", 12, "#059669", bold=True)
+    draw_text_top_mid(im, W / 2, 308, "压66偏紧 · 建议15分轻量任务", 12, "#D97706", bold=True)
 
-    # Next task card
-    draw_text_tl(im, 14, 378, "高优待办", 13, "#94A3B8", bold=True)
-    draw_rr(im, (10, 400, 202, 476), 18, fill=hex_rgba(0x111827), outline=hex_rgba(0x334155))
-    draw_text_tl(im, 22, 410, "P1", 12, "#F87171", bold=True)
-    draw_text_tr(im, 188, 410, "READY", 11, "#64748B")
-    draw_text_tl(im, 22, 430, "升级离线队列自动回传\n与防抖节流策略", 14, "#F1F5F9", spacing=3)
+    # Duration pills (15m auto-highlighted!)
+    for i, m in enumerate([15, 25, 50]):
+        px = 10 + i * 66
+        on = m == 15
+        draw_rr(
+            im,
+            (px, 356, px + 60, 396),
+            20,
+            fill=hex_rgba(0xFFE4E6 if on else 0xFFFFFF),
+            outline=hex_rgba(0xFB7185 if on else 0xCBD5E1),
+        )
+        draw_text_center(im, px + 30, 376, f"{m}分", 14, "#BE123C" if on else "#475569", bold=True)
+
+    # Primary CTA
+    draw_rr(im, (20, 412, 192, 464), 26, fill=hex_rgba(0xE11D48))
+    draw_text_center(im, W / 2, 438, "开始专注", 17, "#FFFFFF", bold=True)
+    return clip_pill(im)
+
+
+def render_rpk_focus_break() -> Image.Image:
+    """band-focus-rpk v0.2.7 — 3-Axis 20Hz Calibrated Walking Gait Stretch."""
+    im = _porcelain_canvas()
+    _draw_focus_chrome(im, "起身拉伸", "在线 · 久坐58分 · 压42", 1)
+
+    draw_rr(im, (10, 124, 202, 392), 22, fill=hex_rgba(0xFFFFFF), outline=hex_rgba(0xD4E2DA))
+    draw_text_tl(im, 22, 138, "第 3/4 步", 14, "#059669", bold=True)
+    draw_text_tr(im, 190, 139, "3轴20Hz", 12, "#0284C7", bold=True)
+    draw_text_top_mid(im, W / 2, 174, "走动并接杯水", 19, "#0F172A", bold=True)
+    draw_text_center(im, W / 2, 238, "00:46", 46, "#059669", bold=True)
+    draw_text_top_mid(im, W / 2, 282, "第3步已走 18 步 · 步态已确认", 12, "#334155", bold=True)
+
+    draw_rr(im, (24, 316, 188, 348), 16, fill=hex_rgba(0xDCFCE7))
+    draw_text_center(im, W / 2, 332, "实测: 走动步态 · 18步", 13, "#047857", bold=True)
+    draw_text_top_mid(im, W / 2, 360, "换节长+短双震 · 兼容端杯走", 11, "#64748B")
+
+    draw_rr(im, (20, 412, 192, 460), 24, fill=hex_rgba(0xFFFFFF), outline=hex_rgba(0xFDA4AF))
+    draw_text_center(im, W / 2, 436, "取消拉伸", 15, "#BE123C", bold=True)
+    return clip_pill(im)
+
+
+def render_rpk_focus_kettlebell() -> Image.Image:
+    """band-focus-rpk v0.2.7 — Daily 2-min Kettlebell 3-Axis 20Hz Rep Counter."""
+    im = _porcelain_canvas()
+    _draw_focus_chrome(im, "每日壶铃", "在线 · 状态良好 · 压42", 2)
+
+    draw_rr(im, (10, 124, 202, 392), 22, fill=hex_rgba(0xFFFFFF), outline=hex_rgba(0xFED7AA))
+    draw_text_tl(im, 22, 138, "16kg · 01:12", 14, "#EA580C", bold=True)
+    draw_text_tr(im, 190, 139, "3轴20Hz", 12, "#0284C7", bold=True)
+    draw_text_center(im, W / 2, 224, "28", 58, "#EA580C", bold=True)
+    draw_text_top_mid(im, W / 2, 272, "次 · 448 kg", 15, "#475569", bold=True)
+
+    draw_rr(im, (28, 312, 184, 346), 17, fill=hex_rgba(0xFFEDD5))
+    draw_text_center(im, W / 2, 329, "峰2.9g · 频23/分", 13, "#C2410C", bold=True)
+    draw_text_top_mid(im, W / 2, 360, "g0=9.30 标定 · 每下短震确认", 11, "#64748B")
+
+    draw_rr(im, (20, 412, 192, 462), 25, fill=hex_rgba(0x059669))
+    draw_text_center(im, W / 2, 437, "结束并保存记录", 16, "#FFFFFF", bold=True)
     return clip_pill(im)
 
 
@@ -425,7 +552,6 @@ def frame_band11(screen: Image.Image) -> Image.Image:
     fh = H + bezel * 2 + pad * 2
     canvas = Image.new("RGBA", (fw, fh), (0, 0, 0, 0))
 
-    # Soft studio drop shadow
     sh = Image.new("RGBA", (fw, fh), (0, 0, 0, 0))
     sd = ImageDraw.Draw(sh)
     sd.rounded_rectangle(
@@ -436,7 +562,6 @@ def frame_band11(screen: Image.Image) -> Image.Image:
     sh = sh.filter(ImageFilter.GaussianBlur(14))
     canvas.alpha_composite(sh)
 
-    # Outer metallic rim
     draw_rr(
         canvas,
         (pad - 2, pad - 2, fw - pad + 2, fh - pad + 2),
@@ -445,7 +570,6 @@ def frame_band11(screen: Image.Image) -> Image.Image:
         outline=(148, 163, 184, 255),
         width=2,
     )
-    # Deep obsidian glass bezel
     draw_rr(
         canvas,
         (pad + 2, pad + 2, fw - pad - 2, fh - pad - 2),
@@ -453,12 +577,10 @@ def frame_band11(screen: Image.Image) -> Image.Image:
         fill=(15, 23, 42, 255),
     )
 
-    # Paste active AMOLED pill screen
     sx = pad + bezel
     sy = pad + bezel
     canvas.alpha_composite(screen, (sx, sy))
 
-    # Subtle specular rim highlight on top glass arc
     gl = Image.new("RGBA", (fw, fh), (0, 0, 0, 0))
     gd = ImageDraw.Draw(gl)
     gd.rounded_rectangle(
@@ -520,11 +642,11 @@ def compose_gallery(
 
 def main() -> None:
     compose_gallery(
-        title="个人中枢 v4.2 · 晨雾瓷白交互表盘",
-        subtitle="Xiaomi Smart Band 11 (212×520) · Lua + LVGL · 4× 超采样底图 · 满屏圆弧利用",
+        title="个人中枢 v4.9 · 晨雾瓷白交互表盘",
+        subtitle="Xiaomi Smart Band 11 (212×520) · Lua + LVGL · 25s 脏检查省电 · 底弧轻量 HRV 压力感知",
         items=[
-            (render_wf_home(alert_mode=False), "主表盘 · 静谧 NOW 态", "待我清零后 NOW 焦点自动置顶"),
-            (render_wf_home(alert_mode=True), "主表盘 · 待我红警态", "有待拍板事项自动切换玫瑰红警示"),
+            (render_wf_home(alert_mode=False, high_stress=False), "主表盘 · 静谧 NOW 态", "待我清零 NOW 置顶 · 底弧松弛压42"),
+            (render_wf_home(alert_mode=True, high_stress=True), "主表盘 · 待我红警 + 高压", "待拍板红警 · 底弧轻提示需呼吸放松"),
             (render_wf_wb_needsme(), "WorkBench · 腕上拍板", "精简提炼推荐方案 · 防误触按钮"),
             (render_wf_wb_task_detail(), "WorkBench · 任务详情", "全文展示 · 一键设 NOW / 完成 / 推迟"),
         ],
@@ -533,26 +655,29 @@ def main() -> None:
     )
 
     compose_gallery(
-        title="表盘内置「个人健康」三页签交互中枢",
-        subtitle="离线可点按补剂打卡 · 营养余额与家庭菜谱 · SleepDetails v6 昨晚睡眠 + 实时传感器",
+        title="表盘内置「个人健康」交互中枢（v4.9）",
+        subtitle="常驻喝水 ×8 + 5 秒防误触撤销 · 饮食热量与等价运动量明细 · SleepDetails v6 + 轻量压力",
         items=[
-            (render_wf_health_supp(), "补剂一键打卡", "点按即勾选并排队同步至 NAS"),
-            (render_wf_health_diet(), "饮食与家庭菜谱", "剩余热量/三宏量进度条 + 菜谱翻页"),
-            (render_wf_health_body(), "睡眠与实时体征", "v6 睡眠分期 + 心率/血氧/步数/千卡"),
+            (render_wf_health_supp_water(), "喝水 ×8 & 补剂 5s 撤销", "常驻水蓝喝水卡 · 5 秒内再点可撤销"),
+            (render_wf_health_diet(), "饮食与家庭菜谱", "剩余热量/三宏量进度条 · 点看已吃明细"),
+            (render_wf_health_meal_detail(), "单餐热量 & 等价运动量", "按体重 MET 换算慢跑 / 踢球 / 快走分钟"),
+            (render_wf_health_body(), "睡眠与实时体征", "v6 睡眠分期 + 轻压力 + 实时心率/血氧"),
         ],
         out_path=OUT_DIR / "health-hub.png",
         dark_stage=False,
     )
 
     compose_gallery(
-        title="双定制 Vela 快应用（支持 0.45s 静默同步自动退回表盘）",
-        subtitle="BT Classic SPP 直连 NAS · 变化检测触发同步 · 手动打开常驻交互",
+        title="晨雾瓷白 Vela 快应用套件（v1.5.5）",
+        subtitle="全量浅色无 Dark Mode · 150ms 静默同步回退 · 真机标定 3 轴 20Hz 步态拉伸与每日壶铃",
         items=[
-            (render_rpk_health(), "个人健康 v0.3.4", "5 页面完整健康管理与打卡回传"),
-            (render_rpk_workbench(), "WorkBench v0.1.7", "待我处理拍板 + NOW 焦点 + 高优待办"),
+            (render_rpk_health_porcelain(), "个人健康 v0.5.7", "一屏无滚动瓷白首页 · 上次进食回溯"),
+            (render_rpk_focus_pomodoro(), "专注起身 · 番茄钟", "关联 NOW · 轻压力建议 15 分轻任务"),
+            (render_rpk_focus_break(), "专注起身 · 3轴步态拉伸", "换节双震 · 兼容端杯走步态核验"),
+            (render_rpk_focus_kettlebell(), "专注起身 · 每日壶铃", "2 分钟 3 轴 20Hz 峰谷自动计次"),
         ],
         out_path=OUT_DIR / "quickapps-companion.png",
-        dark_stage=True,
+        dark_stage=False,
     )
 
 

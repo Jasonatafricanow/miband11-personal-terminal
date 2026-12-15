@@ -15,13 +15,13 @@
 
 ![个人中枢晨雾瓷白交互表盘](docs/screenshots/hero-watchface.png)
 
-### 2. 表盘内置「个人健康」三页签交互中枢（含饮食明细、5 秒防误触喝水 ×8 与轻量压力提示）
+### 2. 表盘内置「个人健康」交互中枢（含喝水 ×8、5 秒撤销、饮食运动量明细与轻量压力）
 
-![表盘内置个人健康三页签交互中枢](docs/screenshots/health-hub.png)
+![表盘内置个人健康交互中枢](docs/screenshots/health-hub.png)
 
-### 3. 定制晨雾瓷白 Vela 快应用套件（变化触发 0.15s 静默同步退回表盘）
+### 3. 晨雾瓷白 Vela 快应用套件（全浅色无 Dark Mode · 150ms 静默退回 · 3 轴步态拉伸与每日壶铃）
 
-![定制 Vela 快应用套件](docs/screenshots/quickapps-companion.png)
+![晨雾瓷白 Vela 快应用套件](docs/screenshots/quickapps-companion.png)
 
 > 注：以上展示图由 [scripts/render_showcase.py](scripts/render_showcase.py) 直接基于表盘真实 4× 超采样底图（`wf_assets/bg_*.png`）与精确 LVGL 坐标 1:1 像素级渲染生成（已采用脱敏示例数据）。
 
@@ -110,9 +110,11 @@ miband11-personal-terminal/
 ├── band-workbench-rpk/           # Vela 快应用「WorkBench v0.1.9」（游标防重放 / 待我拍板 / NOW / 150ms 自动回退）
 ├── band-focus-rpk/               # Vela 快应用「专注起身 v0.2.7」（全瓷白浅色 / 压力感知番茄钟 / 真机标定3轴20Hz步态核验拉伸 & 壶铃）
 ├── band-football-rpk/            # Vela 快应用「足球状态 v0.2.0」（全瓷白浅色 / 50Hz IMU 15m 折返波形 / 赛后复盘）
-├── scripts/render_showcase.py    # 1:1 像素级手环 11 展示图渲染脚本
-├── docs/screenshots/             # README 高保真展示图
-├── DEV_LOG.md                    # 从零接管到 v1.5.4 的全周期开发日志与 31 个实机踩坑/硬件卡点复盘
+├── scripts/render_showcase.py    # 1:1 像素级手环 11 展示图渲染脚本（v1.5.5 全瓷白 12 屏）
+├── docs/
+│   ├── screenshots/              # README 高保真展示图（hero-watchface / health-hub / quickapps-companion）
+│   └── BATTERY_OPTIMIZATION_REPORT.md  # 12.5h 实机续航审计与两轮省电优化报告（1.04%/h → ~0.12%/h）
+├── DEV_LOG.md                    # 从零接管到 v1.5.5 的全周期开发日志与 32 个实机踩坑/硬件卡点复盘
 └── LICENSE                       # MIT 开源许可证
 ```
 
@@ -184,11 +186,12 @@ npm run build
 
 ---
 
-## 完整开发与踩坑日志
+## 完整开发日志与续航优化报告
 
-想了解从 **BLE 鉴权失败切换 BT Classic SPP**、**逆向 `SleepDetails v6` / `DailyDetails v4`**、**将耗电从 `1.04%/h` 压到 `0.22%/h`**，到 **6 轴 IMU 壶铃计次、隐藏原生压力图标并后台开启全天 HRV 监测** 的全部 28 个实机踩坑细节，请直接阅读：
+想了解从 **BLE 鉴权失败切换 BT Classic SPP**、**逆向 `SleepDetails v6` / `DailyDetails v4`**、**将日常耗电从 `1.04%/h` 压到 `~0.12%/h`**，到 **两轮 16 秒真机 3 轴 20Hz 步态标定与隐身全天 HRV 压力感知** 的全部细节，请阅读：
 
 - **[DEV_LOG.md](DEV_LOG.md)** — 从零接管至 `v1.5.5` 全 15 阶段迭代、双轮真机传感器标定与 32 个硬核踩坑全景复盘
+- **[docs/BATTERY_OPTIMIZATION_REPORT.md](docs/BATTERY_OPTIMIZATION_REPORT.md)** — 12.5h 实机电量时间线、事件账单、两轮省电优化明细与净周期验收计划
 
 ---
 
