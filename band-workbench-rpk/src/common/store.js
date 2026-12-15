@@ -5,6 +5,7 @@ import app from "@system.app";
 
 const CACHE_KEY = "workbench_band_v2";
 const SNOOZE_KEY = "workbench_snoozed_nm_v1";
+const PENDING_CURSOR_KEY = "wf_pending_wb_cursor_v1";
 
 export const DEFAULT_WB = {
   kind: "wb_today",
@@ -36,7 +37,8 @@ if (!_G.__WB_STORE__) {
     conn: null,
     connStatus: "离线",
     listeners: [],
-    inited: false
+    inited: false,
+    flushing: false
   };
 }
 const S = _G.__WB_STORE__;
@@ -212,61 +214,106 @@ function flushWatchfacePendingWb(onDone) {
     finish(false);
     return;
   }
-  try {
-    file.readText({
-      uri: "internal://files/wf_pending_wb.txt",
-      success: (res) => {
-        const txt = res && res.text ? String(res.text).trim() : "";
-        if (!txt) {
-          finish(false);
-          return;
-        }
-        const rows = txt.split(/\r?\n/);
-        let sent = 0;
-        for (let i = 0; i < rows.length; i++) {
-          const p = rows[i].split("|");
-          if (p[0] === "dec" && p[1]) {
-            try {
-              c.send({
-                data: {
-                  cmd: "wb_decision",
-                  requestId: p[1],
-                  itemType: p[2] || "human_action",
-                  decision: p[3] || "approve_rec",
-                  label: p[4] || ""
-                }
-              });
-              sent++;
-            } catch (e) {}
-          } else if (p[0] === "act" && p[1]) {
-            try {
-              c.send({
-                data: {
-                  cmd: "wb_action",
-                  action: p[1],
-                  taskId: p[2] || ""
-                }
-              });
-              sent++;
-            } catch (e) {}
+  if (S.flushing) {
+    return;
+  }
+  S.flushing = true;
+
+  // Use a persistent @system.storage byte cursor so watchface-created wf_pending_wb.txt
+  // lines are processed at most once even when cross-sandbox file.delete fails.
+  const runPendingRead = (cursorLen) => {
+    try {
+      file.readText({
+        uri: "internal://files/wf_pending_wb.txt",
+        success: (res) => {
+          const raw = res && res.text ? String(res.text) : "";
+          const totalLen = raw.length;
+          if (!raw.trim()) {
+            try { storage.set({ key: PENDING_CURSOR_KEY, value: "0" }); } catch (e) {}
+            S.flushing = false;
+            finish(false);
+            return;
           }
+          const startPos = (cursorLen > 0 && cursorLen <= totalLen) ? cursorLen : 0;
+          const tail = raw.slice(startPos).trim();
+          try { storage.set({ key: PENDING_CURSOR_KEY, value: String(totalLen) }); } catch (e) {}
+          // Best-effort delete; only reset cursor if deletion actually succeeds
+          try {
+            file.delete({
+              uri: "internal://files/wf_pending_wb.txt",
+              success: () => {
+                try { storage.set({ key: PENDING_CURSOR_KEY, value: "0" }); } catch (e) {}
+              }
+            });
+          } catch (e) {}
+
+          if (!tail) {
+            S.flushing = false;
+            finish(false);
+            return;
+          }
+          const rows = tail.split(/\r?\n/);
+          let sent = 0;
+          for (let i = 0; i < rows.length; i++) {
+            const p = rows[i].split("|");
+            if (p[0] === "dec" && p[1]) {
+              try {
+                c.send({
+                  data: {
+                    cmd: "wb_decision",
+                    requestId: p[1],
+                    itemType: p[2] || "human_action",
+                    decision: p[3] || "approve_rec",
+                    label: p[4] || "",
+                    fromQueue: true
+                  }
+                });
+                sent++;
+              } catch (e) {}
+            } else if (p[0] === "act" && p[1]) {
+              try {
+                c.send({
+                  data: {
+                    cmd: "wb_action",
+                    action: p[1],
+                    taskId: p[2] || "",
+                    fromQueue: true
+                  }
+                });
+                sent++;
+              } catch (e) {}
+            }
+          }
+          S.flushing = false;
+          finish(sent > 0);
+        },
+        fail: () => {
+          S.flushing = false;
+          finish(false);
         }
-        try {
-          file.writeText({ uri: "internal://files/wf_pending_wb.txt", text: "" });
-        } catch (e) {}
-        finish(sent > 0);
-      },
-      fail: () => finish(false)
+      });
+    } catch (e) {
+      S.flushing = false;
+      finish(false);
+    }
+  };
+
+  try {
+    storage.get({
+      key: PENDING_CURSOR_KEY,
+      success: (curVal) => runPendingRead(parseInt(curVal || "0", 10) || 0),
+      fail: () => runPendingRead(0)
     });
   } catch (e) {
-    finish(false);
+    runPendingRead(0);
   }
 }
 
-function flushThenSync() {
+export function flushThenSync() {
+  if (S.flushing) return;
   flushWatchfacePendingWb((hadPending) => {
     if (hadPending) {
-      setTimeout(() => requestSync(), 350);
+      setTimeout(() => requestSync(true), 500);
     } else {
       requestSync();
     }

@@ -93,7 +93,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_dm = sub.add_parser("ble-daemon", help="Continuous study daemon: SPP auto-reconnect, sleep/vitals sync, live RPK bridge")
     p_dm.add_argument("--mac", default="", help="Override MIBAND_BLE_MAC")
-    p_dm.add_argument("--health-interval", type=int, default=600, help="Seconds between activity/sleep pulls (default 600)")
+    p_dm.add_argument("--health-interval", type=int, default=900, help="Seconds between activity/sleep pulls (default 900)")
     p_dm.add_argument("--ui-interval", type=int, default=120, help="Seconds between Calendar widget refresh checks (default 120)")
     p_dm.add_argument("--sync-calendar", action="store_true", help="Also push summary cards to native Calendar widget")
     p_dm.add_argument(
@@ -112,6 +112,12 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         default=180,
         help="Minimum seconds between auto-push launches per QuickApp (default 180)",
+    )
+    p_dm.add_argument(
+        "--queue-sweep-interval",
+        type=int,
+        default=2700,
+        help="Seconds between idle watchface queue sweeps per QuickApp (default 2700; 0 disables)",
     )
     p_dm.add_argument(
         "--rpk-packages",
@@ -354,6 +360,7 @@ def main(argv: list[str] | None = None) -> int:
             coordinator = AutoPushCoordinator(
                 AutoPushStateStore(config.data_dir / "auto_push_state.json"),
                 cooldown_sec=float(args.auto_push_cooldown),
+                queue_sweep_interval_sec=float(args.queue_sweep_interval),
             )
 
             while True:
@@ -386,6 +393,7 @@ def main(argv: list[str] | None = None) -> int:
                     init_m = time.monotonic()
                     # Trigger initial health/UI sync immediately even right after host reboot
                     last_health_ts = init_m - args.health_interval
+                    last_battery_ts = init_m
                     last_ui_ts = init_m - args.ui_interval
                     last_push_check_ts = init_m - max(0, args.auto_push_interval - 10)
                     follow_up_push = False
@@ -442,6 +450,16 @@ def main(argv: list[str] | None = None) -> int:
                             except Exception as exc:
                                 log.warning("Health sync cycle error: %s", exc)
                                 last_health_ts = time.monotonic()
+
+                        # 1b. Hourly battery telemetry sample for drain tracking (1 tiny packet/hr)
+                        if time.monotonic() - last_battery_ts >= 3600:
+                            try:
+                                bat_now = await client.fetch_battery()
+                                if bat_now:
+                                    log.info("Battery check: %s%% (state=%s)", bat_now.level, bat_now.state)
+                            except Exception as exc:
+                                log.debug("Hourly battery check error: %s", exc)
+                            last_battery_ts = time.monotonic()
 
                         # 2. Optional Calendar widget refresh when summary changes
                         if args.sync_calendar and (time.monotonic() - last_ui_ts >= args.ui_interval):

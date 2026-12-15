@@ -90,6 +90,7 @@ import {
   reloadFromStorage,
   subscribe,
   requestSync,
+  flushThenSync,
   setSelectedTask,
   setSelectedNeedsMe,
   restoreSnoozedNeedsMe
@@ -115,7 +116,7 @@ export default {
   onShow() {
     initStore();
     reloadFromStorage();
-    requestSync();
+    flushThenSync();
   },
 
   onDestroy() {

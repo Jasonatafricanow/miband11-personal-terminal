@@ -110,7 +110,7 @@ class AutoPushCoordinator:
         cooldown_sec: float = 180.0,
         auto_close_window_sec: float = 6.0,
         failed_retry_sec: float = 30.0,
-        queue_sweep_interval_sec: float = 900.0,
+        queue_sweep_interval_sec: float = 2700.0,
     ) -> None:
         self.state_store = state_store
         self.cooldown_sec = float(cooldown_sec)
@@ -124,9 +124,12 @@ class AutoPushCoordinator:
         self._pending_auto_close: dict[str, tuple[float, float]] = {}
 
     def reset_connection_state(self) -> None:
-        """Clear transient per-connection auto-close state on reconnect."""
+        """Clear transient per-connection auto-close state on reconnect.
+
+        Preserves `_last_sweep_ts` so brief BT reconnect blips do not spam-wake
+        every QuickApp with an immediate queue sweep.
+        """
         self._pending_auto_close.clear()
-        self._last_sweep_ts.clear()
 
     def prune_expired(self, now: float) -> None:
         expired = [pkg for pkg, (_armed, dl) in self._pending_auto_close.items() if now > dl]
@@ -399,7 +402,10 @@ async def handle_rpk_command(
         return result
 
     if cmd_name == "wb_action":
-        coordinator.cancel_auto_close(pkg_id or WORKBENCH_PKG)
+        if msg.get("fromQueue"):
+            coordinator.extend_auto_close(pkg_id or WORKBENCH_PKG, now_m, extra_sec=3.0)
+        else:
+            coordinator.cancel_auto_close(pkg_id or WORKBENCH_PKG)
         status, wb = await asyncio.to_thread(
             wb_action_fn,
             config,
@@ -410,6 +416,7 @@ async def handle_rpk_command(
         logger.info("Forwarded WorkBench action %s -> HTTP %s", msg.get("action"), status)
         if wb.get("ok"):
             coordinator.mark_synced(WORKBENCH_PKG, content_hash(wb))
+        coordinator.note_sync_activity(WORKBENCH_PKG, now_m)
         if ref:
             await client.reply_rpk_json(ref, wb)
         return result
@@ -438,7 +445,10 @@ async def handle_rpk_command(
         return result
 
     if cmd_name == "wb_decision":
-        coordinator.cancel_auto_close(pkg_id or WORKBENCH_PKG)
+        if msg.get("fromQueue"):
+            coordinator.extend_auto_close(pkg_id or WORKBENCH_PKG, now_m, extra_sec=3.0)
+        else:
+            coordinator.cancel_auto_close(pkg_id or WORKBENCH_PKG)
         status, wb = await asyncio.to_thread(
             wb_decision_fn,
             config,
@@ -450,6 +460,7 @@ async def handle_rpk_command(
         logger.info("Recorded WorkBench wrist decision %s (%s) -> %s", msg.get("requestId"), msg.get("decision"), status)
         if wb.get("ok"):
             coordinator.mark_synced(WORKBENCH_PKG, content_hash(wb))
+        coordinator.note_sync_activity(WORKBENCH_PKG, now_m)
         if ref:
             await client.reply_rpk_json(ref, wb)
         return result

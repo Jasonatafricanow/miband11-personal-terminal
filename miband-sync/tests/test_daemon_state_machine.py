@@ -319,3 +319,97 @@ def test_slow_builder_clock_prequeued_manual_open_and_nutrition_outage(tmp_path:
 
     asyncio.run(_run())
 
+
+def test_wb_queued_actions_preserve_auto_close_and_reconnect_keeps_sweep_timer(tmp_path: Path) -> None:
+    async def _run() -> None:
+        cfg = _make_config(tmp_path)
+        store = HealthRawStore(tmp_path / "health_raw.db")
+        coord = AutoPushCoordinator(
+            AutoPushStateStore(tmp_path / "state.json"),
+            cooldown_sec=180.0,
+            auto_close_window_sec=6.0,
+            queue_sweep_interval_sec=2700.0,
+        )
+        client = FakeBandClient()
+        wb_payload = {"ok": True, "updatedAt": "12:00", "counts": {"doing": 1}, "items": []}
+
+        # 1. Auto-push launches WorkBench at t=100
+        launched, _ = await maybe_auto_push_once(
+            client,
+            store,
+            cfg,
+            coord,
+            {WORKBENCH_PKG},
+            now=100.0,
+            build_wb_fn=lambda _c: wb_payload,
+        )
+        assert launched == WORKBENCH_PKG
+
+        # 2. Queued wb_action (fromQueue=True) extends autoClose rather than cancelling it
+        ref_wb = RpkAppRef(WORKBENCH_PKG, b"\x02")
+        await handle_rpk_command(
+            client,
+            store,
+            cfg,
+            coord,
+            ref_wb,
+            json.dumps({"cmd": "wb_action", "action": "set_now", "taskId": "t1", "fromQueue": True}).encode(),
+            now=101.0,
+            wb_action_fn=lambda _c, **_kw: (200, wb_payload),
+        )
+        # Follow-up wb_today still receives autoClose=True
+        res_wb = await handle_rpk_command(
+            client,
+            store,
+            cfg,
+            coord,
+            ref_wb,
+            json.dumps({"cmd": "wb_today"}).encode(),
+            now=102.0,
+            wb_action_fn=lambda _c, **_kw: (200, wb_payload),
+            build_wb_fn=lambda _c: wb_payload,
+        )
+        assert res_wb["auto_closed"] is True
+        assert client.replies[-1][1].get("autoClose") is True
+
+        # 3. Brief BT reconnect clears pending auto-close but preserves _last_sweep_ts
+        coord.reset_connection_state()
+        assert coord.needs_queue_sweep(WORKBENCH_PKG, 150.0) is False
+        assert coord.needs_queue_sweep(WORKBENCH_PKG, 2810.0) is True
+
+        # 4. Interactive wb_decision (no fromQueue) STILL cancels autoClose
+        wb_v2 = {"ok": True, "updatedAt": "12:10", "counts": {"doing": 2}, "items": []}
+        launched2, _ = await maybe_auto_push_once(
+            client,
+            store,
+            cfg,
+            coord,
+            {WORKBENCH_PKG},
+            now=400.0,
+            build_wb_fn=lambda _c: wb_v2,
+        )
+        assert launched2 == WORKBENCH_PKG
+        await handle_rpk_command(
+            client,
+            store,
+            cfg,
+            coord,
+            ref_wb,
+            json.dumps({"cmd": "wb_decision", "requestId": "r1", "decision": "approve_rec"}).encode(),
+            now=401.0,
+            wb_decision_fn=lambda _c, **_kw: (200, wb_v2),
+        )
+        res_wb2 = await handle_rpk_command(
+            client,
+            store,
+            cfg,
+            coord,
+            ref_wb,
+            json.dumps({"cmd": "wb_today"}).encode(),
+            now=401.5,
+            build_wb_fn=lambda _c: wb_v2,
+        )
+        assert res_wb2["auto_closed"] is False
+
+    asyncio.run(_run())
+
