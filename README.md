@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
 [![Version](https://img.shields.io/badge/version-v1.5.5-0284c7.svg)](DEV_LOG.md)
 [![Device](https://img.shields.io/badge/device-Mi%20Band%2011%20(4.100.161)-334155.svg)](#验证矩阵单测覆盖-vs-实机验证边界)
-[![Tests](https://img.shields.io/badge/pytest-49%20passed-059669.svg)](#验证矩阵单测覆盖-vs-实机验证边界)
+[![Tests](https://img.shields.io/badge/pytest-55%20passed-059669.svg)](#验证矩阵单测覆盖-vs-实机验证边界)
 
 > 彻底摆脱官方「小米运动健康（Mi Fitness）」强制账号绑定与云端依赖，把 **Xiaomi Smart Band 11（`miwear.watch.q66cn` / 固件 `4.100.161`）** 改造成直连家庭 NAS 与个人电脑的 **去云端健康、任务与专注护航腕上终端**。
 
@@ -40,8 +40,9 @@
 - **跨设备「办公护航 + 专注起身」闭环（`band-focus-rpk v0.2.7`）**：
   - **Windows PC 在线心跳 + `DeskCoach`**：融合手环 4 态、键鼠活跃度、WorkBench `NOW` 心流保护与喝水余量；久坐达标（或高压 ≥75 且久坐 ≥35 分钟）时推送原生 MiWear 亮屏通知（无「在手机上打开」废按钮）并自动拉起「专注起身」。
   - **息屏安全番茄钟 + 真机标定 3 轴 20Hz 步态拉伸与壶铃**：NAS 兜底计时可放心息屏，结束后综合心率平稳度、防犯困、手腕微动、HRV 压力与电脑活跃度给出相对专注评分；2 分钟拉伸支持换节双脉冲震动（`mode: long + short`）、经手环 11 双轮真机标定的 3 轴 20Hz 非响应式牛顿物理判别器（动态重力基线 `g0 ≈ 9.27` + 向心均值门控隔离「绕臂」与「走路」+ 兼容端杯走路的 320–950ms 步频节律核验），并内置 2 分钟每日壶铃峰谷自动计次（12/16/20/24kg）。
-- **隐身全天 HRV 压力感知与 5× 深度续航优化**：
-  - 通过 `DisplayItems (type=2, subtype=29/30)` 将手环精简为 6 个原生图标（隐藏「设置」与「压力」），同时经 `Health.stress (type=8, subtype=15)` 在后台开启全天 HRV 压力监测，以无独立栏目的轻量色阶融入表盘与番茄钟。
+- **隐身全天 HRV 压力感知、智能静息血氧开窗与 5× 深度续航优化**：
+  - 通过 `DisplayItems (type=2, subtype=29/30)` 将手环原生应用折叠入「更多」（保留小组件能力），同时经 `Health.stress (type=8, subtype=15)` 在后台开启全天 HRV 压力监测，以无独立栏目的轻量色阶融入表盘与番茄钟。
+  - **上下文联动「智能静息血氧开窗」（`SmartSpo2Scheduler`）**：实测小米手环 11 固件 `4.100.161` 忽略自定义 `interval` 且不支持 `mode=1`，仅提供 `mode=0(关) / mode=2(静息自动测)`（开启后 ~90–130 秒静息出数）。NAS 守护进程融合手环 4 态与 PC 在线空闲度，仅在**清醒静坐 ≥10 分钟且电脑短暂空闲（默认每 90 分钟）或睡眠中（每 180 分钟）**时下发 `SET_SPO2(2)` 临时开窗 4 分钟，随后自动关闭 `SET_SPO2(0)` 并持久化断连自愈围栏，彻底避免全天红光续航焦虑。
   - 经两轮深度省电优化（`FETCH_TODAY/PAST` 老 `DailyDetails` 增量跳过、持久化 `sweep/healthSync` 时钟防重连唤醒风暴、`@system.storage` 游标防重放、`150ms` `autoClose`、表盘 25s 脏检查、睡眠静默门控与 `VOLATILE_SLEEP_KEYS` 抗压力抖动），日常无 OTA 佩戴实测耗电由 `1.04%/h` 降至 **`~0.12%/h`**（8.3h 仅掉 1%）。
 
 ---
@@ -105,7 +106,7 @@ miband11-personal-terminal/
 │   ├── deploy/                   # 宿主机 systemd 用户服务与启动脚本模板（ble-daemon / football-web 运行边界）
 │   ├── compose.yaml              # Docker 编排（仅跑 HTTP serve + SMB inbox 兜底导入）
 │   ├── scripts/render_wf_assets.py
-│   └── tests/                    # 48 个单元测试（协议/v6&v4解码/4态分类/压力分级与防抖/DeskCoach/专注评分/Lua门禁）
+│   └── tests/                    # 55 个单元测试（协议/v6&v4解码/4态分类/压力分级与防抖/智能血氧开窗/DeskCoach/专注评分/Lua门禁）
 ├── band-health-rpk/              # Vela 快应用「个人健康 v0.5.8」（全瓷白浅色 / 饮食明细 / 喝水 ×8 / 150ms 自动回退）
 ├── band-workbench-rpk/           # Vela 快应用「WorkBench v0.1.10」（游标防重放 / 待我拍板 / NOW / 150ms 自动回退）
 ├── band-focus-rpk/               # Vela 快应用「专注起身 v0.2.8」（全瓷白浅色 / 压力感知番茄钟 / 真机标定3轴20Hz步态核验拉伸 & 壶铃）

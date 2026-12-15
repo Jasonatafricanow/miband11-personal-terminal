@@ -17,6 +17,7 @@ from .config import Config
 from .daemon import (
     AutoPushCoordinator,
     AutoPushStateStore,
+    SmartSpo2Scheduler,
     content_hash,
     handle_rpk_command,
     maybe_auto_push_once,
@@ -31,6 +32,7 @@ from .webhook_pusher import push_days_to_nutrition
 from .watchface_builder import build_dashboard_watchface
 from .workbench_bridge import build_workbench_summary
 from .xiaomi_health import ActivityFileId, commit_parsed_files, parse_activity_file
+from .xiaomi_proto import SPO2_MODE_ALL_DAY, SPO2_MODE_OFF
 from .xiaomi_v2 import XiaomiBleV2Client, build_health_calendar_events
 
 
@@ -73,7 +75,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ble = sub.add_parser("ble-probe", help="Phase 2: safe read-only BLE scan & GATT inspector on NAS hci0")
     p_ble.add_argument("--adapter", default="", help="BlueZ adapter (default from MIBAND_BLE_ADAPTER / hci0)")
     p_ble.add_argument("--mac", default="", help="Exact MAC address")
-    p_ble.add_argument("--mac-suffix", default="", help="MAC suffix filter (default: EE:FF)")
+    p_ble.add_argument("--mac-suffix", default="", help="MAC suffix filter (e.g. EE:FF)")
     p_ble.add_argument("--timeout", type=float, default=12.0, help="Scan timeout seconds")
     p_ble.add_argument("--inspect-gatt", action="store_true", help="Connect read-only and list GATT characteristics")
 
@@ -130,6 +132,29 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         default=55,
         help="Continuous awake sedentary minutes before native wrist stand-up reminder (default 55)",
+    )
+    p_dm.add_argument(
+        "--no-smart-spo2",
+        action="store_true",
+        help="Disable context-aware periodic rest-window SpO2 scheduler",
+    )
+    p_dm.add_argument(
+        "--spo2-interval",
+        type=int,
+        default=5400,
+        help="Minimum seconds between awake rest-window SpO2 checks (default 5400 = 90m)",
+    )
+    p_dm.add_argument(
+        "--spo2-sleep-interval",
+        type=int,
+        default=10800,
+        help="Minimum seconds between sleep rest-window SpO2 checks (default 10800 = 180m)",
+    )
+    p_dm.add_argument(
+        "--spo2-window",
+        type=int,
+        default=240,
+        help="Seconds to keep SpO2 mode=ALL_DAY open per rest window before turning OFF (default 240 = 4m)",
     )
     p_dm.add_argument(
         "--rpk-packages",
@@ -389,6 +414,13 @@ def main(argv: list[str] | None = None) -> int:
                 cooldown_sec=float(args.auto_push_cooldown),
                 queue_sweep_interval_sec=float(args.queue_sweep_interval),
             )
+            smart_spo2_enabled = not args.no_smart_spo2
+            spo2_sched = SmartSpo2Scheduler(
+                coordinator,
+                awake_interval_sec=float(args.spo2_interval),
+                sleep_interval_sec=float(args.spo2_sleep_interval),
+                window_sec=float(args.spo2_window),
+            )
 
             while True:
                 loop = asyncio.get_running_loop()
@@ -419,6 +451,13 @@ def main(argv: list[str] | None = None) -> int:
                         await client.set_notification_screen_on(True)
                     except Exception:
                         pass
+                    if smart_spo2_enabled and spo2_sched.needs_recovery_close():
+                        try:
+                            if await client.set_spo2_mode(SPO2_MODE_OFF):
+                                spo2_sched.mark_closed(count_as_done=False)
+                                log.info("SmartSpO2: closed dangling open window on reconnect -> mode=OFF")
+                        except Exception as exc:
+                            log.warning("SmartSpO2 recovery close error: %s", exc)
                     log.info("Daemon online with %s (battery=%s%%)", mac, bat.level if bat else "?")
 
                     init_m = time.monotonic()
@@ -591,6 +630,46 @@ def main(argv: list[str] | None = None) -> int:
                                 except Exception as exc:
                                     log.warning("DeskCoach check error: %s", exc)
 
+                            # 2c2. Smart SpO2 rest-window scheduler (opens mode=2 for ~4m only when stationary)
+                            if smart_spo2_enabled and not spo2_sched.window_open:
+                                try:
+                                    sp_binfo = await asyncio.to_thread(
+                                        store.classify_band_activity_state, config.device_id
+                                    )
+                                    sp_pc = await asyncio.to_thread(load_pc_presence, config.data_dir)
+                                    sp_last_ms = await asyncio.to_thread(
+                                        store.get_latest_spo2_ts_ms, config.device_id
+                                    )
+                                    ok_open, reason = spo2_sched.should_open_window(
+                                        sp_binfo,
+                                        sp_pc,
+                                        latest_spo2_ts_ms=sp_last_ms,
+                                    )
+                                    if ok_open:
+                                        if await client.set_spo2_mode(SPO2_MODE_ALL_DAY):
+                                            spo2_sched.mark_opened()
+                                            log.info(
+                                                "SmartSpO2: opened %ds rest window (%s) -> mode=ALL_DAY",
+                                                int(spo2_sched.window_sec),
+                                                reason,
+                                            )
+                                    else:
+                                        log.debug("SmartSpO2 skip: %s", reason)
+                                except Exception as exc:
+                                    log.warning("SmartSpO2 open check error: %s", exc)
+
+                        # 2c3. Close active SpO2 rest window promptly once window_sec elapses (<=2s precision)
+                        if smart_spo2_enabled and spo2_sched.should_close_window():
+                            try:
+                                if await client.set_spo2_mode(SPO2_MODE_OFF):
+                                    spo2_sched.mark_closed(count_as_done=True)
+                                    log.info(
+                                        "SmartSpO2: closed rest window after %ds -> mode=OFF",
+                                        int(spo2_sched.window_sec),
+                                    )
+                            except Exception as exc:
+                                log.warning("SmartSpO2 close error: %s", exc)
+
                         # 2d. Check due NAS-backed Focus Pomodoro completion every loop (<=2s precision, screen OFF)
                         try:
                             from datetime import datetime as _dt
@@ -598,6 +677,7 @@ def main(argv: list[str] | None = None) -> int:
                             fstore_due = FocusSessionStore(config.data_dir)
                             due_act = fstore_due.peek_due_session()
                             if due_act is not None:
+                                # Pull fresh today activity right before scoring so final minutes of HR/steps are included
                                 try:
                                     raw_f = await client.fetch_activity_files(
                                         raw_bin_dir=config.data_dir / "raw_bin",
@@ -665,6 +745,13 @@ def main(argv: list[str] | None = None) -> int:
                 except Exception as exc:
                     log.info("Band not reachable or disconnected (%s); retrying in %ds...", exc, backoff)
                 finally:
+                    if smart_spo2_enabled and spo2_sched.window_open and not client.disconnected_event.is_set():
+                        try:
+                            if await client.set_spo2_mode(SPO2_MODE_OFF, timeout=3.0):
+                                spo2_sched.mark_closed(count_as_done=False)
+                                log.info("SmartSpO2: closed active window on shutdown -> mode=OFF")
+                        except Exception:
+                            pass
                     await client.disconnect()
                 await asyncio.sleep(backoff)
                 backoff = min(120, backoff * 2)
@@ -767,6 +854,13 @@ def main(argv: list[str] | None = None) -> int:
                     await client.connect_and_authenticate(timeout=20.0)
                     return await client.install_watchface(built, activate=args.activate)
                 finally:
+                    if smart_spo2_enabled and spo2_sched.window_open and not client.disconnected_event.is_set():
+                        try:
+                            if await client.set_spo2_mode(SPO2_MODE_OFF, timeout=3.0):
+                                spo2_sched.mark_closed(count_as_done=False)
+                                log.info("SmartSpO2: closed active window on shutdown -> mode=OFF")
+                        except Exception:
+                            pass
                     await client.disconnect()
 
             res["install"] = asyncio.run(_run_inst())

@@ -161,6 +161,14 @@ class AutoPushCoordinator:
     def _persist_meta(self) -> None:
         self.state_store.save(self.last_hashes, meta=self._meta)
 
+    def get_meta_section(self, key: str) -> dict[str, Any]:
+        val = self._meta.get(key)
+        return dict(val) if isinstance(val, dict) else {}
+
+    def set_meta_section(self, key: str, value: dict[str, Any]) -> None:
+        self._meta[key] = dict(value)
+        self._persist_meta()
+
     def get_last_health_sync_age(self, *, now_wall: float | None = None) -> float:
         cur = time.time() if now_wall is None else float(now_wall)
         ep = self._meta.get("healthSyncEpoch")
@@ -649,3 +657,136 @@ async def handle_rpk_command(
         return result
 
     return result
+
+
+class SmartSpo2Scheduler:
+    """Context-aware, ultra-low-power SpO2 rest-window scheduler for Mi Band 11.
+
+    Mi Band 11 firmware (4.100.161) ignores custom `interval` values and rejects
+    `mode=SLEEP_ONLY`, exposing only binary `mode=0 (OFF)` vs `mode=2 (ALL_DAY)`.
+    Empirically, switching `mode=0 -> mode=2` while the wrist is stationary triggers
+    a background SpO2 reading within ~90-130 seconds.
+
+    To avoid continuous red-LED battery drain while keeping watchface `氧XX` fresh:
+    - Never opens during `ACTIVE`, `OFF_WRIST`, or `UNKNOWN`.
+    - During `AWAKE_SEDENTARY` (>=10m seated, <=5 recent steps), waits `awake_interval_sec`
+      (default 90m) and prefers moments when the PC is briefly idle (`idleSec >= 20s`)
+      or locked/offline (falling back after `pc_busy_grace_sec` = 20m so continuous typing
+      never starves measurements indefinitely).
+    - During `SLEEP`, uses a relaxed `sleep_interval_sec` (default 180m) so overnight
+      blood oxygen is sampled ~2-3 times with negligible drain.
+    - Opens `mode=2` for `window_sec` (default 240s = 4m), then immediately shuts off
+      `mode=0`. Persists `windowOpen` to `auto_push_state.json` so any disconnect or
+      daemon restart mid-window immediately closes `mode=0` on reconnect (zero LED leak).
+    """
+
+    META_KEY = "spo2"
+
+    def __init__(
+        self,
+        coordinator: AutoPushCoordinator,
+        *,
+        awake_interval_sec: float = 5400.0,
+        sleep_interval_sec: float = 10800.0,
+        window_sec: float = 240.0,
+        min_sedentary_min: int = 10,
+        max_recent_steps: int = 5,
+        pc_idle_prefer_sec: float = 20.0,
+        pc_busy_grace_sec: float = 1200.0,
+    ) -> None:
+        self.coordinator = coordinator
+        self.awake_interval_sec = float(awake_interval_sec)
+        self.sleep_interval_sec = float(sleep_interval_sec)
+        self.window_sec = float(window_sec)
+        self.min_sedentary_min = int(min_sedentary_min)
+        self.max_recent_steps = int(max_recent_steps)
+        self.pc_idle_prefer_sec = float(pc_idle_prefer_sec)
+        self.pc_busy_grace_sec = float(pc_busy_grace_sec)
+        saved = coordinator.get_meta_section(self.META_KEY)
+        self.window_open: bool = bool(saved.get("windowOpen", False))
+        self.opened_at: float = float(saved.get("openedAt") or 0.0)
+        self.last_done_at: float = float(saved.get("lastDoneAt") or 0.0)
+
+    def _save(self) -> None:
+        self.coordinator.set_meta_section(
+            self.META_KEY,
+            {
+                "windowOpen": self.window_open,
+                "openedAt": round(self.opened_at, 1),
+                "lastDoneAt": round(self.last_done_at, 1),
+            },
+        )
+
+    def needs_recovery_close(self) -> bool:
+        """Return True on connect/reconnect if a previous open window was left unclosed."""
+        return self.window_open
+
+    def should_close_window(self, *, now_wall: float | None = None) -> bool:
+        if not self.window_open:
+            return False
+        cur = time.time() if now_wall is None else float(now_wall)
+        return (cur - self.opened_at) >= self.window_sec
+
+    def should_open_window(
+        self,
+        band_state_info: dict[str, Any],
+        pc_presence: dict[str, Any] | None = None,
+        *,
+        latest_spo2_ts_ms: int | None = None,
+        now_wall: float | None = None,
+    ) -> tuple[bool, str]:
+        if self.window_open:
+            return False, "already_open"
+
+        cur = time.time() if now_wall is None else float(now_wall)
+        state = str((band_state_info or {}).get("state") or "UNKNOWN")
+        if state not in ("AWAKE_SEDENTARY", "SLEEP"):
+            return False, f"state={state}"
+
+        eff_interval = self.sleep_interval_sec if state == "SLEEP" else self.awake_interval_sec
+        last_ref = self.last_done_at
+        if latest_spo2_ts_ms and latest_spo2_ts_ms > 0:
+            last_ref = max(last_ref, float(latest_spo2_ts_ms) / 1000.0)
+
+        if last_ref > 0:
+            elapsed = cur - last_ref
+            if elapsed < eff_interval:
+                return False, f"cooldown({int(eff_interval - elapsed)}s)"
+            overdue = elapsed - eff_interval
+        else:
+            overdue = 0.0
+
+        if state == "SLEEP":
+            return True, "sleep_rest"
+
+        # AWAKE_SEDENTARY stillness gating
+        sed_min = int(band_state_info.get("sedentary_minutes") or 0)
+        steps = band_state_info.get("steps")
+        if sed_min < self.min_sedentary_min:
+            return False, f"sedentary_short({sed_min}m)"
+        if steps is not None and int(steps) > self.max_recent_steps:
+            return False, f"recent_steps({int(steps)})"
+
+        if isinstance(pc_presence, dict) and not pc_presence.get("locked", False):
+            idle_sec = float(pc_presence.get("idleSec") or 0.0)
+            if idle_sec < self.pc_idle_prefer_sec:
+                if overdue < self.pc_busy_grace_sec:
+                    return False, f"pc_typing(idle={int(idle_sec)}s,overdue={int(overdue)}s)"
+                return True, "sedentary_grace"
+            return True, f"sedentary_pc_still(idle={int(idle_sec)}s)"
+
+        return True, "sedentary_rest"
+
+    def mark_opened(self, *, now_wall: float | None = None) -> None:
+        cur = time.time() if now_wall is None else float(now_wall)
+        self.window_open = True
+        self.opened_at = cur
+        self._save()
+
+    def mark_closed(self, *, now_wall: float | None = None, count_as_done: bool = True) -> None:
+        cur = time.time() if now_wall is None else float(now_wall)
+        self.window_open = False
+        self.opened_at = 0.0
+        if count_as_done:
+            self.last_done_at = cur
+        self._save()

@@ -962,3 +962,18 @@ class HealthRawStore:
             "focusHint": f_hint,
             "recMin": rec_m,
         }
+
+    def get_latest_spo2_ts_ms(self, device_id: str) -> int | None:
+        """Return epoch ms of the latest minute-level SpO2 sample in activity_minutes."""
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT MAX(ts_ms) AS ts_ms
+                FROM activity_minutes
+                WHERE device_id = ? AND spo2 IS NOT NULL AND spo2 BETWEEN 50 AND 100
+                """,
+                (device_id,),
+            ).fetchone()
+        if row and row["ts_ms"] is not None:
+            return int(row["ts_ms"])
+        return None

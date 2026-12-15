@@ -55,6 +55,8 @@ from .xiaomi_proto import (
     CMD_TYPE_WATCHFACE,
     HEALTH_SUBTYPE_FETCH_PAST,
     HEALTH_SUBTYPE_FETCH_TODAY,
+    HEALTH_SUBTYPE_GET_SPO2,
+    HEALTH_SUBTYPE_SET_SPO2,
     RPK_SUBTYPE_INSTALL,
     RPK_SUBTYPE_INSTALLED,
     RPK_SUBTYPE_LAUNCHED,
@@ -79,6 +81,7 @@ from .xiaomi_proto import (
     decode_command,
     decode_data_upload_ack,
     decode_health_file_ids,
+    decode_health_spo2,
     decode_rpk_install_status,
     decode_rpk_launched,
     decode_rpk_list,
@@ -96,7 +99,9 @@ from .xiaomi_proto import (
     encode_health_ack_file,
     encode_health_fetch_past,
     encode_health_fetch_today,
+    encode_health_get_spo2,
     encode_health_request_file,
+    encode_health_set_spo2,
     encode_notification_push,
     encode_notification_screen_on,
     encode_rpk_install,
@@ -384,7 +389,7 @@ def build_health_calendar_events(summary: dict[str, Any], tz: Any) -> list[BandC
     return events
 
 
-# Verified Mi Band 11 (AA:BB:CC:DD:EE:FF) GATT handles under 0xFE95:
+# Verified Mi Band 11 (firmware 4.100.161) GATT handles under 0xFE95:
 #   0x0016 = 0000005e (RX Notify), 0x0017 = CCCD (0x2902)
 #   0x0019 = 0000005f (TX Write Without Response)
 MIBAND11_RX_HANDLE = 0x0016
@@ -746,6 +751,9 @@ class XiaomiBleV2Client:
         self._health_past_ev = asyncio.Event()
         self._health_today_ids: list[ActivityFileId] = []
         self._health_past_ids: list[ActivityFileId] = []
+        self._spo2_get_ev = asyncio.Event()
+        self._spo2_set_ev = asyncio.Event()
+        self.spo2_config: dict[str, Any] | None = None
         self._activity_assembler = ActivityChunkAssembler()
         self._activity_file_ev = asyncio.Event()
         self._activity_last_file: tuple[ActivityFileId, bytes] | None = None
@@ -896,19 +904,27 @@ class XiaomiBleV2Client:
                 self._battery_ev.set()
                 return
 
-        if cmd.cmd_type == CMD_TYPE_HEALTH and cmd.health_bytes is not None:
-            if cmd.subtype == HEALTH_SUBTYPE_FETCH_TODAY:
-                raw_ids = decode_health_file_ids(cmd.health_bytes)
-                self._health_today_ids = [fid for b in raw_ids if (fid := ActivityFileId.from_bytes(b)).is_valid]
-                logger.info("Health FETCH_TODAY returned %d file IDs", len(self._health_today_ids))
-                self._health_today_ev.set()
+        if cmd.cmd_type == CMD_TYPE_HEALTH:
+            if cmd.subtype == HEALTH_SUBTYPE_SET_SPO2:
+                self._spo2_set_ev.set()
                 return
-            if cmd.subtype == HEALTH_SUBTYPE_FETCH_PAST:
-                raw_ids = decode_health_file_ids(cmd.health_bytes)
-                self._health_past_ids = [fid for b in raw_ids if (fid := ActivityFileId.from_bytes(b)).is_valid]
-                logger.info("Health FETCH_PAST returned %d file IDs", len(self._health_past_ids))
-                self._health_past_ev.set()
-                return
+            if cmd.health_bytes is not None:
+                if cmd.subtype == HEALTH_SUBTYPE_FETCH_TODAY:
+                    raw_ids = decode_health_file_ids(cmd.health_bytes)
+                    self._health_today_ids = [fid for b in raw_ids if (fid := ActivityFileId.from_bytes(b)).is_valid]
+                    logger.info("Health FETCH_TODAY returned %d file IDs", len(self._health_today_ids))
+                    self._health_today_ev.set()
+                    return
+                if cmd.subtype == HEALTH_SUBTYPE_FETCH_PAST:
+                    raw_ids = decode_health_file_ids(cmd.health_bytes)
+                    self._health_past_ids = [fid for b in raw_ids if (fid := ActivityFileId.from_bytes(b)).is_valid]
+                    logger.info("Health FETCH_PAST returned %d file IDs", len(self._health_past_ids))
+                    self._health_past_ev.set()
+                    return
+                if cmd.subtype == HEALTH_SUBTYPE_GET_SPO2:
+                    self.spo2_config = decode_health_spo2(cmd.health_bytes)
+                    self._spo2_get_ev.set()
+                    return
 
         if cmd.cmd_type == CMD_TYPE_WATCHFACE and cmd.watchface_bytes is not None:
             if cmd.subtype == WF_SUBTYPE_LIST:
@@ -1037,6 +1053,25 @@ class XiaomiBleV2Client:
         except asyncio.TimeoutError:
             pass
         return self.battery_info
+
+    async def get_spo2_config(self, timeout: float = 6.0) -> dict[str, Any] | None:
+        self._spo2_get_ev.clear()
+        self.spo2_config = None
+        await self._send_command(encode_health_get_spo2(), encrypted=True)
+        try:
+            await asyncio.wait_for(self._spo2_get_ev.wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            pass
+        return self.spo2_config
+
+    async def set_spo2_mode(self, mode: int, *, interval: int = 0, timeout: float = 6.0) -> bool:
+        self._spo2_set_ev.clear()
+        await self._send_command(encode_health_set_spo2(mode, interval=interval), encrypted=True)
+        try:
+            await asyncio.wait_for(self._spo2_set_ev.wait(), timeout=timeout)
+            return True
+        except asyncio.TimeoutError:
+            return False
 
     async def fetch_rpk_list(self, timeout: float = 6.0) -> list[RpkAppRef]:
         self._rpk_list_ev.clear()

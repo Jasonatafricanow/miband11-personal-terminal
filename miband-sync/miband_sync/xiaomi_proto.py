@@ -168,6 +168,12 @@ HEALTH_SUBTYPE_FETCH_TODAY = 1
 HEALTH_SUBTYPE_FETCH_PAST = 2
 HEALTH_SUBTYPE_FETCH_REQUEST = 3
 HEALTH_SUBTYPE_FETCH_ACK = 5
+HEALTH_SUBTYPE_GET_SPO2 = 8
+HEALTH_SUBTYPE_SET_SPO2 = 9
+
+SPO2_MODE_OFF = 0
+SPO2_MODE_SLEEP_ONLY = 1
+SPO2_MODE_ALL_DAY = 2
 
 RPK_SUBTYPE_LIST = 0
 RPK_SUBTYPE_INSTALL = 1
@@ -500,6 +506,53 @@ def decode_health_file_ids(health_bytes: bytes) -> list[bytes]:
     if not raw or (len(raw) % 7) != 0:
         return []
     return [raw[i : i + 7] for i in range(0, len(raw), 7)]
+
+
+def encode_health_get_spo2() -> bytes:
+    """Encode Health.GET_SPO2_CONFIG (type=8, subtype=8)."""
+    return encode_command(CMD_TYPE_HEALTH, HEALTH_SUBTYPE_GET_SPO2)
+
+
+def encode_health_set_spo2(
+    mode: int,
+    *,
+    interval: int = 0,
+    all_day_capable: int = 1,
+    alarm_low_enabled: bool = False,
+    alarm_low_threshold: int = 0,
+) -> bytes:
+    """Encode Health.SET_SPO2_CONFIG (type=8, subtype=9, Health.spo2 = field 7)."""
+    alarm_low = pb_varint(1, 1 if alarm_low_enabled else 0) + pb_varint(2, max(0, int(alarm_low_threshold)))
+    spo2 = (
+        pb_varint(1, int(all_day_capable))
+        + pb_varint(2, int(mode))
+        + pb_varint(3, max(0, int(interval)))
+        + pb_bytes(4, alarm_low)
+    )
+    return encode_command(CMD_TYPE_HEALTH, HEALTH_SUBTYPE_SET_SPO2, health=pb_bytes(7, spo2))
+
+
+def decode_health_spo2(health_bytes: bytes) -> dict[str, Any]:
+    """Decode Health.spo2 (field 7) into a plain dict."""
+    hf = fields_dict(health_bytes)
+    raw_spo2 = _first_bytes(hf, 7)
+    if not raw_spo2:
+        return {}
+    sf = fields_dict(raw_spo2)
+    alarm_raw = _first_bytes(sf, 4)
+    alarm_enabled = False
+    alarm_threshold = 0
+    if alarm_raw:
+        af = fields_dict(alarm_raw)
+        alarm_enabled = bool(_first_varint(af, 1) or 0)
+        alarm_threshold = int(_first_varint(af, 2) or 0)
+    return {
+        "all_day_capable": int(_first_varint(sf, 1) or 0),
+        "mode": int(_first_varint(sf, 2) or 0),
+        "interval": int(_first_varint(sf, 3) or 0),
+        "alarm_low_enabled": alarm_enabled,
+        "alarm_low_threshold": alarm_threshold,
+    }
 
 
 def encode_rpk_message(ref: RpkAppRef, payload: bytes) -> bytes:
