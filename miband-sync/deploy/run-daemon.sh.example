@@ -17,4 +17,4 @@ export MIBAND_BLE_AUTHKEY_FILE=/opt/personal-apps/data/miband/authkey.txt
 # Optional: point to WorkBench env file if using the WorkBench QuickApp
 # export WORKBENCH_ENV_FILE=/opt/personal-apps/workbench/workbench.env
 
-exec ./.venv/bin/miband-sync --data-dir "$MIBAND_DATA_DIR" ble-daemon --health-interval 300
+exec ./.venv/bin/miband-sync --data-dir "$MIBAND_DATA_DIR" ble-daemon --health-interval 900 --queue-sweep-interval 2700 --auto-push-interval 120

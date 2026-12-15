@@ -4,9 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "miband-sync"
-version = "0.1.0"
-description = "Dual-path Mi Band 11 local health data collector (NAS BLE + Gadgetbridge DB fallback) for nutrition-tracker-mcp and Statebar."
+version = "1.5.2"
+description = "Local BT Classic SPP health sync, DeskCoach, OTA installer, and WatchFace V2 compiler for Xiaomi Smart Band 11."
 readme = "README.md"
+license = { text = "MIT" }
 requires-python = ">=3.10"
 dependencies = []
 

@@ -1,6 +1,7 @@
 {
   "name": "band-focus-rpk",
-  "version": "0.1.0",
-  "description": "Porcelain Light Focus Pomodoro & 2-Min Guided Break for Xiaomi Smart Band 11",
+  "version": "0.2.3",
+  "description": "Porcelain Light Focus Pomodoro, 6-Axis IMU Stretch & Kettlebell QuickApp for Xiaomi Smart Band 11",
+  "license": "MIT",
   "private": true
 }

@@ -1,15 +1,15 @@
 {
   "name": "band-health-rpk",
-  "version": "1.0.0",
-  "description": "",
+  "version": "0.5.7",
+  "description": "Porcelain Light Personal Health QuickApp for Xiaomi Smart Band 11",
   "main": "index.js",
   "scripts": {
     "build": "aiot build",
     "release": "aiot release"
   },
   "keywords": [],
-  "author": "",
-  "license": "ISC",
+  "author": "Jasonatafricanow",
+  "license": "MIT",
   "type": "commonjs",
   "devDependencies": {
     "aiot-toolkit": "^2.0.5"
