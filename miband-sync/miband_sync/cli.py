@@ -854,13 +854,6 @@ def main(argv: list[str] | None = None) -> int:
                     await client.connect_and_authenticate(timeout=20.0)
                     return await client.install_watchface(built, activate=args.activate)
                 finally:
-                    if smart_spo2_enabled and spo2_sched.window_open and not client.disconnected_event.is_set():
-                        try:
-                            if await client.set_spo2_mode(SPO2_MODE_OFF, timeout=3.0):
-                                spo2_sched.mark_closed(count_as_done=False)
-                                log.info("SmartSpO2: closed active window on shutdown -> mode=OFF")
-                        except Exception:
-                            pass
                     await client.disconnect()
 
             res["install"] = asyncio.run(_run_inst())
