@@ -10,17 +10,20 @@
       <div class="center-stage">
         <!-- Linked WorkBench NOW Task Card -->
         <div class="now-card">
-          <div class="row-164">
+          <div class="row-168">
             <text class="tag-rose">{{ focusRunning ? '专注进行中' : '关联 NOW' }}</text>
             <text class="meta-r" if="{{ seatedMin > 0 }}">久坐{{ seatedMin }}分</text>
           </div>
           <text class="now-title">{{ nowTitle || '自由专注（未设NOW）' }}</text>
         </div>
 
-        <!-- Giant Countdown Card -->
+        <!-- Giant Countdown Card (or Last Biometric Focus Score Banner) -->
         <div class="timer-card">
           <text class="timer-num {{ focusRunning ? 'num-active' : 'num-idle' }}">{{ focusTimeStr }}</text>
-          <text class="timer-sub">{{ focusRunning ? '可息屏，到点NAS震动提醒' : '选时长后点开始，息屏0耗电' }}</text>
+          <text class="timer-sub" if="{{ focusRunning }}">可息屏 · 体感+电脑自动评专注分</text>
+          <text class="score-line" if="{{ !focusRunning && lastScoreText }}">{{ lastScoreText }}</text>
+          <text class="timer-sub" if="{{ !focusRunning && lastScoreSub }}">{{ lastScoreSub }}</text>
+          <text class="timer-sub" if="{{ !focusRunning && !lastScoreText }}">选时长开始 · 结束给体感专注分</text>
         </div>
 
         <!-- Duration Picker (Idle Only) -->
@@ -41,17 +44,20 @@
           <text class="btn-txt">开始专注</text>
         </div>
         <div class="btn-stop" if="{{ focusRunning }}" onclick="stopFocus">
-          <text class="btn-stop-txt">结束本次专注</text>
+          <text class="btn-stop-txt">结束并结算专注分</text>
         </div>
       </div>
 
-      <!-- Bottom Curved Dome Tab Switch -->
+      <!-- Bottom Curved Dome 3-Tab Switch -->
       <div class="bottom-dome">
-        <div class="tab-pill tab-on" onclick="setTab('focus')">
+        <div class="tab-pill tab-on-rose" onclick="setTab('focus')">
           <text class="tab-txt-on">番茄</text>
         </div>
         <div class="tab-pill" onclick="setTab('break')">
           <text class="tab-txt">拉伸</text>
+        </div>
+        <div class="tab-pill" onclick="setTab('kb')">
+          <text class="tab-txt">壶铃</text>
         </div>
       </div>
     </div>
@@ -71,7 +77,7 @@
           <text class="guide-line">2. 肩颈画圈放松 (30s)</text>
           <text class="guide-line">3. 走动并接杯水 (30s)</text>
           <text class="guide-line">4. 远眺放松双眼 (30s)</text>
-          <text class="guide-sub mt6">换节自动震动 · 加速度计检活动</text>
+          <text class="guide-sub mt6">6轴IMU实测活动度 · 换节震动</text>
         </div>
         <div class="btn-em" if="{{ breakPhase === 'idle' }}" onclick="startBreak">
           <text class="btn-txt">开始 2 分钟起身</text>
@@ -79,12 +85,15 @@
 
         <!-- RUNNING -->
         <div class="card center-col" if="{{ breakPhase === 'running' }}">
-          <text class="tag-em">第 {{ breakStepIdx + 1 }}/4 步</text>
+          <div class="row-168">
+            <text class="tag-em">第 {{ breakStepIdx + 1 }}/4 步</text>
+            <text class="imu-mode">{{ imuModeLabel }}</text>
+          </div>
           <text class="step-title">{{ breakStepTitle }}</text>
           <text class="timer-num num-em">{{ breakTimeStr }}</text>
           <text class="step-desc">{{ breakStepDesc }}</text>
           <div class="imu-pill mt6">
-            <text class="imu-txt">活动度 {{ activeScore }}% · {{ activeLabel }}</text>
+            <text class="imu-txt">活动 {{ activeScore }}% · 峰{{ breakPeakG }}g</text>
           </div>
         </div>
         <div class="btn-stop" if="{{ breakPhase === 'running' }}" onclick="cancelBreak">
@@ -93,9 +102,9 @@
 
         <!-- DONE -->
         <div class="card center-col" if="{{ breakPhase === 'done' }}">
-          <text class="tag-em">✓ 拉伸完成</text>
+          <text class="tag-em">✓ 拉伸完成 ({{ imuModeLabel }})</text>
           <text class="done-score">活动度 {{ activeScore }}%</text>
-          <text class="step-desc">久坐计时已清零</text>
+          <text class="step-desc">峰值 {{ breakPeakG }}g · 久坐已清零</text>
           <text class="guide-sub mt4" if="{{ waterRem > 0 }}">本周期喝水还差 {{ waterRem }} 杯</text>
         </div>
         <div class="btn-water" if="{{ breakPhase === 'done' && !waterLogged && waterRem > 0 }}" onclick="logBreakWater">
@@ -106,13 +115,97 @@
         </div>
       </div>
 
-      <!-- Bottom Curved Dome Tab Switch -->
       <div class="bottom-dome">
         <div class="tab-pill" onclick="setTab('focus')">
           <text class="tab-txt">番茄</text>
         </div>
         <div class="tab-pill tab-on-em" onclick="setTab('break')">
           <text class="tab-txt-on">拉伸</text>
+        </div>
+        <div class="tab-pill" onclick="setTab('kb')">
+          <text class="tab-txt">壶铃</text>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== TAB 3: DAILY 2-MIN KETTLEBELL STRENGTH ==================== -->
+    <div class="static-page" if="{{ tab === 'kb' }}">
+      <div class="top-dome">
+        <text class="app-title">每日壶铃</text>
+        <text class="{{ toast ? 'dome-toast' : 'app-sub' }}">{{ toast || (todayKbSets > 0 ? ('今日已完成 ' + todayKbReps + '次') : '2分钟快速力量') }}</text>
+      </div>
+
+      <div class="center-stage">
+        <!-- IDLE -->
+        <div class="kb-card" if="{{ kbPhase === 'idle' }}">
+          <div class="row-168">
+            <text class="tag-amber">2分钟壶铃快练</text>
+            <text class="{{ todayKbSets > 0 ? 'kb-done-pill' : 'kb-todo-pill' }}">{{ todayKbSets > 0 ? '✓ 已练' : '待练' }}</text>
+          </div>
+          <text class="kb-stat" if="{{ todayKbSets > 0 }}">今日 {{ todayKbReps }}次 · {{ todayKbVolKg }}kg</text>
+          <text class="kb-stat-sub" if="{{ todayKbSets === 0 }}">摇摆 / 高脚杯深蹲 / 推举</text>
+          <text class="guide-sub mt4">6轴IMU峰谷自动计次 · 每下轻震</text>
+        </div>
+
+        <div class="dur-row" if="{{ kbPhase === 'idle' }}">
+          <div class="wt-pill {{ kbWeightKg === 12 ? 'wt-on' : '' }}" onclick="pickKbWeight(12)">
+            <text class="{{ kbWeightKg === 12 ? 'wt-txt-on' : 'wt-txt' }}">12k</text>
+          </div>
+          <div class="wt-pill {{ kbWeightKg === 16 ? 'wt-on' : '' }}" onclick="pickKbWeight(16)">
+            <text class="{{ kbWeightKg === 16 ? 'wt-txt-on' : 'wt-txt' }}">16k</text>
+          </div>
+          <div class="wt-pill {{ kbWeightKg === 20 ? 'wt-on' : '' }}" onclick="pickKbWeight(20)">
+            <text class="{{ kbWeightKg === 20 ? 'wt-txt-on' : 'wt-txt' }}">20k</text>
+          </div>
+          <div class="wt-pill {{ kbWeightKg === 24 ? 'wt-on' : '' }}" onclick="pickKbWeight(24)">
+            <text class="{{ kbWeightKg === 24 ? 'wt-txt-on' : 'wt-txt' }}">24k</text>
+          </div>
+        </div>
+
+        <div class="btn-amber" if="{{ kbPhase === 'idle' }}" onclick="startKb">
+          <text class="btn-txt">开始 2 分钟壶铃</text>
+        </div>
+
+        <!-- RUNNING -->
+        <div class="kb-card center-col" if="{{ kbPhase === 'running' }}">
+          <div class="row-168">
+            <text class="tag-amber">{{ kbWeightKg }}kg · {{ kbTimeStr }}</text>
+            <text class="imu-mode">{{ imuModeLabel }}</text>
+          </div>
+          <text class="kb-reps-num">{{ kbReps }}</text>
+          <text class="kb-reps-unit">次 · {{ kbReps * kbWeightKg }} kg</text>
+          <div class="imu-pill-amber mt6">
+            <text class="imu-txt-amber">峰{{ kbPeakG }}g · 频{{ kbPace }}/分</text>
+          </div>
+        </div>
+        <div class="btn-em" if="{{ kbPhase === 'running' }}" onclick="finishKb">
+          <text class="btn-txt">结束并保存记录</text>
+        </div>
+
+        <!-- DONE -->
+        <div class="kb-card center-col" if="{{ kbPhase === 'done' }}">
+          <text class="tag-amber">✓ 每日壶铃达成</text>
+          <text class="done-score-amber">{{ kbReps }} 次 · {{ kbReps * kbWeightKg }}kg</text>
+          <text class="step-desc">峰值 {{ kbPeakG }}g · 均频 {{ kbPace }} 次/分</text>
+          <text class="guide-sub mt4">已入库 NAS · 久坐计时已清零</text>
+        </div>
+        <div class="btn-water" if="{{ kbPhase === 'done' && !waterLogged && waterRem > 0 }}" onclick="logBreakWater">
+          <text class="btn-txt">练后补水 +1 杯</text>
+        </div>
+        <div class="btn-amber" if="{{ kbPhase === 'done' }}" onclick="resetKb">
+          <text class="btn-txt">完成 · 返回</text>
+        </div>
+      </div>
+
+      <div class="bottom-dome">
+        <div class="tab-pill" onclick="setTab('focus')">
+          <text class="tab-txt">番茄</text>
+        </div>
+        <div class="tab-pill" onclick="setTab('break')">
+          <text class="tab-txt">拉伸</text>
+        </div>
+        <div class="tab-pill tab-on-amber" onclick="setTab('kb')">
+          <text class="tab-txt-on">壶铃</text>
         </div>
       </div>
     </div>
@@ -126,7 +219,7 @@ import sensor from "@system.sensor";
 import vibrator from "@system.vibrator";
 import brightness from "@system.brightness";
 
-const LOCAL_KEY = "focus_pomodoro_v1";
+const LOCAL_KEY = "focus_pomodoro_v2";
 const BREAK_STEPS = [
   { title: "站立扩胸呼吸", desc: "吸气4秒 · 停4秒 · 慢呼6秒" },
   { title: "肩颈画圈放松", desc: "双肩向后绕环，左右轻转颈部" },
@@ -153,16 +246,26 @@ export default {
     waterRem: 8,
     todayPomodoros: 0,
     todayBreaks: 0,
+    todayKbSets: 0,
+    todayKbReps: 0,
+    todayKbVolKg: 0,
 
-    // Pomodoro state (wall-clock endTsMs persisted in storage so screen-off never drifts!)
+    // Pomodoro state + last biometric focus score
     presetMin: 25,
     focusRunning: false,
     focusEndTsMs: 0,
     focusTimeStr: "25:00",
     focusTicker: null,
+    lastScoreText: "",
+    lastScoreSub: "",
 
-    // 2-min guided break state
-    breakPhase: "idle", // idle | running | done
+    // Shared 6-axis IMU status
+    imuModeLabel: "3轴加速",
+    gyroAvailable: false,
+    latestGyroMag: 0,
+
+    // 2-min guided break state (calibrated 6-axis IMU)
+    breakPhase: "idle",
     breakRemSec: 120,
     breakStepIdx: 0,
     breakStepTitle: BREAK_STEPS[0].title,
@@ -171,10 +274,24 @@ export default {
     breakTicker: null,
     imuActiveTicks: 0,
     imuTotalTicks: 0,
-    lastMag: 9.8,
+    breakPeakGVal: 0,
+    breakPeakG: "0.0",
     activeScore: 0,
-    activeLabel: "准备中",
-    waterLogged: false
+    waterLogged: false,
+
+    // Daily 2-min Kettlebell state (6-axis IMU peak-valley rep counter)
+    kbPhase: "idle",
+    kbWeightKg: 16,
+    kbRemSec: 120,
+    kbStartMs: 0,
+    kbTimeStr: "02:00",
+    kbTicker: null,
+    kbReps: 0,
+    kbPeakGVal: 0,
+    kbPeakG: "0.0",
+    kbPace: "0",
+    kbInSwing: false,
+    kbLastRepMs: 0
   },
 
   onInit() {
@@ -190,7 +307,7 @@ export default {
 
   onDestroy() {
     this.stopFocusTicker();
-    this.stopBreakResources();
+    this.stopAllImu();
   },
 
   showToast(msg) {
@@ -219,10 +336,16 @@ export default {
         key: LOCAL_KEY,
         value: JSON.stringify({
           presetMin: this.presetMin,
+          kbWeightKg: this.kbWeightKg,
           focusEndTsMs: this.focusEndTsMs,
           nowTitle: this.nowTitle,
           todayPomodoros: this.todayPomodoros,
-          todayBreaks: this.todayBreaks
+          todayBreaks: this.todayBreaks,
+          todayKbSets: this.todayKbSets,
+          todayKbReps: this.todayKbReps,
+          todayKbVolKg: this.todayKbVolKg,
+          lastScoreText: this.lastScoreText,
+          lastScoreSub: this.lastScoreSub
         })
       });
     } catch (e) {}
@@ -237,9 +360,15 @@ export default {
           try {
             const p = JSON.parse(val);
             if (p.presetMin) this.presetMin = p.presetMin;
+            if (p.kbWeightKg) this.kbWeightKg = p.kbWeightKg;
             if (p.nowTitle && !this.nowTitle) this.nowTitle = p.nowTitle;
             if (p.todayPomodoros) this.todayPomodoros = p.todayPomodoros;
             if (p.todayBreaks) this.todayBreaks = p.todayBreaks;
+            if (p.todayKbSets) this.todayKbSets = p.todayKbSets;
+            if (p.todayKbReps) this.todayKbReps = p.todayKbReps;
+            if (p.todayKbVolKg) this.todayKbVolKg = p.todayKbVolKg;
+            if (p.lastScoreText && !this.lastScoreText) this.lastScoreText = p.lastScoreText;
+            if (p.lastScoreSub && !this.lastScoreSub) this.lastScoreSub = p.lastScoreSub;
             if (p.focusEndTsMs && p.focusEndTsMs > Date.now()) {
               this.focusEndTsMs = p.focusEndTsMs;
               this.focusRunning = true;
@@ -286,6 +415,15 @@ export default {
             this.waterRem = msg.waterRem !== undefined ? Number(msg.waterRem) : this.waterRem;
             this.todayPomodoros = Number(msg.todayPomodoros) || 0;
             this.todayBreaks = Number(msg.todayBreaks) || 0;
+            this.todayKbSets = Number(msg.todayKbSets) || 0;
+            this.todayKbReps = Number(msg.todayKbReps) || 0;
+            this.todayKbVolKg = Number(msg.todayKbVolKg) || 0;
+            if (msg.kbWeightKg) this.kbWeightKg = Number(msg.kbWeightKg) || this.kbWeightKg;
+            if (msg.lastFocusScore && msg.lastFocusScore.score !== undefined) {
+              const sc = msg.lastFocusScore;
+              this.lastScoreText = "上次 " + sc.score + "分(" + (sc.grade || "A") + ") · " + (sc.relLabel || "");
+              this.lastScoreSub = sc.summary || "";
+            }
             if (msg.active && msg.active.endTsMs && msg.active.endTsMs > Date.now()) {
               this.focusEndTsMs = msg.active.endTsMs;
               this.focusRunning = true;
@@ -317,13 +455,14 @@ export default {
   },
 
   setTab(t) {
-    if (this.breakPhase === "running" && t !== "break") {
-      this.showToast("请先完成或取消拉伸");
+    if (this.breakPhase === "running" || this.kbPhase === "running") {
+      this.showToast("请先结束当前计时");
       return;
     }
     this.tab = t;
   },
 
+  // ---- Tab 1: Pomodoro ----
   pickDur(m) {
     if (this.focusRunning) return;
     this.presetMin = m;
@@ -342,8 +481,8 @@ export default {
         this.saveLocal();
         this.buzz(450);
         setTimeout(() => this.buzz(450), 650);
-        this.showToast("专注完成 · 去拉伸吧");
-        this.tab = "break";
+        this.showToast("专注完成 · 正在拉取评分");
+        setTimeout(() => this.syncFocusState(), 1200);
       } else {
         this.focusTimeStr = fmtMMSS(rem);
       }
@@ -390,11 +529,58 @@ export default {
     this.saveLocal();
     this.refreshFocusDisplay();
     this.sendCmd({ cmd: "focus_stop" });
-    this.showToast("已结束专注");
+    this.showToast("正在结算专注分...");
   },
 
-  // ---- Tab 2: 2-Min Guided Break with Haptic Cues + Accelerometer Verification ----
+  // ---- Shared 6-Axis IMU Lifecycle ----
+  startGyro(intervalMode) {
+    this.gyroAvailable = false;
+    this.latestGyroMag = 0;
+    this.imuModeLabel = "3轴加速";
+    try {
+      if (sensor && typeof sensor.subscribeGyroscope === "function") {
+        sensor.subscribeGyroscope({
+          interval: intervalMode || "ui",
+          callback: (res) => {
+            const gx = Number(res.x) || 0;
+            const gy = Number(res.y) || 0;
+            const gz = Number(res.z) || 0;
+            this.latestGyroMag = Math.sqrt(gx * gx + gy * gy + gz * gz);
+            if (!this.gyroAvailable) {
+              this.gyroAvailable = true;
+              this.imuModeLabel = "6轴IMU";
+            }
+          },
+          fail: () => {
+            this.gyroAvailable = false;
+            this.imuModeLabel = "3轴加速";
+          }
+        });
+      }
+    } catch (e) {}
+  },
+
+  stopAllImu() {
+    if (this.breakTicker) {
+      clearInterval(this.breakTicker);
+      this.breakTicker = null;
+    }
+    if (this.kbTicker) {
+      clearInterval(this.kbTicker);
+      this.kbTicker = null;
+    }
+    try { sensor.unsubscribeAccelerometer(); } catch (e) {}
+    try {
+      if (sensor && typeof sensor.unsubscribeGyroscope === "function") {
+        sensor.unsubscribeGyroscope();
+      }
+    } catch (e) {}
+    this.setKeepOn(false);
+  },
+
+  // ---- Tab 2: 2-Min Guided Break (Calibrated 6-Axis IMU) ----
   startBreak() {
+    this.stopAllImu();
     this.breakPhase = "running";
     this.breakRemSec = 120;
     this.breakStepIdx = 0;
@@ -403,28 +589,35 @@ export default {
     this.breakTimeStr = "02:00";
     this.imuActiveTicks = 0;
     this.imuTotalTicks = 0;
+    this.breakPeakGVal = 0;
+    this.breakPeakG = "0.0";
     this.activeScore = 0;
-    this.activeLabel = "动起来";
     this.waterLogged = false;
     this.setKeepOn(true);
     this.buzz(220);
 
+    this.startGyro("ui");
     try {
       sensor.subscribeAccelerometer({
-        interval: "normal",
+        interval: "ui",
         callback: (res) => {
           const x = Number(res.x) || 0;
           const y = Number(res.y) || 0;
           const z = Number(res.z) || 0;
           const mag = Math.sqrt(x * x + y * y + z * z);
-          const delta = Math.abs(mag - this.lastMag);
-          this.lastMag = mag;
+          const aDyn = Math.abs(mag - 9.8);
+          const gDyn = aDyn / 9.8;
+          if (gDyn > this.breakPeakGVal) {
+            this.breakPeakGVal = gDyn;
+            this.breakPeakG = gDyn.toFixed(1);
+          }
           this.imuTotalTicks++;
-          if (delta > 0.65) this.imuActiveTicks++;
-          if (this.imuTotalTicks >= 3) {
-            const sc = Math.min(100, Math.round((this.imuActiveTicks / this.imuTotalTicks) * 140));
-            this.activeScore = sc;
-            this.activeLabel = sc >= 55 ? "很棒" : (sc >= 25 ? "继续动" : "多摆动");
+          // Honest calibrated threshold: dynamic accel > 1.2 m/s^2 (0.12g) OR gyro > 0.65 rad/s
+          if (aDyn > 1.2 || this.latestGyroMag > 0.65) {
+            this.imuActiveTicks++;
+          }
+          if (this.imuTotalTicks >= 5) {
+            this.activeScore = Math.min(100, Math.round((this.imuActiveTicks / this.imuTotalTicks) * 105));
           }
         }
       });
@@ -448,25 +641,14 @@ export default {
     }, 1000);
   },
 
-  stopBreakResources() {
-    if (this.breakTicker) {
-      clearInterval(this.breakTicker);
-      this.breakTicker = null;
-    }
-    try {
-      sensor.unsubscribeAccelerometer();
-    } catch (e) {}
-    this.setKeepOn(false);
-  },
-
   cancelBreak() {
-    this.stopBreakResources();
+    this.stopAllImu();
     this.breakPhase = "idle";
     this.showToast("已取消拉伸");
   },
 
   finishBreak() {
-    this.stopBreakResources();
+    this.stopAllImu();
     this.breakPhase = "done";
     this.breakTimeStr = "00:00";
     this.todayBreaks++;
@@ -485,16 +667,113 @@ export default {
     if (this.waterLogged) return;
     this.waterLogged = true;
     if (this.waterRem > -99) this.waterRem--;
-    this.sendCmd({
-      cmd: "log_water",
-      delta: 1
-    });
+    this.sendCmd({ cmd: "log_water", delta: 1 });
     this.buzz(150);
-    this.showToast("✓ 喝水 +1");
+    this.showToast("✓ 喝水 +1（将同步表盘）");
   },
 
   resetBreak() {
     this.breakPhase = "idle";
+  },
+
+  // ---- Tab 3: Daily 2-Min Kettlebell Quick Strength (6-Axis IMU Peak-Valley Rep Counter) ----
+  pickKbWeight(w) {
+    if (this.kbPhase === "running") return;
+    this.kbWeightKg = w;
+    this.saveLocal();
+  },
+
+  startKb() {
+    this.stopAllImu();
+    this.kbPhase = "running";
+    this.kbRemSec = 120;
+    this.kbStartMs = Date.now();
+    this.kbTimeStr = "02:00";
+    this.kbReps = 0;
+    this.kbPeakGVal = 0;
+    this.kbPeakG = "0.0";
+    this.kbPace = "0";
+    this.kbInSwing = false;
+    this.kbLastRepMs = 0;
+    this.waterLogged = false;
+    this.setKeepOn(true);
+    this.buzz(250);
+
+    this.startGyro("game");
+    try {
+      sensor.subscribeAccelerometer({
+        interval: "game",
+        callback: (res) => {
+          const x = Number(res.x) || 0;
+          const y = Number(res.y) || 0;
+          const z = Number(res.z) || 0;
+          const mag = Math.sqrt(x * x + y * y + z * z);
+          const aDyn = Math.abs(mag - 9.8);
+          const gTotal = mag / 9.8;
+          if (gTotal > this.kbPeakGVal) {
+            this.kbPeakGVal = gTotal;
+            this.kbPeakG = gTotal.toFixed(1);
+          }
+          const now = Date.now();
+          // Kettlebell swing / squat / press peak-valley state machine:
+          // Drive peak >= 4.2 m/s^2 (or strong gyro arc >= 2.2 rad/s), then recovery trough <= 1.8 m/s^2
+          if (!this.kbInSwing) {
+            if (aDyn >= 4.2 || (aDyn >= 3.0 && this.latestGyroMag >= 2.2)) {
+              this.kbInSwing = true;
+            }
+          } else {
+            if (aDyn <= 1.8 && now - this.kbLastRepMs >= 700) {
+              this.kbInSwing = false;
+              this.kbLastRepMs = now;
+              this.kbReps++;
+              const elMin = Math.max(0.1, (now - this.kbStartMs) / 60000);
+              this.kbPace = String(Math.round(this.kbReps / elMin));
+              this.buzz(45);
+            }
+          }
+        }
+      });
+    } catch (e) {}
+
+    this.kbTicker = setInterval(() => {
+      this.kbRemSec--;
+      if (this.kbRemSec <= 0) {
+        this.finishKb();
+        return;
+      }
+      this.kbTimeStr = fmtMMSS(this.kbRemSec);
+      if (this.kbRemSec === 60) this.buzz(200);
+      if (this.kbRemSec === 10) this.buzz(150);
+    }, 1000);
+  },
+
+  finishKb() {
+    this.stopAllImu();
+    const durSec = Math.max(1, 120 - this.kbRemSec);
+    const paceVal = this.kbReps > 0 ? Math.round((this.kbReps * 60) / durSec) : 0;
+    this.kbPace = String(paceVal);
+    this.kbPhase = "done";
+    if (this.kbReps > 0) {
+      this.todayKbSets++;
+      this.todayKbReps += this.kbReps;
+      this.todayKbVolKg += this.kbReps * this.kbWeightKg;
+      this.seatedMin = 0;
+      this.saveLocal();
+    }
+    this.buzz(380);
+    setTimeout(() => this.buzz(380), 520);
+    this.sendCmd({
+      cmd: "focus_kb_done",
+      reps: this.kbReps,
+      weightKg: this.kbWeightKg,
+      durationSec: durSec,
+      peakG: Number(this.kbPeakGVal.toFixed(2)),
+      paceRpm: paceVal
+    });
+  },
+
+  resetKb() {
+    this.kbPhase = "idle";
   }
 };
 </script>
@@ -518,7 +797,7 @@ export default {
 
 .top-dome {
   width: 192px;
-  height: 54px;
+  height: 52px;
   flex-direction: column;
   align-items: center;
   justify-content: center;
@@ -526,19 +805,19 @@ export default {
 
 .app-title {
   color: #0f172a;
-  font-size: 23px;
+  font-size: 22px;
   font-weight: bold;
 }
 
 .app-sub {
   color: #64748b;
-  font-size: 14px;
+  font-size: 13px;
   margin-top: 2px;
 }
 
 .dome-toast {
   color: #059669;
-  font-size: 14px;
+  font-size: 13px;
   font-weight: bold;
   margin-top: 2px;
 }
@@ -559,37 +838,44 @@ export default {
   border-color: #fecdd3;
   padding: 10px 12px;
   flex-direction: column;
+  margin-bottom: 8px;
+}
+
+.kb-card {
+  width: 192px;
+  border-radius: 22px;
+  background-color: #ffffff;
+  border-width: 1px;
+  border-color: #fed7aa;
+  padding: 14px 12px;
+  flex-direction: column;
   margin-bottom: 10px;
 }
 
-.row-164 {
+.row-168 {
   width: 168px;
   flex-direction: row;
   justify-content: space-between;
   align-items: center;
 }
 
-.tag-rose {
-  color: #e11d48;
-  font-size: 14px;
-  font-weight: bold;
-}
+.tag-rose { color: #e11d48; font-size: 14px; font-weight: bold; }
+.tag-em { color: #059669; font-size: 14px; font-weight: bold; }
+.tag-amber { color: #ea580c; font-size: 14px; font-weight: bold; }
+.meta-r { color: #d97706; font-size: 13px; font-weight: bold; }
+.imu-mode { color: #0284c7; font-size: 12px; font-weight: bold; }
 
-.tag-em {
-  color: #059669;
-  font-size: 15px;
-  font-weight: bold;
-}
+.kb-done-pill { color: #059669; font-size: 13px; font-weight: bold; }
+.kb-todo-pill { color: #d97706; font-size: 13px; font-weight: bold; }
+.kb-stat { color: #0f172a; font-size: 20px; font-weight: bold; margin-top: 8px; }
+.kb-stat-sub { color: #334155; font-size: 15px; font-weight: bold; margin-top: 8px; }
 
-.meta-r {
-  color: #d97706;
-  font-size: 13px;
-  font-weight: bold;
-}
+.kb-reps-num { color: #ea580c; font-size: 54px; font-weight: bold; margin-top: 4px; }
+.kb-reps-unit { color: #475569; font-size: 15px; font-weight: bold; }
 
 .now-title {
   color: #0f172a;
-  font-size: 17px;
+  font-size: 16px;
   font-weight: bold;
   margin-top: 4px;
   lines: 2;
@@ -602,25 +888,29 @@ export default {
   background-color: #ffffff;
   border-width: 1px;
   border-color: #d4e2da;
-  padding: 14px 10px;
+  padding: 12px 10px;
   flex-direction: column;
   align-items: center;
-  margin-bottom: 10px;
+  margin-bottom: 8px;
 }
 
-.timer-num {
-  font-size: 46px;
-  font-weight: bold;
-}
-
+.timer-num { font-size: 44px; font-weight: bold; }
 .num-idle { color: #0f172a; }
 .num-active { color: #e11d48; }
 .num-em { color: #059669; }
 
+.score-line {
+  color: #059669;
+  font-size: 13px;
+  font-weight: bold;
+  margin-top: 3px;
+  text-align: center;
+}
+
 .timer-sub {
   color: #64748b;
-  font-size: 13px;
-  margin-top: 4px;
+  font-size: 12px;
+  margin-top: 3px;
   text-align: center;
 }
 
@@ -642,22 +932,24 @@ export default {
   align-items: center;
 }
 
-.dur-on {
-  background-color: #ffe4e6;
-  border-color: #fb7185;
+.dur-on { background-color: #ffe4e6; border-color: #fb7185; }
+.dur-txt { color: #475569; font-size: 15px; font-weight: bold; }
+.dur-txt-on { color: #be123c; font-size: 15px; font-weight: bold; }
+
+.wt-pill {
+  width: 45px;
+  height: 36px;
+  border-radius: 18px;
+  background-color: #ffffff;
+  border-width: 1px;
+  border-color: #cbd5e1;
+  justify-content: center;
+  align-items: center;
 }
 
-.dur-txt {
-  color: #475569;
-  font-size: 15px;
-  font-weight: bold;
-}
-
-.dur-txt-on {
-  color: #be123c;
-  font-size: 15px;
-  font-weight: bold;
-}
+.wt-on { background-color: #ffedd5; border-color: #fb923c; }
+.wt-txt { color: #475569; font-size: 14px; font-weight: bold; }
+.wt-txt-on { color: #c2410c; font-size: 14px; font-weight: bold; }
 
 .card {
   width: 192px;
@@ -670,60 +962,24 @@ export default {
   margin-bottom: 10px;
 }
 
-.center-col {
-  align-items: center;
-}
+.center-col { align-items: center; }
+.guide-line { color: #1e293b; font-size: 15px; margin-top: 4px; }
+.guide-sub { color: #64748b; font-size: 12px; text-align: center; }
+.step-title { color: #0f172a; font-size: 19px; font-weight: bold; margin-top: 6px; text-align: center; }
+.step-desc { color: #475569; font-size: 13px; margin-top: 4px; text-align: center; }
 
-.guide-line {
-  color: #1e293b;
-  font-size: 15px;
-  margin-top: 4px;
-}
+.imu-pill { border-radius: 14px; background-color: #dcfce7; padding: 5px 12px; }
+.imu-txt { color: #047857; font-size: 13px; font-weight: bold; }
+.imu-pill-amber { border-radius: 14px; background-color: #ffedd5; padding: 5px 12px; }
+.imu-txt-amber { color: #c2410c; font-size: 13px; font-weight: bold; }
 
-.guide-sub {
-  color: #64748b;
-  font-size: 13px;
-  text-align: center;
-}
-
-.step-title {
-  color: #0f172a;
-  font-size: 20px;
-  font-weight: bold;
-  margin-top: 6px;
-  text-align: center;
-}
-
-.step-desc {
-  color: #475569;
-  font-size: 14px;
-  margin-top: 4px;
-  text-align: center;
-}
-
-.imu-pill {
-  border-radius: 14px;
-  background-color: #dcfce7;
-  padding: 5px 12px;
-}
-
-.imu-txt {
-  color: #047857;
-  font-size: 14px;
-  font-weight: bold;
-}
-
-.done-score {
-  color: #059669;
-  font-size: 28px;
-  font-weight: bold;
-  margin-top: 6px;
-}
+.done-score { color: #059669; font-size: 26px; font-weight: bold; margin-top: 6px; }
+.done-score-amber { color: #ea580c; font-size: 24px; font-weight: bold; margin-top: 6px; }
 
 .btn-primary {
   width: 192px;
-  height: 54px;
-  border-radius: 27px;
+  height: 52px;
+  border-radius: 26px;
   background-color: #e11d48;
   justify-content: center;
   align-items: center;
@@ -731,9 +987,19 @@ export default {
 
 .btn-em {
   width: 192px;
-  height: 52px;
-  border-radius: 26px;
+  height: 50px;
+  border-radius: 25px;
   background-color: #059669;
+  justify-content: center;
+  align-items: center;
+  margin-top: 6px;
+}
+
+.btn-amber {
+  width: 192px;
+  height: 50px;
+  border-radius: 25px;
+  background-color: #ea580c;
   justify-content: center;
   align-items: center;
   margin-top: 6px;
@@ -741,8 +1007,8 @@ export default {
 
 .btn-water {
   width: 192px;
-  height: 48px;
-  border-radius: 24px;
+  height: 46px;
+  border-radius: 23px;
   background-color: #0284c7;
   justify-content: center;
   align-items: center;
@@ -750,8 +1016,8 @@ export default {
 
 .btn-stop {
   width: 192px;
-  height: 50px;
-  border-radius: 25px;
+  height: 48px;
+  border-radius: 24px;
   background-color: #ffffff;
   border-width: 1px;
   border-color: #fda4af;
@@ -759,22 +1025,13 @@ export default {
   align-items: center;
 }
 
-.btn-txt {
-  color: #ffffff;
-  font-size: 19px;
-  font-weight: bold;
-}
-
-.btn-stop-txt {
-  color: #be123c;
-  font-size: 17px;
-  font-weight: bold;
-}
+.btn-txt { color: #ffffff; font-size: 18px; font-weight: bold; }
+.btn-stop-txt { color: #be123c; font-size: 16px; font-weight: bold; }
 
 .bottom-dome {
-  width: 156px;
-  height: 42px;
-  border-radius: 21px;
+  width: 184px;
+  height: 40px;
+  border-radius: 20px;
   background-color: #ffffff;
   border-width: 1px;
   border-color: #d4e2da;
@@ -785,27 +1042,19 @@ export default {
 }
 
 .tab-pill {
-  width: 72px;
-  height: 34px;
-  border-radius: 17px;
+  width: 56px;
+  height: 32px;
+  border-radius: 16px;
   justify-content: center;
   align-items: center;
 }
 
-.tab-on { background-color: #e11d48; }
+.tab-on-rose { background-color: #e11d48; }
 .tab-on-em { background-color: #059669; }
+.tab-on-amber { background-color: #ea580c; }
 
-.tab-txt {
-  color: #475569;
-  font-size: 16px;
-  font-weight: bold;
-}
-
-.tab-txt-on {
-  color: #ffffff;
-  font-size: 16px;
-  font-weight: bold;
-}
+.tab-txt { color: #475569; font-size: 14px; font-weight: bold; }
+.tab-txt-on { color: #ffffff; font-size: 14px; font-weight: bold; }
 
 .mt4 { margin-top: 4px; }
 .mt6 { margin-top: 6px; }

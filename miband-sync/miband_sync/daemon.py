@@ -370,9 +370,13 @@ async def handle_rpk_command(
                 water_state["remaining"],
             )
         summary = await asyncio.to_thread(build_health_fn, store, config)
-        if summary.get("nutritionOnline", True):
-            coordinator.mark_synced(HEALTH_PKG, content_hash(summary))
-        coordinator.note_sync_activity(HEALTH_PKG, now_m)
+        # Only mark HEALTH_PKG synced when the command actually came from HEALTH_PKG;
+        # cross-app log_water (e.g. from com.jason.focus) must leave HEALTH_PKG dirty
+        # so AutoPush syncs the new water count to the watchface & Health QuickApp!
+        if (pkg_id or HEALTH_PKG) == HEALTH_PKG:
+            if summary.get("nutritionOnline", True):
+                coordinator.mark_synced(HEALTH_PKG, content_hash(summary))
+            coordinator.note_sync_activity(HEALTH_PKG, now_m)
         if ref:
             await client.reply_rpk_json(ref, summary)
         return result
@@ -446,7 +450,7 @@ async def handle_rpk_command(
             await client.reply_rpk_json(ref, fb)
         return result
 
-    if cmd_name in ("focus_state", "focus_start", "focus_stop", "focus_break_done"):
+    if cmd_name in ("focus_state", "focus_start", "focus_stop", "focus_break_done", "focus_kb_done"):
         from datetime import datetime as _dt
 
         local_day = _dt.now(config.tzinfo).strftime("%Y-%m-%d")
@@ -463,9 +467,27 @@ async def handle_rpk_command(
             action_res = f"已开启 {mins} 分钟番茄钟"
             logger.info("Started wrist Pomodoro: %dm (%s)", mins, msg.get("title") or "自由专注")
         elif cmd_name == "focus_stop":
-            fstore.stop_pomodoro()
-            action_res = "已结束番茄钟"
-            logger.info("Stopped wrist Pomodoro")
+            act_prev = (fstore.snapshot().get("active") or {})
+            start_ts = float(act_prev.get("startTs") or 0.0)
+            act_rows, rhr_val = ([], 66)
+            if start_ts > 0:
+                act_rows, rhr_val = await asyncio.to_thread(
+                    store.get_activity_window,
+                    config.device_id,
+                    int(start_ts * 1000),
+                    int(time.time() * 1000),
+                )
+            _snap, scored = fstore.stop_pomodoro(
+                activity_rows=act_rows,
+                rhr=rhr_val,
+                local_day=local_day,
+            )
+            if scored:
+                action_res = f"结束 · 专注 {scored['score']}分({scored['grade']})"
+                logger.info("Stopped Pomodoro early -> scored %d(%s): %s", scored["score"], scored["grade"], scored["summary"])
+            else:
+                action_res = "已结束番茄钟"
+                logger.info("Stopped wrist Pomodoro")
         elif cmd_name == "focus_break_done":
             score = int(msg.get("activeScore") or 0)
             fstore.record_break_done(active_score=score, local_day=local_day)
@@ -480,6 +502,23 @@ async def handle_rpk_command(
             else:
                 action_res = "起身拉伸完成 · 久坐已清零"
             logger.info("Completed 2-min guided break (score=%d, water=%s)", score, bool(msg.get("drankWater")))
+        elif cmd_name == "focus_kb_done":
+            reps = int(msg.get("reps") or 0)
+            wkg = int(msg.get("weightKg") or 16)
+            dur = int(msg.get("durationSec") or 120)
+            peak_g = float(msg.get("peakG") or 0.0)
+            pace = float(msg.get("paceRpm") or 0.0)
+            fstore.record_kettlebell_done(
+                reps=reps,
+                weight_kg=wkg,
+                duration_sec=dur,
+                peak_g=peak_g,
+                pace_rpm=pace,
+                local_day=local_day,
+            )
+            DeskCoach(config.data_dir).mark_break_taken()
+            action_res = f"壶铃入库 · {reps}次 ({reps * wkg}kg)"
+            logger.info("Recorded 2-min Kettlebell: %d reps x %dkg (peak=%.2fg, pace=%.1f/m)", reps, wkg, peak_g, pace)
 
         wb_s = await asyncio.to_thread(build_wb_fn, config)
         now_slot = wb_s.get("nowSlot") if isinstance(wb_s, dict) else None

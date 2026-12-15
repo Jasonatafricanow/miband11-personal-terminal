@@ -200,7 +200,7 @@ def test_focus_pomodoro_due_alert_and_break_resets_desk_coach(tmp_path: Path) ->
     alert = fstore.pop_due_alert(now_ts=t0 + 1501, local_day="2026-12-15")
     assert alert is not None
     assert alert.reason == "pomodoro_done"
-    assert "25分钟" in alert.title
+    assert "番茄完成" in alert.title and "分(" in alert.title
     assert fstore.pop_due_alert(now_ts=t0 + 1505, local_day="2026-12-15") is None
     assert fstore.snapshot(now_ts=t0 + 1505)["todayPomodoros"] == 1
 
@@ -212,3 +212,64 @@ def test_focus_pomodoro_due_alert_and_break_resets_desk_coach(tmp_path: Path) ->
     assert coach.snapshot()["sedentaryStartTs"] is None
     fstore.record_break_done(active_score=82, now_ts=t0 + 1600, local_day="2026-12-15")
     assert fstore.snapshot(now_ts=t0 + 1600)["todayBreaks"] == 1
+
+    # Kettlebell 2-min quick strength logging
+    fstore.record_kettlebell_done(reps=42, weight_kg=16, duration_sec=120, peak_g=2.8, pace_rpm=21.0, now_ts=t0 + 2000, local_day="2026-12-15")
+    ksnap = fstore.snapshot(now_ts=t0 + 2000)
+    assert ksnap["todayKbSets"] == 1
+    assert ksnap["todayKbReps"] == 42
+    assert ksnap["todayKbVolKg"] == 672
+
+
+def test_biometric_focus_score_and_cross_app_water_dirty_flag(tmp_path: Path) -> None:
+    import asyncio, json
+    from miband_sync.config import Config
+    from miband_sync.daemon import HEALTH_PKG, AutoPushCoordinator, AutoPushStateStore, content_hash, handle_rpk_command
+    from miband_sync.desk_coach import compute_focus_score
+    from miband_sync.xiaomi_proto import RpkAppRef
+
+    # 1. Calm seated desk focus with active PC -> high S/A score
+    act_calm = [
+        {"steps": 0, "heart_rate": 75 + (i % 3), "active_calories": 1 if i % 4 == 0 else 0, "raw_intensity": 1 if i % 3 == 0 else 0, "raw_kind": 1}
+        for i in range(25)
+    ]
+    pc_deep = [{"ts": 1000 + i * 60, "locked": False, "idleSec": 10, "app": "Code.exe"} for i in range(20)]
+    sc_high = compute_focus_score(planned_min=25, actual_min=25.0, activity_rows=act_calm, rhr=70, pc_rows=pc_deep, prior_scores=[80, 82])
+    assert sc_high["score"] >= 90 and sc_high["grade"] == "S"
+    assert sc_high["relDelta"] >= 8
+
+    # 2. Interrupted walk-away + drowsy/low PC active -> significantly lower score
+    act_bad = [
+        {"steps": 15 if i % 5 == 0 else 0, "heart_rate": 58, "active_calories": 0, "raw_intensity": 0, "raw_kind": 7}
+        for i in range(25)
+    ]
+    pc_idle = [{"ts": 1000 + i * 60, "locked": (i % 2 == 0), "idleSec": 400, "app": f"App{i%5}.exe"} for i in range(20)]
+    sc_low = compute_focus_score(planned_min=25, actual_min=15.0, activity_rows=act_bad, rhr=70, pc_rows=pc_idle, prior_scores=[85])
+    assert sc_low["score"] < 65 and sc_low["relDelta"] < -15
+
+    # 3. Cross-app log_water from com.jason.focus must NOT mark HEALTH_PKG synced
+    async def _run() -> None:
+        cfg = Config.from_env(tmp_path)
+        store = HealthRawStore(tmp_path / "health_raw.db")
+        coord = AutoPushCoordinator(AutoPushStateStore(tmp_path / "ap.json"))
+        old_sum = {"ok": True, "nutritionOnline": True, "water": {"count": 4, "target": 8, "remaining": 4}, "cycle": {"key": "c1"}}
+        new_sum = {"ok": True, "nutritionOnline": True, "water": {"count": 5, "target": 8, "remaining": 3}, "cycle": {"key": "c1"}}
+        coord.mark_synced(HEALTH_PKG, content_hash(old_sum))
+
+        class _DummyClient:
+            async def reply_rpk_json(self, _ref, _payload):
+                pass
+
+        await handle_rpk_command(
+            _DummyClient(),
+            store,
+            cfg,
+            coord,
+            RpkAppRef("com.jason.focus", b"\x03"),
+            json.dumps({"cmd": "log_water", "delta": 1}).encode(),
+            build_health_fn=lambda _s, _c: new_sum,
+        )
+        # HEALTH_PKG hash must STILL need push to update WatchFace & Health QuickApp!
+        assert coord.needs_push(HEALTH_PKG, content_hash(new_sum)) is True
+
+    asyncio.run(_run())

@@ -581,17 +581,42 @@ def main(argv: list[str] | None = None) -> int:
                         try:
                             from datetime import datetime as _dt
 
-                            f_alert = FocusSessionStore(config.data_dir).pop_due_alert(
-                                local_day=_dt.now(config.tzinfo).strftime("%Y-%m-%d")
-                            )
-                            if f_alert is not None:
-                                await client.send_notification(
-                                    f_alert.title,
-                                    f_alert.body,
-                                    app_name=f_alert.app_name,
-                                    tz=config.tzinfo,
+                            fstore_due = FocusSessionStore(config.data_dir)
+                            due_act = fstore_due.peek_due_session()
+                            if due_act is not None:
+                                try:
+                                    raw_f = await client.fetch_activity_files(
+                                        raw_bin_dir=config.data_dir / "raw_bin",
+                                        ack_on_device=False,
+                                        skip_existing_past=True,
+                                    )
+                                    parsed_f = [
+                                        parse_activity_file(
+                                            fid, data, device_id=config.device_id, tz=config.tzinfo, source="nas_ble"
+                                        )
+                                        for fid, data in raw_f
+                                    ]
+                                    commit_parsed_files(store, parsed_f, source="nas_ble")
+                                except Exception as sync_exc:
+                                    log.debug("Pre-score activity pull skipped: %s", sync_exc)
+                                st_ms = int(float(due_act.get("startTs") or (time.time() - 1500)) * 1000)
+                                en_ms = int(time.time() * 1000)
+                                act_rows, rhr_val = await asyncio.to_thread(
+                                    store.get_activity_window, config.device_id, st_ms, en_ms
                                 )
-                                log.info("Focus Pomodoro due alert sent: %s | %s", f_alert.title, f_alert.body)
+                                f_alert = fstore_due.pop_due_alert(
+                                    activity_rows=act_rows,
+                                    rhr=rhr_val,
+                                    local_day=_dt.now(config.tzinfo).strftime("%Y-%m-%d"),
+                                )
+                                if f_alert is not None:
+                                    await client.send_notification(
+                                        f_alert.title,
+                                        f_alert.body,
+                                        app_name=f_alert.app_name,
+                                        tz=config.tzinfo,
+                                    )
+                                    log.info("Focus Pomodoro due alert sent: %s | %s", f_alert.title, f_alert.body)
                         except Exception as exc:
                             log.warning("Focus Pomodoro check error: %s", exc)
 

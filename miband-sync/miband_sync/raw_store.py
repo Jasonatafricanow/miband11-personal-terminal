@@ -875,3 +875,31 @@ class HealthRawStore:
             min_samples=min_samples,
         )
         return info.get("state") in ("SLEEP", "OFF_WRIST")
+
+    def get_activity_window(
+        self,
+        device_id: str,
+        start_ts_ms: int,
+        end_ts_ms: int,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Return minute-level activity rows inside [start_ts_ms, end_ts_ms] plus latest resting HR."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT ts_ms, steps, heart_rate, active_calories, raw_intensity, raw_kind, is_worn
+                FROM activity_minutes
+                WHERE device_id = ? AND ts_ms >= ? AND ts_ms <= ?
+                ORDER BY ts_ms ASC
+                """,
+                (device_id, int(start_ts_ms), int(end_ts_ms)),
+            ).fetchall()
+            rhr_row = conn.execute(
+                """
+                SELECT hr_resting FROM daily_summaries
+                WHERE device_id = ? AND hr_resting IS NOT NULL AND hr_resting > 35
+                ORDER BY day_date DESC LIMIT 1
+                """,
+                (device_id,),
+            ).fetchone()
+        rhr = int(rhr_row["hr_resting"]) if rhr_row else 66
+        return [dict(r) for r in rows], rhr

@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
+import statistics
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,6 +23,7 @@ from typing import Any
 logger = logging.getLogger("miband_sync.desk_coach")
 
 PC_PRESENCE_FILE = "pc_presence.json"
+PC_PRESENCE_HISTORY_FILE = "pc_presence_history.jsonl"
 DESK_COACH_STATE_FILE = "desk_coach_state.json"
 
 
@@ -62,7 +65,46 @@ def save_pc_presence(data_dir: Path, payload: dict[str, Any], *, now_ts: float |
         "app": str(payload.get("app") or "")[:48],
     }
     _atomic_write_json(Path(data_dir) / PC_PRESENCE_FILE, record)
+    _append_pc_presence_history(Path(data_dir) / PC_PRESENCE_HISTORY_FILE, record)
     return record
+
+
+def _append_pc_presence_history(path: Path, record: dict[str, Any]) -> None:
+    """Append compact 60s heartbeat to JSONL ring-buffer (auto-pruned to ~48h / 2880 rows)."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+        if path.stat().st_size > 400_000:
+            lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()[-2400:]
+            tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+            tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            os.replace(tmp, path)
+    except Exception as exc:
+        logger.debug("Failed appending PC presence history %s: %s", path, exc)
+
+
+def load_pc_presence_window(data_dir: Path, start_ts: float, end_ts: float) -> list[dict[str, Any]]:
+    """Load PC presence heartbeats falling inside [start_ts, end_ts]."""
+    path = Path(data_dir) / PC_PRESENCE_HISTORY_FILE
+    if not path.is_file():
+        return []
+    out: list[dict[str, Any]] = []
+    try:
+        for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+                ts = float(obj.get("ts") or 0.0)
+                if start_ts - 60 <= ts <= end_ts + 60:
+                    out.append(obj)
+            except Exception:
+                continue
+    except Exception:
+        return []
+    return out
 
 
 def load_pc_presence(data_dir: Path, *, now_ts: float | None = None, max_age_sec: int = 180) -> dict[str, Any] | None:
@@ -263,11 +305,158 @@ class DeskCoach:
         self._save_state()
 
 
+def compute_focus_score(
+    *,
+    planned_min: int,
+    actual_min: float,
+    activity_rows: list[dict[str, Any]],
+    rhr: int = 66,
+    pc_rows: list[dict[str, Any]] | None = None,
+    prior_scores: list[int] | None = None,
+) -> dict[str, Any]:
+    """Compute a transparent, multi-modal relative Focus Immersion Score (0..100).
+
+    Combines wrist biometric signals (steps continuity, HR calmness & drowsiness check,
+    hardware wrist micro-motion) with optional PC presence history (active ratio &
+    app-switching stability) and completion ratio, then compares against personal baseline.
+    """
+    planned = max(1, int(planned_min))
+    actual = max(0.5, float(actual_min))
+    comp_ratio = min(1.0, actual / float(planned))
+    completion_pts = round(15.0 * comp_ratio, 1)
+
+    # 1. Wrist presence & continuity (30 pts max)
+    n_act = len(activity_rows)
+    total_steps = sum(int(r.get("steps") or 0) for r in activity_rows)
+    hrs = [int(r["heart_rate"]) for r in activity_rows if r.get("heart_rate") and int(r["heart_rate"]) > 0]
+    hr_cov = (len(hrs) / n_act) if n_act > 0 else 1.0
+    if n_act >= 2:
+        step_pen = min(18.0, max(0.0, (total_steps - 15) / 10.0))
+        off_pen = 12.0 if hr_cov < 0.5 else (5.0 if hr_cov < 0.8 else 0.0)
+        presence_pts = max(0.0, 30.0 - step_pen - off_pen)
+    else:
+        # Band hadn't synced latest minutes yet -> neutral baseline
+        presence_pts = 24.0
+
+    # 2. Biometric immersion (30 pts max: awake calmness, zero drowsiness, normal desk motion)
+    sleep_hr_thresh = min(max(int(rhr) - 2, 58), 68)
+    drowsy_min = 0
+    motion_min = 0
+    hr_mean = 0.0
+    hr_sd = 0.0
+    if len(hrs) >= 2:
+        hr_mean = statistics.mean(hrs)
+        hr_sd = statistics.pstdev(hrs)
+        for r in activity_rows:
+            rk = r.get("raw_kind")
+            hr_v = int(r.get("heart_rate") or 0)
+            kcal_v = int(r.get("active_calories") or 0)
+            ri = int(r.get("raw_intensity") or 0)
+            if ri >= 1 or kcal_v > 0:
+                motion_min += 1
+            if (rk == 7 and hr_v > 0 and hr_v <= sleep_hr_thresh) or (hr_v > 0 and hr_v <= sleep_hr_thresh - 4 and kcal_v == 0):
+                drowsy_min += 1
+        drowsy_ratio = drowsy_min / max(1, n_act)
+        # Calm cognitive HR stdev is typically 2..8 bpm; >12 implies restlessness/agitation
+        calm_pen = min(10.0, max(0.0, (hr_sd - 8.5) * 1.4))
+        drowsy_pen = min(16.0, drowsy_ratio * 24.0)
+        motion_bonus = 2.0 if (0.08 <= (motion_min / max(1, n_act)) <= 0.65) else 0.0
+        bio_pts = max(0.0, min(30.0, 28.0 - calm_pen - drowsy_pen + motion_bonus))
+    else:
+        bio_pts = 23.0
+
+    # 3. PC engagement (25 pts max when PC heartbeats are present during session)
+    pc_list = pc_rows or []
+    has_pc = len(pc_list) >= 2
+    pc_active_ratio = None
+    app_switches = 0
+    if has_pc:
+        active_cnt = sum(1 for p in pc_list if not p.get("locked") and int(p.get("idleSec", 999)) < 180)
+        pc_active_ratio = active_cnt / len(pc_list)
+        prev_app = ""
+        for p in pc_list:
+            app = str(p.get("app") or "").lower()
+            if app and prev_app and app != prev_app:
+                app_switches += 1
+            if app:
+                prev_app = app
+        switch_rate = app_switches / max(1.0, len(pc_list) - 1)
+        switch_pen = min(7.0, max(0.0, (switch_rate - 0.35) * 14.0))
+        pc_pts = max(0.0, min(25.0, 25.0 * pc_active_ratio - switch_pen))
+        total_raw = presence_pts + bio_pts + pc_pts + completion_pts
+    else:
+        # Re-normalize 75 available pts -> 100 when pure wrist mode (no PC heartbeats)
+        pc_pts = None
+        total_raw = (presence_pts + bio_pts + completion_pts) * (100.0 / 75.0)
+
+    score = max(0, min(100, int(round(total_raw))))
+    grade = "S" if score >= 90 else ("A" if score >= 80 else ("B" if score >= 68 else "C"))
+
+    hist = [int(x) for x in (prior_scores or []) if isinstance(x, (int, float))]
+    if hist:
+        base_avg = round(sum(hist) / len(hist), 1)
+        rel_delta = int(round(score - base_avg))
+        rel_label = f"较近期均值 {'+' if rel_delta >= 0 else ''}{rel_delta}分"
+    else:
+        base_avg = None
+        rel_delta = 0
+        rel_label = "首次专注基准"
+
+    # Human diagnosis
+    reasons = []
+    if comp_ratio < 0.8:
+        reasons.append(f"提前结束({int(round(actual))}/{planned}分)")
+    if total_steps > 40:
+        reasons.append(f"中途走动{total_steps}步")
+    elif n_act >= 2 and hr_cov < 0.6:
+        reasons.append("中途疑似摘表")
+    if drowsy_min >= max(3, int(n_act * 0.25)):
+        reasons.append("心率偏低趋近困倦")
+    elif hr_sd > 11.5:
+        reasons.append("心率波动偏大")
+    if pc_active_ratio is not None and pc_active_ratio < 0.6:
+        reasons.append("电脑活跃偏低")
+    elif app_switches >= max(6, int(len(pc_list) * 0.55)) and has_pc:
+        reasons.append("切屏较频繁")
+
+    if not reasons:
+        if score >= 88:
+            summary = "心率平稳无离座，高度投入"
+        elif score >= 75:
+            summary = "整体专注稳定，节奏不错"
+        else:
+            summary = "保持在位，可再提升连贯度"
+    else:
+        summary = " · ".join(reasons[:2])
+
+    return {
+        "score": score,
+        "grade": grade,
+        "relDelta": rel_delta,
+        "relLabel": rel_label,
+        "baselineAvg": base_avg,
+        "summary": summary,
+        "detail": {
+            "presencePts": round(presence_pts, 1),
+            "bioPts": round(bio_pts, 1),
+            "pcPts": round(pc_pts, 1) if pc_pts is not None else None,
+            "completionPts": completion_pts,
+            "steps": total_steps,
+            "hrMean": round(hr_mean, 1) if hr_mean else None,
+            "hrSd": round(hr_sd, 1) if hr_sd else None,
+            "drowsyMin": drowsy_min,
+            "pcActivePct": round(pc_active_ratio * 100) if pc_active_ratio is not None else None,
+            "appSwitches": app_switches if has_pc else None,
+            "dataSource": "wrist+pc" if has_pc else ("wrist" if n_act >= 2 else "timer_only"),
+        },
+    }
+
+
 FOCUS_STATE_FILE = "focus_state.json"
 
 
 class FocusSessionStore:
-    """NAS-side Pomodoro & 2-min break state so wrist focus timers fire on time with screen OFF."""
+    """NAS-side Pomodoro, 2-min stretch, and daily 2-min Kettlebell state + focus scoring."""
 
     def __init__(self, data_dir: Path) -> None:
         self.data_dir = Path(data_dir)
@@ -288,6 +477,13 @@ class FocusSessionStore:
             "todayPomodoros": 0,
             "todayBreaks": 0,
             "todayFocusMin": 0,
+            "todayKbSets": 0,
+            "todayKbReps": 0,
+            "todayKbVolKg": 0,
+            "kbWeightKg": 16,
+            "lastFocusScore": None,
+            "scoreHistory": [],
+            "kbHistory": [],
         }
 
     def _save(self) -> None:
@@ -299,6 +495,9 @@ class FocusSessionStore:
             self._state["todayPomodoros"] = 0
             self._state["todayBreaks"] = 0
             self._state["todayFocusMin"] = 0
+            self._state["todayKbSets"] = 0
+            self._state["todayKbReps"] = 0
+            self._state["todayKbVolKg"] = 0
 
     def start_pomodoro(
         self,
@@ -324,10 +523,73 @@ class FocusSessionStore:
         self._save()
         return self.snapshot(now_ts=cur)
 
-    def stop_pomodoro(self, *, now_ts: float | None = None) -> dict[str, Any]:
+    def stop_pomodoro(
+        self,
+        *,
+        activity_rows: list[dict[str, Any]] | None = None,
+        rhr: int = 66,
+        pc_rows: list[dict[str, Any]] | None = None,
+        now_ts: float | None = None,
+        local_day: str = "",
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """Stop an active Pomodoro; if >= 3 min elapsed, compute and save a relative focus score."""
+        cur = float(time.time() if now_ts is None else now_ts)
+        self._roll_day(local_day)
+        act = self._state.get("active")
+        score_obj = None
+        if isinstance(act, dict):
+            start_ts = float(act.get("startTs") or cur)
+            actual_min = max(0.0, (cur - start_ts) / 60.0)
+            planned_min = int(act.get("totalMin") or 25)
+            if actual_min >= 3.0:
+                score_obj = self._record_scored_session(
+                    planned_min=planned_min,
+                    actual_min=actual_min,
+                    title=str(act.get("title") or "自由专注"),
+                    activity_rows=activity_rows or [],
+                    rhr=rhr,
+                    pc_rows=pc_rows if pc_rows is not None else load_pc_presence_window(self.data_dir, start_ts, cur),
+                    completed=False,
+                    now_ts=cur,
+                )
         self._state["active"] = None
         self._save()
-        return self.snapshot(now_ts=now_ts)
+        return self.snapshot(now_ts=cur), score_obj
+
+    def _record_scored_session(
+        self,
+        *,
+        planned_min: int,
+        actual_min: float,
+        title: str,
+        activity_rows: list[dict[str, Any]],
+        rhr: int,
+        pc_rows: list[dict[str, Any]],
+        completed: bool,
+        now_ts: float,
+    ) -> dict[str, Any]:
+        hist = list(self._state.get("scoreHistory") or [])
+        prior = [int(x.get("score")) for x in hist[-10:] if isinstance(x, dict) and x.get("score") is not None]
+        sc = compute_focus_score(
+            planned_min=planned_min,
+            actual_min=actual_min,
+            activity_rows=activity_rows,
+            rhr=rhr,
+            pc_rows=pc_rows,
+            prior_scores=prior,
+        )
+        entry = {
+            "ts": round(now_ts, 1),
+            "title": title[:32],
+            "plannedMin": planned_min,
+            "actualMin": round(actual_min, 1),
+            "completed": completed,
+            **sc,
+        }
+        hist.append(entry)
+        self._state["scoreHistory"] = hist[-20:]
+        self._state["lastFocusScore"] = entry
+        return entry
 
     def record_break_done(
         self,
@@ -344,8 +606,62 @@ class FocusSessionStore:
         self._save()
         return self.snapshot(now_ts=cur)
 
-    def pop_due_alert(self, *, now_ts: float | None = None, local_day: str = "") -> DeskAlert | None:
-        """Check whether an active Pomodoro reached endTs; fires once and increments stats."""
+    def record_kettlebell_done(
+        self,
+        *,
+        reps: int,
+        weight_kg: int = 16,
+        duration_sec: int = 120,
+        peak_g: float = 0.0,
+        pace_rpm: float = 0.0,
+        now_ts: float | None = None,
+        local_day: str = "",
+    ) -> dict[str, Any]:
+        cur = float(time.time() if now_ts is None else now_ts)
+        self._roll_day(local_day)
+        r = max(0, min(500, int(reps)))
+        w = max(4, min(48, int(weight_kg)))
+        vol = r * w
+        self._state["kbWeightKg"] = w
+        self._state["todayKbSets"] = int(self._state.get("todayKbSets") or 0) + 1
+        self._state["todayKbReps"] = int(self._state.get("todayKbReps") or 0) + r
+        self._state["todayKbVolKg"] = int(self._state.get("todayKbVolKg") or 0) + vol
+        kb_hist = list(self._state.get("kbHistory") or [])
+        kb_hist.append(
+            {
+                "ts": round(cur, 1),
+                "date": local_day,
+                "reps": r,
+                "weightKg": w,
+                "volumeKg": vol,
+                "durationSec": max(1, int(duration_sec)),
+                "peakG": round(float(peak_g), 2),
+                "paceRpm": round(float(pace_rpm), 1),
+            }
+        )
+        self._state["kbHistory"] = kb_hist[-30:]
+        self._save()
+        return self.snapshot(now_ts=cur)
+
+    def peek_due_session(self, *, now_ts: float | None = None) -> dict[str, Any] | None:
+        cur = float(time.time() if now_ts is None else now_ts)
+        act = self._state.get("active")
+        if not isinstance(act, dict) or act.get("notified"):
+            return None
+        if cur >= float(act.get("endTs") or 0.0):
+            return dict(act)
+        return None
+
+    def pop_due_alert(
+        self,
+        *,
+        activity_rows: list[dict[str, Any]] | None = None,
+        rhr: int = 66,
+        pc_rows: list[dict[str, Any]] | None = None,
+        now_ts: float | None = None,
+        local_day: str = "",
+    ) -> DeskAlert | None:
+        """Finalize a due Pomodoro, compute its relative immersion score, and return alert."""
         cur = float(time.time() if now_ts is None else now_ts)
         self._roll_day(local_day)
         act = self._state.get("active")
@@ -355,14 +671,25 @@ class FocusSessionStore:
         if cur < end_ts:
             return None
         mins = int(act.get("totalMin") or 25)
+        start_ts = float(act.get("startTs") or (end_ts - mins * 60.0))
         ttl = str(act.get("title") or "专注")
+        scored = self._record_scored_session(
+            planned_min=mins,
+            actual_min=float(mins),
+            title=ttl,
+            activity_rows=activity_rows or [],
+            rhr=rhr,
+            pc_rows=pc_rows if pc_rows is not None else load_pc_presence_window(self.data_dir, start_ts, cur),
+            completed=True,
+            now_ts=cur,
+        )
         self._state["todayPomodoros"] = int(self._state.get("todayPomodoros") or 0) + 1
         self._state["todayFocusMin"] = int(self._state.get("todayFocusMin") or 0) + mins
         self._state["active"] = None
         self._save()
         return DeskAlert(
-            title=f"番茄完成 · {mins}分钟",
-            body=f"「{ttl[:16]}」已到点，起身做 2 分钟拉伸并喝口水",
+            title=f"番茄完成 · {scored['score']}分({scored['grade']})",
+            body=f"{scored['relLabel']}｜{scored['summary']}，起来拉伸2分钟",
             app_name="专注起身",
             reason="pomodoro_done",
             seated_min=mins,
@@ -380,9 +707,15 @@ class FocusSessionStore:
                     "remainSec": rem,
                     "endTsMs": int(round(float(act.get("endTs") or 0.0) * 1000)),
                 }
+        last_sc = self._state.get("lastFocusScore")
         return {
             "active": active_out,
             "todayPomodoros": int(self._state.get("todayPomodoros") or 0),
             "todayBreaks": int(self._state.get("todayBreaks") or 0),
             "todayFocusMin": int(self._state.get("todayFocusMin") or 0),
+            "todayKbSets": int(self._state.get("todayKbSets") or 0),
+            "todayKbReps": int(self._state.get("todayKbReps") or 0),
+            "todayKbVolKg": int(self._state.get("todayKbVolKg") or 0),
+            "kbWeightKg": int(self._state.get("kbWeightKg") or 16),
+            "lastFocusScore": last_sc if isinstance(last_sc, dict) else None,
         }
