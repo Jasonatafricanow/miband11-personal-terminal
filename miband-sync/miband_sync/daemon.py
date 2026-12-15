@@ -614,13 +614,14 @@ async def handle_rpk_command(
         stress_info = await asyncio.to_thread(store.get_latest_stress, config.device_id)
         f_snap = fstore.snapshot()
         pending_alert = fstore.pop_pending_alert() if cmd_name == "focus_state" else None
+        seated_eff = DeskCoach(config.data_dir).current_seated_minutes(band_state=bstate)
         reply = {
             "ok": True,
             "kind": "focus_state",
             "updatedAt": _dt.now(config.tzinfo).strftime("%H:%M"),
             "nowId": str((now_slot or {}).get("id") or ""),
             "nowTitle": str((now_slot or {}).get("title") or ""),
-            "seatedMin": int(bstate.get("sedentary_minutes") or 0),
+            "seatedMin": seated_eff,
             "bandState": str(bstate.get("state") or "UNKNOWN"),
             "waterRem": int((wat or {}).get("remaining") if (wat or {}).get("remaining") is not None else 8),
             "waterCnt": int((wat or {}).get("count") or 0),

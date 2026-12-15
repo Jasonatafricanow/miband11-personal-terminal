@@ -75,7 +75,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ble = sub.add_parser("ble-probe", help="Phase 2: safe read-only BLE scan & GATT inspector on NAS hci0")
     p_ble.add_argument("--adapter", default="", help="BlueZ adapter (default from MIBAND_BLE_ADAPTER / hci0)")
     p_ble.add_argument("--mac", default="", help="Exact MAC address")
-    p_ble.add_argument("--mac-suffix", default="", help="MAC suffix filter (e.g. EE:FF)")
+    p_ble.add_argument("--mac-suffix", default="", help="Optional MAC suffix filter (e.g. AA:BB)")
     p_ble.add_argument("--timeout", type=float, default=12.0, help="Scan timeout seconds")
     p_ble.add_argument("--inspect-gatt", action="store_true", help="Connect read-only and list GATT characteristics")
 
@@ -501,6 +501,7 @@ def main(argv: list[str] | None = None) -> int:
                                 raw_files = await client.fetch_activity_files(
                                     raw_bin_dir=config.data_dir / "raw_bin",
                                     ack_on_device=False,
+                                    ack_archived=True,
                                     skip_existing_past=True,
                                 )
                                 parsed = [
@@ -682,6 +683,7 @@ def main(argv: list[str] | None = None) -> int:
                                     raw_f = await client.fetch_activity_files(
                                         raw_bin_dir=config.data_dir / "raw_bin",
                                         ack_on_device=False,
+                                        ack_archived=True,
                                         skip_existing_past=True,
                                     )
                                     parsed_f = [
