@@ -1,9 +1,9 @@
 # Mi Band 11 Personal Terminal（小米手环 11 去云端个人终端）
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-v1.5.4-0284c7.svg)](DEV_LOG.md)
+[![Version](https://img.shields.io/badge/version-v1.5.5-0284c7.svg)](DEV_LOG.md)
 [![Device](https://img.shields.io/badge/device-Mi%20Band%2011%20(4.100.161)-334155.svg)](#验证矩阵单测覆盖-vs-实机验证边界)
-[![Tests](https://img.shields.io/badge/pytest-48%20passed-059669.svg)](#验证矩阵单测覆盖-vs-实机验证边界)
+[![Tests](https://img.shields.io/badge/pytest-49%20passed-059669.svg)](#验证矩阵单测覆盖-vs-实机验证边界)
 
 > 彻底摆脱官方「小米运动健康（Mi Fitness）」强制账号绑定与云端依赖，把 **Xiaomi Smart Band 11（`miwear.watch.q66cn` / 固件 `4.100.161`）** 改造成直连家庭 NAS 与个人电脑的 **去云端健康、任务与专注护航腕上终端**。
 
@@ -27,7 +27,7 @@
 
 ---
 
-## 核心特性（v1.5.4）
+## 核心特性（v1.5.5）
 
 - **零小米云端、纯本地加密直连**：
   - 使用本地提取的 32 位 AuthKey，通过 **BT Classic SPP RFCOMM Channel 5** 完成 `SPPv2 (0xA5A5 + CRC-16)` 与 `HKDF-SHA256 + AES-128-CCM/CTR` 加密握手，NAS 常驻守护进程 `<0.7s` 无感重连。
@@ -42,7 +42,7 @@
   - **息屏安全番茄钟 + 真机标定 3 轴 20Hz 步态拉伸与壶铃**：NAS 兜底计时可放心息屏，结束后综合心率平稳度、防犯困、手腕微动、HRV 压力与电脑活跃度给出相对专注评分；2 分钟拉伸支持换节双脉冲震动（`mode: long + short`）、经手环 11 双轮真机标定的 3 轴 20Hz 非响应式牛顿物理判别器（动态重力基线 `g0 ≈ 9.27` + 向心均值门控隔离「绕臂」与「走路」+ 兼容端杯走路的 320–950ms 步频节律核验），并内置 2 分钟每日壶铃峰谷自动计次（12/16/20/24kg）。
 - **隐身全天 HRV 压力感知与 5× 深度续航优化**：
   - 通过 `DisplayItems (type=2, subtype=29/30)` 将手环精简为 6 个原生图标（隐藏「设置」与「压力」），同时经 `Health.stress (type=8, subtype=15)` 在后台开启全天 HRV 压力监测，以无独立栏目的轻量色阶融入表盘与番茄钟。
-  - 经增量 SPP（10.3s → 1.85s）、`@system.storage` 游标防重放、`150ms` `autoClose`、表盘 25s 脏检查、睡眠静默门控与 `VOLATILE_SLEEP_KEYS` 抗压力抖动优化，实机耗电由 `1.04%/h` 降至 **`~0.22%/h`**（满电 9h 剩 98%）。
+  - 经两轮深度省电优化（`FETCH_TODAY/PAST` 老 `DailyDetails` 增量跳过、持久化 `sweep/healthSync` 时钟防重连唤醒风暴、`@system.storage` 游标防重放、`150ms` `autoClose`、表盘 25s 脏检查、睡眠静默门控与 `VOLATILE_SLEEP_KEYS` 抗压力抖动），日常无 OTA 佩戴实测耗电由 `1.04%/h` 降至 **`~0.12%/h`**（8.3h 仅掉 1%）。
 
 ---
 
@@ -154,7 +154,7 @@ cp miband-sync/.env.example miband-sync/.env
 chmod 600 /opt/personal-apps/data/miband/authkey.txt
 
 # 2. 持续后台省电采集 + 变化检测自动推送 + DeskCoach 办公护航
-miband-sync ble-daemon --health-interval 900 --queue-sweep-interval 2700 --auto-push-interval 120
+miband-sync ble-daemon --health-interval 1200 --queue-sweep-interval 5400 --auto-push-interval 180 --auto-push-cooldown 300
 
 # 3. 编译并直接通过蓝牙 SPP OTA 安装「个人中枢 v4.9」表盘到小米手环 11
 miband-sync build-watchface --id 167299122 --name "个人中枢 v4.9" --install --activate
@@ -179,7 +179,7 @@ npm run build
 
 | 验证层级 | 证据来源 | 覆盖内容 |
 | :--- | :--- | :--- |
-| **自动化单测（48 passed）** | `miband-sync/tests/`（`pytest -q`） | SPPv2 帧拼包/断帧/CRC 重同步、序号回绕、OTA NACK 3 次重传、HKDF/AES-CTR、SleepDetails v4/v6（含伪魔数/损坏过滤与幂等重解析）、无分期午睡防稀释 `deepSleepPct` 与多源去重、`DailyDetails v4` `g2/g6` 4 态分类、近 8h HRV 压力三档分级与 `VOLATILE_SLEEP_KEYS` 抗抖动、MiWear 原生通知编码、`DeskCoach` 心流保护与高压提前提醒、多模态相对专注评分、跨应用喝水脏标记、Lua 顶层 `local < 190` 门禁、三层自适应睡眠周期与喝水 ×8、HTTP fail-closed 鉴权、WatchFace V2 编译、足球 GPX/GCJ-02/平行校准 |
+| **自动化单测（49 passed）** | `miband-sync/tests/`（`pytest -q`） | SPPv2 帧拼包/断帧/CRC 重同步、序号回绕、OTA NACK 3 次重传、HKDF/AES-CTR、SleepDetails v4/v6（含伪魔数/损坏过滤与幂等重解析）、无分期午睡防稀释 `deepSleepPct` 与多源去重、`DailyDetails v4` `g2/g6` 4 态分类、近 8h HRV 压力三档分级与 `VOLATILE_SLEEP_KEYS` 抗抖动、MiWear 原生通知编码、`DeskCoach` 心流保护与高压提前提醒、多模态相对专注评分、跨应用喝水脏标记、Lua 顶层 `local < 190` 门禁、三层自适应睡眠周期与喝水 ×8、HTTP fail-closed 鉴权、WatchFace V2 编译、足球 GPX/GCJ-02/平行校准 |
 | **实机硬件验证与已知卡点** | 物理小米手环 11 (`4.100.161`) + 家庭 NAS + Windows PC | BT Classic SPP Ch5 加密常连、1.85s 增量同步与 `~0.22%/h` 实测续航（9h 仅掉电 2%）、免手机 OTA 刷入 4 套瓷白 `.rpk` 与 `.face`、双轮 16 秒实机传感器标定（实测 Vela 仅开放 3 轴加速度计 20Hz、静态基线 `~9.27 m/s²`、陀螺仪 `0` 样本、计步报 `code=203`）、原生通知亮屏并直达 `com.jason.focus`、原生图标精简至 6 个且后台开启全天压力；**已实机确认的硬件/生态卡点**：① 小米手环 11 标准版 (`M2616B1`) 无独立 GNSS 芯片；② Gadgetbridge 暂不支持小米 V2 私有 Connected GPS 坐标回推；③ Vela 第三方 `.rpk` 无系统级 90 分钟熄屏运动保活权限，且未开放陀螺仪回调与实时计步传感器；④ `TYPE_SPORTS = 1` 系统运动二进制解析器待补齐（详见 [DEV_LOG.md](DEV_LOG.md)） |
 
 ---
@@ -188,7 +188,7 @@ npm run build
 
 想了解从 **BLE 鉴权失败切换 BT Classic SPP**、**逆向 `SleepDetails v6` / `DailyDetails v4`**、**将耗电从 `1.04%/h` 压到 `0.22%/h`**，到 **6 轴 IMU 壶铃计次、隐藏原生压力图标并后台开启全天 HRV 监测** 的全部 28 个实机踩坑细节，请直接阅读：
 
-- **[DEV_LOG.md](DEV_LOG.md)** — 从零接管至 `v1.5.4` 全 15 阶段迭代、双轮真机传感器标定与 31 个硬核踩坑全景复盘
+- **[DEV_LOG.md](DEV_LOG.md)** — 从零接管至 `v1.5.5` 全 15 阶段迭代、双轮真机传感器标定与 32 个硬核踩坑全景复盘
 
 ---
 

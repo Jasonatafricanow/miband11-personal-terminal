@@ -465,3 +465,22 @@ def test_idle_mode_pauses_queue_sweep_but_still_pushes_real_changes(tmp_path: Pa
 
     asyncio.run(_run())
 
+
+def test_persisted_sweep_and_health_sync_prevent_restart_wake_storm(tmp_path: Path) -> None:
+    import time as _time
+
+    state_path = tmp_path / "auto_push_state.json"
+    c1 = AutoPushCoordinator(AutoPushStateStore(state_path), cooldown_sec=300.0, queue_sweep_interval_sec=5400.0)
+    now_m = _time.monotonic()
+    c1.mark_synced(HEALTH_PKG, "hash-a")
+    c1.note_sync_activity(HEALTH_PKG, now_m)
+    c1.note_health_sync()
+
+    # Simulate daemon restart / reconnect with a brand-new coordinator instance
+    c2 = AutoPushCoordinator(AutoPushStateStore(state_path), cooldown_sec=300.0, queue_sweep_interval_sec=5400.0)
+    assert c2.last_hashes[HEALTH_PKG] == "hash-a"
+    # Sweep & health sync were just persisted -> must NOT fire immediately on restart!
+    assert c2.needs_queue_sweep(HEALTH_PKG, _time.monotonic()) is False
+    assert c2.get_last_health_sync_age() < 10.0
+
+

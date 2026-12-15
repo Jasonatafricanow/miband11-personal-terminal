@@ -63,26 +63,42 @@ def content_hash(obj: dict[str, Any]) -> str:
 
 
 class AutoPushStateStore:
-    """Atomic JSON persistence (fsync + os.replace) for last synced QuickApp payload hashes."""
+    """Atomic JSON persistence (fsync + os.replace) for synced hashes & persisted sweep/sync clocks."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
 
-    def load(self) -> dict[str, str]:
+    def _load_raw(self) -> dict[str, Any]:
         try:
             if self.path.is_file():
                 raw = json.loads(self.path.read_text(encoding="utf-8"))
                 if isinstance(raw, dict):
-                    return {str(k): str(v) for k, v in raw.items()}
+                    return raw
         except Exception as exc:
             logger.warning("Failed to load auto-push state %s: %s", self.path, exc)
         return {}
 
-    def save(self, hashes: dict[str, str]) -> None:
+    def load(self) -> dict[str, str]:
+        raw = self._load_raw()
+        return {str(k): str(v) for k, v in raw.items() if not str(k).startswith("_") and isinstance(v, str)}
+
+    def load_meta(self) -> dict[str, Any]:
+        raw = self._load_raw()
+        meta = raw.get("_meta")
+        return dict(meta) if isinstance(meta, dict) else {}
+
+    def save(self, hashes: dict[str, str], meta: dict[str, Any] | None = None) -> None:
         tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.tmp")
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            data = json.dumps(hashes, ensure_ascii=False, indent=2) + "\n"
+            out: dict[str, Any] = dict(hashes)
+            if meta is None:
+                prev_meta = self.load_meta()
+                if prev_meta:
+                    out["_meta"] = prev_meta
+            elif meta:
+                out["_meta"] = meta
+            data = json.dumps(out, ensure_ascii=False, indent=2) + "\n"
             with open(tmp, "w", encoding="utf-8") as fh:
                 fh.write(data)
                 fh.flush()
@@ -113,10 +129,10 @@ class AutoPushCoordinator:
         self,
         state_store: AutoPushStateStore,
         *,
-        cooldown_sec: float = 180.0,
+        cooldown_sec: float = 300.0,
         auto_close_window_sec: float = 6.0,
         failed_retry_sec: float = 30.0,
-        queue_sweep_interval_sec: float = 2700.0,
+        queue_sweep_interval_sec: float = 5400.0,
     ) -> None:
         self.state_store = state_store
         self.cooldown_sec = float(cooldown_sec)
@@ -124,10 +140,41 @@ class AutoPushCoordinator:
         self.failed_retry_sec = float(failed_retry_sec)
         self.queue_sweep_interval_sec = float(queue_sweep_interval_sec)
         self.last_hashes: dict[str, str] = state_store.load()
+        self._meta: dict[str, Any] = state_store.load_meta()
         self._next_allowed_ts: dict[str, float] = {}
         self._last_sweep_ts: dict[str, float] = {}
+        # Restore persisted sweep epochs into monotonic time so daemon restarts or
+        # brief study walk-away reconnects never fire redundant double QuickApp wakes!
+        sweep_map = self._meta.get("sweep") if isinstance(self._meta.get("sweep"), dict) else {}
+        now_wall = time.time()
+        now_mono = time.monotonic()
+        for pkg, ep in sweep_map.items():
+            try:
+                age = max(0.0, now_wall - float(ep))
+                if age < max(self.queue_sweep_interval_sec * 2.0, 86400.0):
+                    self._last_sweep_ts[str(pkg)] = now_mono - age
+            except (TypeError, ValueError):
+                pass
         # Maps pkg -> (armed_at, deadline)
         self._pending_auto_close: dict[str, tuple[float, float]] = {}
+
+    def _persist_meta(self) -> None:
+        self.state_store.save(self.last_hashes, meta=self._meta)
+
+    def get_last_health_sync_age(self, *, now_wall: float | None = None) -> float:
+        cur = time.time() if now_wall is None else float(now_wall)
+        ep = self._meta.get("healthSyncEpoch")
+        if ep is None:
+            return 1e9
+        try:
+            return max(0.0, cur - float(ep))
+        except (TypeError, ValueError):
+            return 1e9
+
+    def note_health_sync(self, *, now_wall: float | None = None) -> None:
+        cur = time.time() if now_wall is None else float(now_wall)
+        self._meta["healthSyncEpoch"] = round(cur, 1)
+        self._persist_meta()
 
     def reset_connection_state(self) -> None:
         """Clear transient per-connection auto-close state on reconnect.
@@ -162,6 +209,10 @@ class AutoPushCoordinator:
 
     def note_sync_activity(self, pkg: str, now: float) -> None:
         self._last_sweep_ts[pkg] = now
+        sweep_map = self._meta.setdefault("sweep", {})
+        if isinstance(sweep_map, dict):
+            sweep_map[pkg] = round(time.time(), 1)
+            self._persist_meta()
 
     def extend_auto_close(self, pkg: str, now: float, extra_sec: float = 3.0) -> None:
         entry = self._pending_auto_close.get(pkg)
@@ -174,6 +225,10 @@ class AutoPushCoordinator:
         self._pending_auto_close[pkg] = (armed_at, base + self.auto_close_window_sec)
         self._next_allowed_ts[pkg] = base + self.cooldown_sec
         self._last_sweep_ts[pkg] = base
+        sweep_map = self._meta.setdefault("sweep", {})
+        if isinstance(sweep_map, dict):
+            sweep_map[pkg] = round(time.time(), 1)
+            self._persist_meta()
 
     def record_launch_failed(self, pkg: str, now: float) -> None:
         self._pending_auto_close.pop(pkg, None)
@@ -201,7 +256,7 @@ class AutoPushCoordinator:
     def mark_synced(self, pkg: str, payload_hash: str) -> None:
         if self.last_hashes.get(pkg) != payload_hash:
             self.last_hashes[pkg] = payload_hash
-            self.state_store.save(self.last_hashes)
+            self.state_store.save(self.last_hashes, meta=self._meta)
 
 
 async def maybe_auto_push_once(

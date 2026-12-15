@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "miband-sync"
-version = "1.5.4"
+version = "1.5.5"
 description = "Local BT Classic SPP health sync, DeskCoach, OTA installer, and WatchFace V2 compiler for Xiaomi Smart Band 11."
 readme = "README.md"
 license = { text = "MIT" }

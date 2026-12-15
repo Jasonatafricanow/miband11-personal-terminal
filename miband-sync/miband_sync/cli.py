@@ -94,7 +94,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_dm = sub.add_parser("ble-daemon", help="Continuous study daemon: SPP auto-reconnect, sleep/vitals sync, live RPK bridge")
     p_dm.add_argument("--mac", default="", help="Override MIBAND_BLE_MAC")
-    p_dm.add_argument("--health-interval", type=int, default=900, help="Seconds between activity/sleep pulls (default 900)")
+    p_dm.add_argument("--health-interval", type=int, default=1200, help="Seconds between activity/sleep pulls (default 1200)")
     p_dm.add_argument("--ui-interval", type=int, default=120, help="Seconds between Calendar widget refresh checks (default 120)")
     p_dm.add_argument("--sync-calendar", action="store_true", help="Also push summary cards to native Calendar widget")
     p_dm.add_argument(
@@ -105,20 +105,20 @@ def main(argv: list[str] | None = None) -> int:
     p_dm.add_argument(
         "--auto-push-interval",
         type=int,
-        default=120,
-        help="Seconds between checking Health/WorkBench data changes for auto-push (default 120)",
+        default=180,
+        help="Seconds between checking Health/WorkBench data changes for auto-push (default 180)",
     )
     p_dm.add_argument(
         "--auto-push-cooldown",
         type=int,
-        default=180,
-        help="Minimum seconds between auto-push launches per QuickApp (default 180)",
+        default=300,
+        help="Minimum seconds between auto-push launches per QuickApp (default 300)",
     )
     p_dm.add_argument(
         "--queue-sweep-interval",
         type=int,
-        default=2700,
-        help="Seconds between idle watchface queue sweeps per QuickApp (default 2700; 0 disables)",
+        default=5400,
+        help="Seconds between idle watchface queue sweeps per QuickApp (default 5400; 0 disables)",
     )
     p_dm.add_argument(
         "--no-desk-coach",
@@ -422,8 +422,9 @@ def main(argv: list[str] | None = None) -> int:
                     log.info("Daemon online with %s (battery=%s%%)", mac, bat.level if bat else "?")
 
                     init_m = time.monotonic()
-                    # Trigger initial health/UI sync immediately even right after host reboot
-                    last_health_ts = init_m - args.health_interval
+                    # Respect persisted last health sync age across brief BT reconnects / daemon restarts
+                    prev_health_age = coordinator.get_last_health_sync_age()
+                    last_health_ts = init_m - min(float(args.health_interval), prev_health_age)
                     last_battery_ts = init_m
                     last_ui_ts = init_m - args.ui_interval
                     last_push_check_ts = init_m - max(0, args.auto_push_interval - 10)
@@ -494,6 +495,7 @@ def main(argv: list[str] | None = None) -> int:
                                         max(args.health_interval, 2700) if band_idle else args.health_interval,
                                     )
                                 last_health_ts = time.monotonic()
+                                coordinator.note_health_sync()
                             except Exception as exc:
                                 log.warning("Health sync cycle error: %s", exc)
                                 last_health_ts = time.monotonic()

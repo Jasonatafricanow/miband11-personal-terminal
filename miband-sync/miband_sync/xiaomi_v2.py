@@ -1397,27 +1397,43 @@ class XiaomiBleV2Client:
             logger.warning("Timed out waiting for Health FETCH_PAST response")
 
         today_raw_ids = {f.raw for f in self._health_today_ids}
+        # Among FETCH_TODAY DailyDetails (ftype=0, subtype=0), keep the 2 newest live segments
+        # and allow skipping older (>3600s) already-archived segments so 15-min chunks from earlier
+        # in the day are not re-downloaded over BT SPP on every single health sync.
+        today_dd = sorted(
+            [f for f in self._health_today_ids if f.file_type == 0 and f.subtype == 0 and f.detail_type == 0],
+            key=lambda f: f.ts_sec,
+        )
+        recent_today_dd_raws = {f.raw for f in today_dd[-2:]}
         now_sec = int(time.time())
 
         # Deduplicate while preserving deterministic chronological order
         seen: set[bytes] = set()
         queue: list[ActivityFileId] = []
-        skipped_past = 0
+        skipped_archived = 0
         for fid in self._health_today_ids + self._health_past_ids:
             if fid.raw in seen:
                 continue
             seen.add(fid.raw)
-            if (
-                skip_existing_past
-                and raw_bin_dir is not None
-                and fid.raw not in today_raw_ids
+            is_immutable_past = (
+                fid.raw not in today_raw_ids
                 and fid.ts_sec > 0
                 and (now_sec - fid.ts_sec) >= past_immutable_age_sec
-            ):
+            )
+            is_immutable_old_today_dd = (
+                fid.raw in today_raw_ids
+                and fid.file_type == 0
+                and fid.subtype == 0
+                and fid.detail_type == 0
+                and fid.raw not in recent_today_dd_raws
+                and fid.ts_sec > 0
+                and (now_sec - fid.ts_sec) >= 3600
+            )
+            if skip_existing_past and raw_bin_dir is not None and (is_immutable_past or is_immutable_old_today_dd):
                 archived = raw_bin_dir / fid.filename
                 try:
                     if archived.is_file() and archived.stat().st_size > 0:
-                        skipped_past += 1
+                        skipped_archived += 1
                         continue
                 except OSError:
                     pass
@@ -1425,9 +1441,9 @@ class XiaomiBleV2Client:
         queue.sort(key=lambda f: (f.ts_sec, f.file_type, f.subtype, f.detail_type, f.version))
 
         logger.info(
-            "Fetching %d activity files from Mi Band 11 (skipped %d archived past files)...",
+            "Fetching %d activity files from Mi Band 11 (skipped %d archived immutable files)...",
             len(queue),
-            skipped_past,
+            skipped_archived,
         )
         if raw_bin_dir is not None:
             raw_bin_dir.mkdir(parents=True, exist_ok=True)
