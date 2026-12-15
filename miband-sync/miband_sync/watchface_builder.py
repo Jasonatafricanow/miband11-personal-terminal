@@ -2335,9 +2335,10 @@ local function draw_clock(force)
                 MUI.clk_date = date_s
                 lbl_date:set({ text = date_s })
             end
-            local spo2_s = (st.spo2 and st.spo2 > 0) and tostring(st.spo2) or "--"
+            local hr_s = (st.hr and st.hr >= 30 and st.hr <= 230) and tostring(st.hr) or "--"
+            local spo2_s = (st.spo2 and st.spo2 >= 50 and st.spo2 <= 100) and tostring(st.spo2) or "--"
             local stp_s = (st.steps >= 10000) and string.format("%.1f万步", st.steps / 10000) or (tostring(st.steps) .. "步")
-            local vit_s = string.format("心%d · 氧%s · %s", st.hr, spo2_s, stp_s)
+            local vit_s = string.format("心%s · 氧%s · %s", hr_s, spo2_s, stp_s)
             if force or MUI.clk_vit ~= vit_s then
                 MUI.clk_vit = vit_s
                 lbl_vitals:set({ text = vit_s })
@@ -2555,16 +2556,16 @@ if ok_dm and dataman and dataman.subscribe then
     local function sub(name, fn)
         pcall(dataman.subscribe, name, root, function(_, v) pcall(fn, v) end)
     end
-    sub("timeHour", function(v) st.h = math.floor(v / 256); draw_clock() end)
-    sub("timeMinute", function(v) st.m = math.floor(v / 256); draw_clock() end)
-    sub("dateMonth", function(v) st.mon = math.floor(v / 256); draw_clock() end)
-    sub("dateDay", function(v) st.day = math.floor(v / 256); draw_clock() end)
-    sub("dateWeek", function(v) st.wk = math.floor(v / 256); draw_clock() end)
-    sub("systemStatusBattery", function(v) st.bat = math.floor(v / 256); draw_clock() end)
-    sub("healthHeartRate", function(v) st.hr = math.floor(v / 256); draw_clock() end)
-    sub("healthStepCount", function(v) st.steps = math.floor(v / 256); draw_clock() end)
-    sub("healthOxygenSpO2", function(v) st.spo2 = math.floor(v / 256); draw_clock() end)
-    sub("healthCalorie", function(v) st.cal = math.floor(v / 256); draw_clock() end)
+    sub("timeHour", function(v) local x = math.floor(v / 256); if x >= 0 and x <= 23 then st.h = x; draw_clock() end end)
+    sub("timeMinute", function(v) local x = math.floor(v / 256); if x >= 0 and x <= 59 then st.m = x; draw_clock() end end)
+    sub("dateMonth", function(v) local x = math.floor(v / 256); if x >= 1 and x <= 12 then st.mon = x; draw_clock() end end)
+    sub("dateDay", function(v) local x = math.floor(v / 256); if x >= 1 and x <= 31 then st.day = x; draw_clock() end end)
+    sub("dateWeek", function(v) local x = math.floor(v / 256); if x >= 0 and x <= 7 then st.wk = x; draw_clock() end end)
+    sub("systemStatusBattery", function(v) local x = math.floor(v / 256); if x >= 0 and x <= 100 then st.bat = x; draw_clock() end end)
+    sub("healthHeartRate", function(v) local x = math.floor(v / 256); st.hr = (x >= 30 and x <= 230) and x or 0; draw_clock() end)
+    sub("healthStepCount", function(v) local x = math.floor(v / 256); if x >= 0 and x <= 200000 then st.steps = x; draw_clock() end end)
+    sub("healthOxygenSpO2", function(v) local x = math.floor(v / 256); st.spo2 = (x >= 50 and x <= 100) and x or 0; draw_clock() end)
+    sub("healthCalorie", function(v) local x = math.floor(v / 256); if x >= 0 and x <= 20000 then st.cal = x; draw_clock() end end)
 end
 
 show_view(0)
