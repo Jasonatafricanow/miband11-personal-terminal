@@ -40,6 +40,9 @@ WORKBENCH_PKG = "com.jason.workbench"
 
 VOLATILE_HASH_KEYS = frozenset({"updatedAt", "autoClose", "actionResult", "updatedSeq", "nutritionOnline"})
 VOLATILE_DIET_KEYS = frozenset({"lastMealAgo"})
+# Ignore +-1 numeric stress jitter in content_hash so normal readings don't trigger extra band wakes;
+# tier transitions (`stressLevel`: calm <-> warn <-> high) still hash and push promptly!
+VOLATILE_SLEEP_KEYS = frozenset({"stress", "stressAvg"})
 
 
 def content_hash(obj: dict[str, Any]) -> str:
@@ -50,6 +53,8 @@ def content_hash(obj: dict[str, Any]) -> str:
             continue
         if k == "diet" and isinstance(v, dict):
             clean[k] = {dk: dv for dk, dv in v.items() if dk not in VOLATILE_DIET_KEYS}
+        elif k == "sleep" and isinstance(v, dict):
+            clean[k] = {sk: sv for sk, sv in v.items() if sk not in VOLATILE_SLEEP_KEYS}
         else:
             clean[k] = v
     return hashlib.sha256(
@@ -525,6 +530,7 @@ async def handle_rpk_command(
         bstate = await asyncio.to_thread(store.classify_band_activity_state, config.device_id)
         summary_h = await asyncio.to_thread(build_health_fn, store, config)
         wat = summary_h.get("water") if isinstance(summary_h, dict) else {}
+        stress_info = await asyncio.to_thread(store.get_latest_stress, config.device_id)
         f_snap = fstore.snapshot()
         pending_alert = fstore.pop_pending_alert() if cmd_name == "focus_state" else None
         reply = {
@@ -537,6 +543,10 @@ async def handle_rpk_command(
             "bandState": str(bstate.get("state") or "UNKNOWN"),
             "waterRem": int((wat or {}).get("remaining") if (wat or {}).get("remaining") is not None else 8),
             "waterCnt": int((wat or {}).get("count") or 0),
+            "stressVal": stress_info.get("value"),
+            "stressLevel": stress_info.get("level") or "none",
+            "stressHint": stress_info.get("focusHint") or "",
+            "stressRecMin": int(stress_info.get("recMin") or 0),
             "actionResult": action_res,
             "pendingAlert": pending_alert,
             **f_snap,

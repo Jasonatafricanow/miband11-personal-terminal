@@ -200,6 +200,7 @@ class DeskCoach:
         pc_presence: dict[str, Any] | None = None,
         wb_summary: dict[str, Any] | None = None,
         water_state: dict[str, Any] | None = None,
+        stress_info: dict[str, Any] | None = None,
         local_day: str = "",
     ) -> DeskAlert | None:
         """Evaluate fused Band + PC + WorkBench + Water state; return a DeskAlert when due."""
@@ -255,8 +256,10 @@ class DeskCoach:
         if last_alert is not None and (cur - float(last_alert)) < self.cooldown_min * 60.0:
             return None
 
-        # 5. Flow protection: active typing + WorkBench NOW focus defers up to `flow_max_min`,
-        #    firing either at a natural >=25s pause past `sedentary_min` or at `flow_max_min`.
+        # 5. Flow protection & high-stress early relaxation cue
+        s_val = (stress_info or {}).get("value")
+        high_stress = isinstance(s_val, (int, float)) and int(s_val) >= 75
+
         now_slot = (wb_summary or {}).get("nowSlot") if isinstance(wb_summary, dict) else None
         has_now = bool(now_slot and (now_slot.get("title") or now_slot.get("id")))
         in_deep_flow = bool(
@@ -264,20 +267,28 @@ class DeskCoach:
             and not pc.get("locked")
             and int(pc.get("idleSec", 999)) < self.flow_pause_idle_sec
             and has_now
+            and not high_stress
         )
-        eff_thresh = float(self.flow_max_min if in_deep_flow else self.sedentary_min)
+        if high_stress:
+            eff_thresh = float(min(self.sedentary_min, 35))
+        else:
+            eff_thresh = float(self.flow_max_min if in_deep_flow else self.sedentary_min)
         if seated_min < eff_thresh:
             return None
 
-        # 6. Build actionable, concise Chinese native wrist alert + hydration synergy
+        # 6. Build actionable, concise Chinese native wrist alert + hydration & stress synergy
         wat = water_state if water_state is not None else _load_water_state(self.data_dir)
         wat_rem = wat.get("remaining")
         if wat_rem is None and "count" in wat:
             wat_rem = int(wat.get("target") or 8) - int(wat.get("count") or 0)
 
         seated_int = int(round(seated_min))
-        title = f"久坐 {seated_int} 分钟 · 起身动动"
-        parts = ["站起来走 2 分钟、活动肩颈"]
+        if high_stress:
+            title = f"压力偏高({int(s_val)}) · 建议放松"
+            parts = ["建议起身做 2 分钟呼吸放松"]
+        else:
+            title = f"久坐 {seated_int} 分钟 · 起身动动"
+            parts = ["站起来走 2 分钟、活动肩颈"]
         if isinstance(wat_rem, int) and wat_rem > 0:
             parts.append(f"顺手喝杯水（还差 {wat_rem} 杯）")
         if has_now and in_deep_flow:
@@ -288,7 +299,7 @@ class DeskCoach:
         self._state["alertsToday"] = int(self._state.get("alertsToday") or 0) + 1
         self._save_state()
 
-        reason = "flow_cap" if in_deep_flow else ("pc_band_fused" if pc_working else "band_awake_sedentary")
+        reason = "high_stress" if high_stress else ("flow_cap" if in_deep_flow else ("pc_band_fused" if pc_working else "band_awake_sedentary"))
         return DeskAlert(
             title=title,
             body=body,
@@ -338,12 +349,15 @@ def compute_focus_score(
         # Band hadn't synced latest minutes yet -> neutral baseline
         presence_pts = 24.0
 
-    # 2. Biometric immersion (30 pts max: awake calmness, zero drowsiness, normal desk motion)
+    # 2. Biometric immersion (30 pts max: awake calmness, zero drowsiness, HRV stress & desk motion)
     sleep_hr_thresh = min(max(int(rhr) - 2, 58), 68)
     drowsy_min = 0
     motion_min = 0
     hr_mean = 0.0
     hr_sd = 0.0
+    stresses = [int(r["stress"]) for r in activity_rows if r.get("stress") and 0 < int(r["stress"]) < 100]
+    stress_avg = round(statistics.mean(stresses), 1) if stresses else None
+    stress_max = max(stresses) if stresses else None
     if len(hrs) >= 2:
         hr_mean = statistics.mean(hrs)
         hr_sd = statistics.pstdev(hrs)
@@ -357,11 +371,18 @@ def compute_focus_score(
             if (rk == 7 and hr_v > 0 and hr_v <= sleep_hr_thresh) or (hr_v > 0 and hr_v <= sleep_hr_thresh - 4 and kcal_v == 0):
                 drowsy_min += 1
         drowsy_ratio = drowsy_min / max(1, n_act)
-        # Calm cognitive HR stdev is typically 2..8 bpm; >12 implies restlessness/agitation
         calm_pen = min(10.0, max(0.0, (hr_sd - 8.5) * 1.4))
         drowsy_pen = min(16.0, drowsy_ratio * 24.0)
+        stress_adj = 0.0
+        if stress_avg is not None:
+            if stress_avg >= 75 or (stress_max is not None and stress_max >= 82):
+                stress_adj = -6.0
+            elif stress_avg >= 62:
+                stress_adj = -2.5
+            elif stress_avg <= 50:
+                stress_adj = 1.5
         motion_bonus = 2.0 if (0.08 <= (motion_min / max(1, n_act)) <= 0.65) else 0.0
-        bio_pts = max(0.0, min(30.0, 28.0 - calm_pen - drowsy_pen + motion_bonus))
+        bio_pts = max(0.0, min(30.0, 28.0 - calm_pen - drowsy_pen + motion_bonus + stress_adj))
     else:
         bio_pts = 23.0
 
@@ -412,6 +433,10 @@ def compute_focus_score(
         reasons.append("中途疑似摘表")
     if drowsy_min >= max(3, int(n_act * 0.25)):
         reasons.append("心率偏低趋近困倦")
+    elif stress_avg is not None and (stress_avg >= 75 or (stress_max is not None and stress_max >= 82)):
+        reasons.append(f"压力偏高(压{int(round(stress_avg))})建议放松")
+    elif stress_avg is not None and stress_avg >= 62:
+        reasons.append(f"略紧绷(压{int(round(stress_avg))})宜轻任务")
     elif hr_sd > 11.5:
         reasons.append("心率波动偏大")
     if pc_active_ratio is not None and pc_active_ratio < 0.6:
@@ -444,6 +469,8 @@ def compute_focus_score(
             "steps": total_steps,
             "hrMean": round(hr_mean, 1) if hr_mean else None,
             "hrSd": round(hr_sd, 1) if hr_sd else None,
+            "stressAvg": stress_avg,
+            "stressMax": stress_max,
             "drowsyMin": drowsy_min,
             "pcActivePct": round(pc_active_ratio * 100) if pc_active_ratio is not None else None,
             "appSwitches": app_switches if has_pc else None,

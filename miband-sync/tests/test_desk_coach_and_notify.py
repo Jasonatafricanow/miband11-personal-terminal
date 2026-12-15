@@ -273,3 +273,62 @@ def test_biometric_focus_score_and_cross_app_water_dirty_flag(tmp_path: Path) ->
         assert coord.needs_push(HEALTH_PKG, content_hash(new_sum)) is True
 
     asyncio.run(_run())
+
+
+def test_stress_awareness_tiers_hash_jitter_and_focus_scoring(tmp_path: Path) -> None:
+    from miband_sync.daemon import content_hash
+    from miband_sync.desk_coach import compute_focus_score
+
+    store = HealthRawStore(tmp_path / "health_raw.db")
+    t0 = 1_797_350_000_000
+
+    # 1. Empty store -> level none
+    assert store.get_latest_stress("dev1", now_ms=t0)["level"] == "none"
+
+    # 2. Insert calm (42), warn (66), high (81) stress readings and check tier mapping
+    store.upsert_activity_minutes(
+        [
+            ActivityMinuteRow("dev1", t0 - 180_000, "2026-12-15", 0, 72, None, 42, 0, 0, None, 1, 1, "nas_ble", is_worn=1),
+            ActivityMinuteRow("dev1", t0 - 120_000, "2026-12-15", 0, 76, None, 66, 0, 0, None, 1, 1, "nas_ble", is_worn=1),
+        ]
+    )
+    st_warn = store.get_latest_stress("dev1", now_ms=t0)
+    assert st_warn["value"] == 66 and st_warn["level"] == "warn" and st_warn["recMin"] == 15
+
+    store.upsert_activity_minutes(
+        [ActivityMinuteRow("dev1", t0 - 60_000, "2026-12-15", 0, 84, None, 81, 0, 0, None, 1, 1, "nas_ble", is_worn=1)]
+    )
+    st_high = store.get_latest_stress("dev1", now_ms=t0)
+    assert st_high["value"] == 81 and st_high["level"] == "high" and "放松" in st_high["watchHint"]
+
+    # 3. Volatile numeric stress jitter must NOT change content_hash, while tier transitions DO!
+    s_a = {"ok": True, "sleep": {"hours": 7.5, "rhr": 62, "stress": 45, "stressAvg": 44, "stressLevel": "calm", "stressHint": "松弛"}}
+    s_b = {"ok": True, "sleep": {"hours": 7.5, "rhr": 62, "stress": 48, "stressAvg": 45, "stressLevel": "calm", "stressHint": "松弛"}}
+    s_c = {"ok": True, "sleep": {"hours": 7.5, "rhr": 62, "stress": 78, "stressAvg": 55, "stressLevel": "high", "stressHint": "需呼吸放松"}}
+    assert content_hash(s_a) == content_hash(s_b)
+    assert content_hash(s_a) != content_hash(s_c)
+
+    # 4. High stress (>=75) triggers early DeskCoach relax alert at >=35 min (bypassing flow deferral)
+    coach = DeskCoach(tmp_path, sedentary_min=55, flow_max_min=70, flow_pause_idle_sec=25, cooldown_min=45)
+    t_sec = t0 / 1000.0
+    save_pc_presence(tmp_path, {"host": "ThinkPad", "idleSec": 3, "locked": False, "app": "Code.exe"}, now_ts=t_sec)
+    alert = coach.evaluate(
+        {"state": "AWAKE_SEDENTARY", "sedentary_minutes": 38},
+        now_ts=t_sec,
+        wb_summary={"ok": True, "nowSlot": {"id": "t1", "title": "写代码"}},
+        water_state={"remaining": 4},
+        stress_info=st_high,
+        local_day="2026-12-15",
+    )
+    assert alert is not None and alert.reason == "high_stress" and "压力偏高(81)" in alert.title
+
+    # 5. Focus score penalizes sustained high stress & adds relax diagnosis
+    act_hi = [
+        {"steps": 0, "heart_rate": 78, "active_calories": 1 if i % 4 == 0 else 0, "raw_intensity": 1 if i % 3 == 0 else 0, "raw_kind": 1, "stress": 80}
+        for i in range(20)
+    ]
+    act_lo = [dict(r, stress=42) for r in act_hi]
+    sc_hi_s = compute_focus_score(planned_min=20, actual_min=20.0, activity_rows=act_hi, rhr=66)
+    sc_lo_s = compute_focus_score(planned_min=20, actual_min=20.0, activity_rows=act_lo, rhr=66)
+    assert sc_lo_s["score"] > sc_hi_s["score"]
+    assert "压力偏高" in sc_hi_s["summary"]

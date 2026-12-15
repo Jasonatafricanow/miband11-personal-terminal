@@ -4,7 +4,7 @@
       <!-- ==================== TOP CURVED DOME: TITLE + STATUS ==================== -->
       <div class="top-dome">
         <text class="app-title">{{ tab === 'focus' ? '专注番茄' : (tab === 'break' ? '起身拉伸' : '每日壶铃') }}</text>
-        <text class="{{ toast ? 'dome-toast' : 'app-sub' }}">{{ toast || (connStatus + (seatedMin > 0 ? (' · 久坐' + seatedMin + '分') : ' · 状态良好')) }}</text>
+        <text class="{{ toast ? 'dome-toast' : 'app-sub' }}">{{ toast || (connStatus + (seatedMin > 0 ? (' · 久坐' + seatedMin + '分') : ' · 状态良好') + (stressVal ? (' · 压' + stressVal) : '')) }}</text>
       </div>
 
       <!-- ==================== FLAT FULL-WIDTH 3-TAB BAR (100% EASY TAP!) ==================== -->
@@ -36,8 +36,10 @@
             <text class="status-chip-txt">体感+电脑监测 · 可息屏</text>
           </div>
           <text class="score-line" if="{{ !focusRunning && lastScoreText }}">{{ lastScoreText }}</text>
-          <text class="timer-sub" if="{{ !focusRunning && lastScoreSub }}">{{ lastScoreSub }}</text>
-          <text class="timer-sub" if="{{ !focusRunning && !lastScoreText }}">结束后按体感与电脑数据评专注分</text>
+          <text class="stress-high-sub" if="{{ !focusRunning && stressLevel === 'high' }}">{{ stressHint || ('压' + stressVal + '偏高 · 建议先做2分钟放松') }}</text>
+          <text class="stress-warn-sub" if="{{ !focusRunning && stressLevel === 'warn' }}">{{ stressHint || ('压' + stressVal + '偏紧 · 建议15分轻任务') }}</text>
+          <text class="timer-sub" if="{{ !focusRunning && stressLevel !== 'high' && stressLevel !== 'warn' && lastScoreSub }}">{{ lastScoreSub }}</text>
+          <text class="timer-sub" if="{{ !focusRunning && stressLevel !== 'high' && stressLevel !== 'warn' && !lastScoreText }}">结束后按体感与电脑数据评专注分</text>
         </div>
 
         <div class="dur-row" if="{{ !focusRunning }}">
@@ -240,6 +242,12 @@ export default {
     lastScoreSub: "",
     alertTitle: "",
     alertBody: "",
+    stressVal: 0,
+    stressLevel: "none",
+    stressHint: "",
+    stressRecMin: 0,
+    stressWarnedOnce: false,
+    userPickedDur: false,
 
     // Shared 6-axis IMU status
     imuModeLabel: "3轴加速",
@@ -401,6 +409,16 @@ export default {
             this.todayKbReps = Number(msg.todayKbReps) || 0;
             this.todayKbVolKg = Number(msg.todayKbVolKg) || 0;
             if (msg.kbWeightKg) this.kbWeightKg = Number(msg.kbWeightKg) || this.kbWeightKg;
+            this.stressVal = msg.stressVal ? Number(msg.stressVal) : 0;
+            this.stressLevel = msg.stressLevel || "none";
+            this.stressHint = msg.stressHint || "";
+            this.stressRecMin = Number(msg.stressRecMin) || 0;
+            if (!this.focusRunning && !this.userPickedDur && this.stressLevel === "warn" && this.stressRecMin === 15 && this.presetMin > 15) {
+              this.presetMin = 15;
+            }
+            if (this.stressLevel !== "high") {
+              this.stressWarnedOnce = false;
+            }
             if (msg.lastFocusScore && msg.lastFocusScore.score !== undefined) {
               const sc = msg.lastFocusScore;
               this.lastScoreText = "上次 " + sc.score + "分(" + (sc.grade || "A") + ") · " + (sc.relLabel || "");
@@ -458,6 +476,7 @@ export default {
   // ---- Tab 1: Pomodoro ----
   pickDur(m) {
     if (this.focusRunning) return;
+    this.userPickedDur = true;
     this.presetMin = m;
     this.focusTimeStr = fmtMMSS(m * 60);
     this.saveLocal();
@@ -499,6 +518,13 @@ export default {
   },
 
   startFocus() {
+    if (this.stressLevel === "high" && !this.stressWarnedOnce) {
+      this.stressWarnedOnce = true;
+      this.buzz(120);
+      this.showToast("压" + (this.stressVal || "") + "偏高，建议先放松；再点仍可开始");
+      return;
+    }
+    this.stressWarnedOnce = false;
     const mins = this.presetMin || 25;
     this.focusEndTsMs = Date.now() + mins * 60 * 1000;
     this.focusRunning = true;
@@ -945,6 +971,22 @@ export default {
 .timer-sub {
   color: #64748b;
   font-size: 12px;
+  margin-top: 4px;
+  text-align: center;
+}
+
+.stress-warn-sub {
+  color: #d97706;
+  font-size: 12px;
+  font-weight: bold;
+  margin-top: 4px;
+  text-align: center;
+}
+
+.stress-high-sub {
+  color: #be123c;
+  font-size: 12px;
+  font-weight: bold;
   margin-top: 4px;
   text-align: center;
 }

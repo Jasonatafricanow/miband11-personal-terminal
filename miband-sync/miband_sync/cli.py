@@ -553,11 +553,15 @@ def main(argv: list[str] | None = None) -> int:
                                     binfo = await asyncio.to_thread(
                                         store.classify_band_activity_state, config.device_id
                                     )
+                                    sinfo = await asyncio.to_thread(
+                                        store.get_latest_stress, config.device_id
+                                    )
                                     wb_snap = await asyncio.to_thread(build_workbench_summary, config)
                                     local_day = _dt.now(config.tzinfo).strftime("%Y-%m-%d")
                                     alert = desk_coach.evaluate(
                                         binfo,
                                         wb_summary=wb_snap if wb_snap.get("ok") else None,
+                                        stress_info=sinfo,
                                         local_day=local_day,
                                     )
                                     if alert is not None:

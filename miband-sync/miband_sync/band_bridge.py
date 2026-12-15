@@ -769,6 +769,7 @@ def build_band_summary(
     eps = latest_raw.sleep_episodes if (latest_raw and latest_raw.sleep_episodes) else []
     main_eps = [e for e in eps if e.get("kind") == "main"]
     ep = max(main_eps or eps, key=lambda e: int(e.get("totalMin") or 0)) if eps else {}
+    stress_info = store.get_latest_stress(config.device_id)
     sleep = {
         "date": sleep_date,
         "hours": sleep_hours,
@@ -777,6 +778,10 @@ def build_band_summary(
         "remH": latest_raw.rem_hours if latest_raw else None,
         "rhr": rhr_bpm,
         "spo2": latest_raw.spo2_avg if latest_raw else None,
+        "stress": stress_info.get("value"),
+        "stressAvg": stress_info.get("avg"),
+        "stressLevel": stress_info.get("level") or "none",
+        "stressHint": stress_info.get("watchHint") or "",
         "start": str(ep.get("startAt") or "")[11:16] or None,
         "wake": str(ep.get("wakeupAt") or "")[11:16] or None,
         "weightKg": latest_hh.get("weightTrendKg") or (snap.get("profile") or {}).get("ewma_weight_kg"),

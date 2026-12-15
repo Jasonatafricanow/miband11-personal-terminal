@@ -886,7 +886,7 @@ class HealthRawStore:
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT ts_ms, steps, heart_rate, active_calories, raw_intensity, raw_kind, is_worn
+                SELECT ts_ms, steps, heart_rate, stress, active_calories, raw_intensity, raw_kind, is_worn
                 FROM activity_minutes
                 WHERE device_id = ? AND ts_ms >= ? AND ts_ms <= ?
                 ORDER BY ts_ms ASC
@@ -903,3 +903,62 @@ class HealthRawStore:
             ).fetchone()
         rhr = int(rhr_row["hr_resting"]) if rhr_row else 66
         return [dict(r) for r in rows], rhr
+
+    def get_latest_stress(
+        self,
+        device_id: str,
+        *,
+        now_ms: int | None = None,
+        max_age_hours: int = 8,
+    ) -> dict[str, Any]:
+        """Return latest HRV stress reading, daily avg, tier (calm/warn/high/none) & light hints."""
+        cur_ms = int(datetime.now(timezone.utc).timestamp() * 1000) if now_ms is None else int(now_ms)
+        cutoff = cur_ms - int(max_age_hours) * 3600_000
+        with self._connect() as conn:
+            latest = conn.execute(
+                """
+                SELECT ts_ms, stress, local_date FROM activity_minutes
+                WHERE device_id = ? AND stress IS NOT NULL AND stress > 0 AND ts_ms >= ?
+                ORDER BY ts_ms DESC LIMIT 1
+                """,
+                (device_id, cutoff),
+            ).fetchone()
+            avg_row = None
+            if latest:
+                avg_row = conn.execute(
+                    """
+                    SELECT ROUND(AVG(stress)) AS avg_s, COUNT(*) AS cnt
+                    FROM activity_minutes
+                    WHERE device_id = ? AND local_date = ? AND stress IS NOT NULL AND stress > 0
+                    """,
+                    (device_id, latest["local_date"]),
+                ).fetchone()
+
+        if not latest:
+            return {
+                "value": None,
+                "avg": None,
+                "level": "none",
+                "watchHint": "",
+                "focusHint": "",
+                "recMin": 0,
+            }
+
+        val = int(latest["stress"])
+        avg_val = int(avg_row["avg_s"]) if (avg_row and avg_row["avg_s"] is not None) else val
+        if val >= 75:
+            level, w_hint, f_hint, rec_m = "high", "需呼吸放松", f"压{val}偏高 · 建议先做2分钟放松", 15
+        elif val >= 60:
+            level, w_hint, f_hint, rec_m = "warn", "建议小休", f"压{val}偏紧 · 建议15分轻量任务", 15
+        else:
+            level, w_hint, f_hint, rec_m = "calm", "松弛", f"压{val}松弛 · 适合深度专注", 0
+
+        return {
+            "value": val,
+            "avg": avg_val,
+            "tsMs": int(latest["ts_ms"]),
+            "level": level,
+            "watchHint": w_hint,
+            "focusHint": f_hint,
+            "recMin": rec_m,
+        }

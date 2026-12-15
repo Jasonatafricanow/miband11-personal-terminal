@@ -360,6 +360,9 @@ def format_health_kv(summary: dict) -> str:
         f"sleep_h={_v(s.get('hours'))}",
         f"deep_pct={_v(s.get('deepPct'))}",
         f"rhr={_v(s.get('rhr'))}",
+        f"stress={_v(s.get('stress'))}",
+        f"stress_level={_clean_kv(s.get('stressLevel') or 'none')}",
+        f"stress_hint={_clean_kv(s.get('stressHint') or '')}",
         f"weight_kg={_v(s.get('weightKg'))}",
         f"recipes={' / '.join(recs[:3]) if recs else '暂无菜谱'}",
         f"supp_count={len(supps)}",
@@ -1501,7 +1504,19 @@ render_home = function()
         local upd = (w_data.updated and #w_data.updated > 0 and w_data.updated ~= "--:--")
             and w_data.updated or (h_data.updated or "--:--")
         local rhr_s = (h_data.rhr and h_data.rhr ~= "--") and (" · 静" .. tostring(h_data.rhr)) or ""
-        lbl_home_apex:set({ text = "同步" .. upd .. rhr_s })
+        local sv = tonumber(h_data.stress or "")
+        local slv = h_data.stress_level or "none"
+        if sv and sv > 0 then
+            if slv == "high" or sv >= 75 then
+                lbl_home_apex:set({ text = "压" .. tostring(sv) .. " · 需呼吸放松", text_color = "#BE123C" })
+            elseif slv == "warn" or sv >= 60 then
+                lbl_home_apex:set({ text = "压" .. tostring(sv) .. " · 建议小休", text_color = "#D97706" })
+            else
+                lbl_home_apex:set({ text = "压" .. tostring(sv) .. " · 同步" .. upd, text_color = "#64748B" })
+            end
+        else
+            lbl_home_apex:set({ text = "同步" .. upd .. rhr_s, text_color = "#64748B" })
+        end
         lbl_w_apex:set({ text = "进行" .. (w_data.doing or "0") .. " · 待办" .. (w_data.active_next or tostring(#task_list)) })
     end)
 end
@@ -1915,8 +1930,10 @@ local function render_health_detail()
         else
             b_sleep_h:set({ text = "待今晚同步" })
         end
+        local sv_b = tonumber(h_data.stress or "")
+        local st_s = (sv_b and sv_b > 0) and (" · 压" .. tostring(sv_b)) or ""
         b_sleep_sub:set({
-            text = "深睡" .. (h_data.deep_pct or "--") .. "% · 静息" .. (h_data.rhr or "--"),
+            text = "深睡" .. (h_data.deep_pct or "--") .. "% · 静息" .. (h_data.rhr or "--") .. st_s,
         })
         v_hr:set({ text = (st.hr > 0) and tostring(st.hr) or "--" })
         v_spo2:set({ text = (st.spo2 > 0) and tostring(st.spo2) or "--" })
