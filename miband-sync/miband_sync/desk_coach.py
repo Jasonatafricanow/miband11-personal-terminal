@@ -622,6 +622,9 @@ class FocusSessionStore:
         self,
         *,
         active_score: int = 0,
+        walk_steps: int = 0,
+        walk_verified: bool | None = None,
+        step_audit: str = "",
         now_ts: float | None = None,
         local_day: str = "",
     ) -> dict[str, Any]:
@@ -629,6 +632,11 @@ class FocusSessionStore:
         self._roll_day(local_day)
         self._state["todayBreaks"] = int(self._state.get("todayBreaks") or 0) + 1
         self._state["lastBreakScore"] = max(0, min(100, int(active_score)))
+        self._state["lastBreakWalkSteps"] = max(0, int(walk_steps))
+        if walk_verified is not None:
+            self._state["lastBreakWalkVerified"] = bool(walk_verified)
+        if step_audit:
+            self._state["lastBreakStepAudit"] = str(step_audit)[:48]
         self._state["lastBreakTs"] = round(cur, 1)
         self._save()
         return self.snapshot(now_ts=cur)
@@ -774,5 +782,8 @@ class FocusSessionStore:
             "todayKbReps": int(self._state.get("todayKbReps") or 0),
             "todayKbVolKg": int(self._state.get("todayKbVolKg") or 0),
             "kbWeightKg": int(self._state.get("kbWeightKg") or 16),
+            "lastBreakWalkSteps": int(self._state.get("lastBreakWalkSteps") or 0),
+            "lastBreakWalkVerified": self._state.get("lastBreakWalkVerified"),
+            "lastBreakStepAudit": str(self._state.get("lastBreakStepAudit") or ""),
             "lastFocusScore": last_sc if isinstance(last_sc, dict) else None,
         }

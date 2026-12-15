@@ -495,18 +495,35 @@ async def handle_rpk_command(
                 logger.info("Stopped wrist Pomodoro")
         elif cmd_name == "focus_break_done":
             score = int(msg.get("activeScore") or 0)
-            fstore.record_break_done(active_score=score, local_day=local_day)
+            walk_steps = int(msg.get("walkSteps") or 0)
+            walk_verified = msg.get("walkVerified")
+            step_audit = str(msg.get("stepAudit") or "")
+            fstore.record_break_done(
+                active_score=score,
+                walk_steps=walk_steps,
+                walk_verified=bool(walk_verified) if walk_verified is not None else None,
+                step_audit=step_audit,
+                local_day=local_day,
+            )
             DeskCoach(config.data_dir).mark_break_taken()
+            walk_tag = f"已走{walk_steps}步" if walk_verified else (f"步数{walk_steps}" if walk_steps else "未检测到走动")
             if msg.get("drankWater"):
                 summary_now = await asyncio.to_thread(build_health_fn, store, config)
                 cyc_key = str(((summary_now.get("cycle") or {}).get("key")) or "") or resolve_sleep_cycle(
                     store, config, today_str=str((summary_now.get("diet") or {}).get("date") or "")
                 )["key"]
                 await asyncio.to_thread(record_water_drink, config.data_dir, cyc_key, delta=1)
-                action_res = "拉伸完成 + 喝水+1"
+                action_res = f"拉伸完成 · {walk_tag} + 喝水+1"
             else:
-                action_res = "起身拉伸完成 · 久坐已清零"
-            logger.info("Completed 2-min guided break (score=%d, water=%s)", score, bool(msg.get("drankWater")))
+                action_res = f"拉伸完成 · {walk_tag}"
+            logger.info(
+                "Completed 2-min guided break (score=%d, walk_steps=%d, walk_verified=%s, audit=%s, water=%s)",
+                score,
+                walk_steps,
+                walk_verified,
+                step_audit,
+                bool(msg.get("drankWater")),
+            )
         elif cmd_name == "focus_kb_done":
             reps = int(msg.get("reps") or 0)
             wkg = int(msg.get("weightKg") or 16)

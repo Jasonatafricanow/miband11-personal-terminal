@@ -91,17 +91,20 @@
           </div>
           <text class="step-title">{{ breakStepTitle }}</text>
           <text class="timer-num num-em">{{ breakTimeStr }}</text>
-          <text class="step-desc">{{ breakStepDesc }}</text>
-          <div class="imu-pill mt8">
-            <text class="imu-txt">活动 {{ activeScore }}% · 峰{{ breakPeakG }}g</text>
+          <text class="step-desc">{{ breakStepIdx === 2 ? (walkSteps >= 8 ? ('实测已走 ' + walkSteps + ' 步 · 步态确认✓') : (walkSteps > 0 ? ('已走 ' + walkSteps + ' 步 · 继续走动') : '尚未检测到迈步 · 离开工位走走')) : breakStepDesc }}</text>
+          <div class="{{ liveActivityWarn ? 'imu-pill-amber mt8' : 'imu-pill mt8' }}">
+            <text class="{{ liveActivityWarn ? 'imu-txt-amber' : 'imu-txt' }}">{{ liveActivityLabel }}</text>
           </div>
         </div>
 
         <!-- DONE -->
         <div class="card center-col" if="{{ breakPhase === 'done' }}">
           <text class="tag-em">✓ 拉伸完成 ({{ imuModeLabel }})</text>
+          <div class="{{ walkVerified ? 'imu-pill mt6' : 'imu-pill-amber mt6' }}">
+            <text class="{{ walkVerified ? 'imu-txt' : 'imu-txt-amber' }}">{{ walkVerdict }}</text>
+          </div>
           <text class="done-score">活动度 {{ activeScore }}%</text>
-          <text class="step-desc">峰值 {{ breakPeakG }}g · 久坐已清零</text>
+          <text class="step-desc">{{ stepAuditLine }}</text>
           <text class="guide-sub mt6" if="{{ waterRem > 0 }}">本周期喝水还差 {{ waterRem }} 杯</text>
         </div>
 
@@ -254,7 +257,7 @@ export default {
     gyroAvailable: false,
     latestGyroMag: 0,
 
-    // 2-min guided break state (calibrated 6-axis IMU)
+    // 2-min guided break state (calibrated 6-axis IMU + gait activity classifier)
     breakPhase: "idle",
     breakRemSec: 120,
     breakStepIdx: 0,
@@ -268,6 +271,38 @@ export default {
     breakPeakG: "0.0",
     activeScore: 0,
     waterLogged: false,
+    liveActivityLabel: "6轴识别就绪",
+    liveActivityWarn: false,
+    walkSteps: 0,
+    step3WalkSteps: 0,
+    walkVerified: false,
+    walkVerdict: "",
+    stepAuditLine: "",
+    hwStepAvail: false,
+    hwStepBase: -1,
+    hwStepStep3Base: -1,
+    hwWalkSteps: 0,
+    hwStep3Steps: 0,
+    imuWalkSteps: 0,
+    imuStep3Steps: 0,
+    aFilt: 0,
+    gFilt: 0,
+    gaitInPeak: false,
+    lastGaitPeakMs: 0,
+    gaitStreak: 0,
+    winA: 0,
+    winG: 0,
+    winN: 0,
+    winMaxA: 0,
+    winMaxG: 0,
+    winSteps: 0,
+    lastSecWalk: 0,
+    stepRefG: null,
+    stepPostureMax: [0, 0, 0, 0],
+    stepStillSec: [0, 0, 0, 0],
+    stepStretchSec: [0, 0, 0, 0],
+    stepRotateSec: [0, 0, 0, 0],
+    stepWalkSec: [0, 0, 0, 0],
 
     // Daily 2-min Kettlebell state (6-axis IMU peak-valley rep counter)
     kbPhase: "idle",
@@ -308,10 +343,24 @@ export default {
     }, 2400);
   },
 
-  buzz(ms) {
+  buzz(modeOrMs) {
     try {
-      vibrator.vibrate({ duration: ms || 220 });
+      let m = "short";
+      if (modeOrMs === "long" || (typeof modeOrMs === "number" && modeOrMs >= 240)) {
+        m = "long";
+      }
+      vibrator.vibrate({ mode: m });
     } catch (e) {}
+  },
+
+  buzzPattern(modes, gapMs) {
+    if (!modes || !modes.length) return;
+    const gap = gapMs || 300;
+    for (let i = 0; i < modes.length; i++) {
+      const m = modes[i];
+      if (i === 0) this.buzz(m);
+      else setTimeout(() => this.buzz(m), i * gap);
+    }
   },
 
   setKeepOn(on) {
@@ -594,10 +643,15 @@ export default {
         sensor.unsubscribeGyroscope();
       }
     } catch (e) {}
+    try {
+      if (sensor && typeof sensor.unsubscribeStepCounter === "function") {
+        sensor.unsubscribeStepCounter();
+      }
+    } catch (e) {}
     this.setKeepOn(false);
   },
 
-  // ---- Tab 2: 2-Min Guided Break (Calibrated 6-Axis IMU) ----
+  // ---- Tab 2: 2-Min Guided Break (Calibrated 6-Axis IMU + Gait & Activity Classifier) ----
   startBreak() {
     this.stopAllImu();
     this.alertTitle = "";
@@ -614,13 +668,63 @@ export default {
     this.breakPeakG = "0.0";
     this.activeScore = 0;
     this.waterLogged = false;
+    this.liveActivityLabel = "识别中 · 准备扩胸";
+    this.liveActivityWarn = false;
+    this.walkSteps = 0;
+    this.step3WalkSteps = 0;
+    this.walkVerified = false;
+    this.walkVerdict = "";
+    this.stepAuditLine = "";
+    this.hwStepAvail = false;
+    this.hwStepBase = -1;
+    this.hwStepStep3Base = -1;
+    this.hwWalkSteps = 0;
+    this.hwStep3Steps = 0;
+    this.imuWalkSteps = 0;
+    this.imuStep3Steps = 0;
+    this.aFilt = 0;
+    this.gFilt = 0;
+    this.gaitInPeak = false;
+    this.lastGaitPeakMs = 0;
+    this.gaitStreak = 0;
+    this.winA = 0;
+    this.winG = 0;
+    this.winN = 0;
+    this.winMaxA = 0;
+    this.winMaxG = 0;
+    this.winSteps = 0;
+    this.lastSecWalk = 0;
+    this.stepRefG = null;
+    this.stepPostureMax = [0, 0, 0, 0];
+    this.stepStillSec = [0, 0, 0, 0];
+    this.stepStretchSec = [0, 0, 0, 0];
+    this.stepRotateSec = [0, 0, 0, 0];
+    this.stepWalkSec = [0, 0, 0, 0];
     this.setKeepOn(true);
-    this.buzz(220);
+    this.buzz("short");
 
-    this.startGyro("ui");
+    this.startGyro("game");
+    try {
+      if (sensor && typeof sensor.subscribeStepCounter === "function") {
+        sensor.subscribeStepCounter({
+          callback: (res) => {
+            const stp = Number(res && res.steps);
+            if (!(stp >= 0)) return;
+            this.hwStepAvail = true;
+            if (this.hwStepBase < 0) this.hwStepBase = stp;
+            this.hwWalkSteps = Math.max(0, stp - this.hwStepBase);
+            if (this.breakStepIdx === 2) {
+              if (this.hwStepStep3Base < 0) this.hwStepStep3Base = stp;
+              this.hwStep3Steps = Math.max(0, stp - this.hwStepStep3Base);
+            }
+          }
+        });
+      }
+    } catch (e) {}
+
     try {
       sensor.subscribeAccelerometer({
-        interval: "ui",
+        interval: "game",
         callback: (res) => {
           const x = Number(res.x) || 0;
           const y = Number(res.y) || 0;
@@ -632,18 +736,112 @@ export default {
             this.breakPeakGVal = gDyn;
             this.breakPeakG = gDyn.toFixed(1);
           }
+
+          // Low-pass smoothed dynamic accel & gyro magnitude
+          this.aFilt = this.aFilt * 0.65 + aDyn * 0.35;
+          this.gFilt = this.gFilt * 0.65 + this.latestGyroMag * 0.35;
+
+          // Track wrist posture tilt delta within current 30s step (detects chest-open arm lift)
+          if (mag > 4.0 && aDyn < 2.5) {
+            const ux = x / mag;
+            const uy = y / mag;
+            const uz = z / mag;
+            if (!this.stepRefG) {
+              this.stepRefG = [ux, uy, uz];
+            } else {
+              const dot = ux * this.stepRefG[0] + uy * this.stepRefG[1] + uz * this.stepRefG[2];
+              const delta = Math.max(0, 1 - dot);
+              if (delta > this.stepPostureMax[this.breakStepIdx]) {
+                this.stepPostureMax[this.breakStepIdx] = delta;
+              }
+            }
+          }
+
+          // Cadence-filtered walking gait detector (320ms..950ms periodic arm swing, streak >= 3)
+          const now = Date.now();
+          const gyroGate = !this.gyroAvailable || this.gFilt >= 0.48;
+          if (!this.gaitInPeak) {
+            if (this.aFilt >= 1.55 && gyroGate) {
+              this.gaitInPeak = true;
+            }
+          } else if (this.aFilt <= 0.95) {
+            this.gaitInPeak = false;
+            const dt = this.lastGaitPeakMs > 0 ? (now - this.lastGaitPeakMs) : 0;
+            if (dt >= 320 && dt <= 950) {
+              this.gaitStreak++;
+              let add = 0;
+              if (this.gaitStreak === 3) add = 3;
+              else if (this.gaitStreak > 3) add = 1;
+              if (add > 0) {
+                this.imuWalkSteps += add;
+                this.winSteps += add;
+                if (this.breakStepIdx === 2) this.imuStep3Steps += add;
+              }
+            } else if (this.lastGaitPeakMs === 0 || dt > 1350) {
+              this.gaitStreak = 1;
+            }
+            this.lastGaitPeakMs = now;
+          }
+
+          this.winA += aDyn;
+          this.winG += this.latestGyroMag;
+          this.winN++;
+          if (aDyn > this.winMaxA) this.winMaxA = aDyn;
+          if (this.latestGyroMag > this.winMaxG) this.winMaxG = this.latestGyroMag;
+
           this.imuTotalTicks++;
-          if (aDyn > 1.2 || this.latestGyroMag > 0.65) {
+          if (aDyn > 1.1 || this.latestGyroMag > 0.55) {
             this.imuActiveTicks++;
           }
-          if (this.imuTotalTicks >= 5) {
-            this.activeScore = Math.min(100, Math.round((this.imuActiveTicks / this.imuTotalTicks) * 105));
+          if (this.imuTotalTicks >= 8) {
+            this.activeScore = Math.min(100, Math.round((this.imuActiveTicks / this.imuTotalTicks) * 110));
           }
         }
       });
     } catch (e) {}
 
     this.breakTicker = setInterval(() => {
+      // 1. Classify the last 1-second 6-axis IMU window
+      const sIdx = this.breakStepIdx;
+      const meanA = this.winN > 0 ? (this.winA / this.winN) : 0;
+      const meanG = this.winN > 0 ? (this.winG / this.winN) : 0;
+      const curWalk = this.hwStepAvail ? Math.max(this.hwWalkSteps, this.imuWalkSteps) : this.imuWalkSteps;
+      const curStep3 = this.hwStepAvail ? Math.max(this.hwStep3Steps, this.imuStep3Steps) : this.imuStep3Steps;
+      const dWalk = Math.max(0, curWalk - this.lastSecWalk);
+      this.lastSecWalk = curWalk;
+      this.walkSteps = curWalk;
+      this.step3WalkSteps = curStep3;
+
+      if (dWalk >= 1 || this.winSteps >= 1 || (this.winMaxA >= 2.0 && meanG >= 0.65 && this.gaitStreak >= 2)) {
+        this.stepWalkSec[sIdx]++;
+        this.liveActivityLabel = "识别: 走动中 · " + curWalk + "步";
+        this.liveActivityWarn = false;
+      } else if ((this.gyroAvailable && (meanG >= 1.05 || (this.winMaxG >= 1.75 && meanA >= 0.55))) || (!this.gyroAvailable && meanA >= 1.45)) {
+        this.stepRotateSec[sIdx]++;
+        this.liveActivityLabel = "识别: 肩颈/手臂绕环";
+        this.liveActivityWarn = false;
+      } else if (meanA >= 0.52 || (this.gyroAvailable && meanG >= 0.38)) {
+        this.stepStretchSec[sIdx]++;
+        this.liveActivityLabel = "识别: 扩胸/舒展中";
+        this.liveActivityWarn = (sIdx === 2 && curWalk < 4);
+      } else {
+        this.stepStillSec[sIdx]++;
+        if (sIdx === 3) {
+          this.liveActivityLabel = "识别: 静立远眺中 ✓";
+          this.liveActivityWarn = false;
+        } else {
+          this.liveActivityLabel = sIdx === 2 ? "未检测到迈步 · 起来走" : "识别: 几乎静止 · 动起来";
+          this.liveActivityWarn = true;
+        }
+      }
+      this.winA = 0;
+      this.winG = 0;
+      this.winN = 0;
+      this.winMaxA = 0;
+      this.winMaxG = 0;
+      this.winSteps = 0;
+
+      // 2. Countdown & unmistakable haptic cue on step switch
       this.breakRemSec--;
       if (this.breakRemSec <= 0) {
         this.finishBreak();
@@ -656,7 +854,13 @@ export default {
         this.breakStepIdx = idx;
         this.breakStepTitle = BREAK_STEPS[idx].title;
         this.breakStepDesc = BREAK_STEPS[idx].desc;
-        this.buzz(260);
+        this.stepRefG = null;
+        this.buzzPattern(["long", "short"], 320);
+        this.showToast("切换第" + (idx + 1) + "步 · " + BREAK_STEPS[idx].title);
+      } else if (idx === 2 && this.breakRemSec === 45 && this.walkSteps < 4) {
+        // Mid-walk gentle nudge if still sitting during Step 3
+        this.buzz("short");
+        this.showToast("还没检测到走动，快起身走几步");
       }
     }, 1000);
   },
@@ -671,14 +875,32 @@ export default {
     this.stopAllImu();
     this.breakPhase = "done";
     this.breakTimeStr = "00:00";
+
+    const ok0 = (this.stepStretchSec[0] + this.stepRotateSec[0] + this.stepWalkSec[0] >= 5) || (this.stepPostureMax[0] >= 0.30);
+    const ok1 = (this.stepRotateSec[1] >= 4) || (this.stepStretchSec[1] + this.stepRotateSec[1] >= 8);
+    const walkOk = (this.step3WalkSteps >= 8) || (this.walkSteps >= 12);
+    const ok3 = (this.stepStillSec[3] >= 10) || (this.stepStretchSec[3] + this.stepStillSec[3] >= 15);
+    this.walkVerified = walkOk;
+    this.walkVerdict = walkOk
+      ? ("✓ 实测已走动 · " + this.walkSteps + " 步")
+      : (this.walkSteps >= 4 ? ("△ 仅轻度挪动 (" + this.walkSteps + " 步)") : ("⚠ 几乎没走动 (" + this.walkSteps + " 步)"));
+    this.stepAuditLine =
+      "扩胸" + (ok0 ? "✓" : "△") +
+      " 绕肩" + (ok1 ? "✓" : "△") +
+      " 走动" + (walkOk ? "✓" : "✗") +
+      " 远眺" + (ok3 ? "✓" : "△");
+
     this.todayBreaks++;
     this.seatedMin = 0;
     this.saveLocal();
-    this.buzz(360);
-    setTimeout(() => this.buzz(360), 500);
+    this.buzzPattern(["long", "long"], 420);
     this.sendCmd({
       cmd: "focus_break_done",
       activeScore: this.activeScore,
+      walkSteps: this.walkSteps,
+      step3WalkSteps: this.step3WalkSteps,
+      walkVerified: walkOk,
+      stepAudit: this.stepAuditLine,
       drankWater: false
     });
   },

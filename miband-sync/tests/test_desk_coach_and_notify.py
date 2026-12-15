@@ -210,8 +210,19 @@ def test_focus_pomodoro_due_alert_and_break_resets_desk_coach(tmp_path: Path) ->
     assert coach.snapshot()["sedentaryStartTs"] is not None
     coach.mark_break_taken(now_ts=t0 + 1600)
     assert coach.snapshot()["sedentaryStartTs"] is None
-    fstore.record_break_done(active_score=82, now_ts=t0 + 1600, local_day="2026-12-15")
-    assert fstore.snapshot(now_ts=t0 + 1600)["todayBreaks"] == 1
+    fstore.record_break_done(
+        active_score=82,
+        walk_steps=26,
+        walk_verified=True,
+        step_audit="扩胸✓ 绕肩✓ 走动✓ 远眺✓",
+        now_ts=t0 + 1600,
+        local_day="2026-12-15",
+    )
+    bsnap = fstore.snapshot(now_ts=t0 + 1600)
+    assert bsnap["todayBreaks"] == 1
+    assert bsnap["lastBreakWalkSteps"] == 26
+    assert bsnap["lastBreakWalkVerified"] is True
+    assert "走动✓" in bsnap["lastBreakStepAudit"]
 
     # Kettlebell 2-min quick strength logging
     fstore.record_kettlebell_done(reps=42, weight_kg=16, duration_sec=120, peak_g=2.8, pace_rpm=21.0, now_ts=t0 + 2000, local_day="2026-12-15")

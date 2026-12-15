@@ -1,7 +1,7 @@
 # Mi Band 11 Personal Terminal（小米手环 11 去云端个人终端）
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-v1.5.2-0284c7.svg)](DEV_LOG.md)
+[![Version](https://img.shields.io/badge/version-v1.5.3-0284c7.svg)](DEV_LOG.md)
 [![Device](https://img.shields.io/badge/device-Mi%20Band%2011%20(4.100.161)-334155.svg)](#验证矩阵单测覆盖-vs-实机验证边界)
 [![Tests](https://img.shields.io/badge/pytest-48%20passed-059669.svg)](#验证矩阵单测覆盖-vs-实机验证边界)
 
@@ -27,7 +27,7 @@
 
 ---
 
-## 核心特性（v1.5.2）
+## 核心特性（v1.5.3）
 
 - **零小米云端、纯本地加密直连**：
   - 使用本地提取的 32 位 AuthKey，通过 **BT Classic SPP RFCOMM Channel 5** 完成 `SPPv2 (0xA5A5 + CRC-16)` 与 `HKDF-SHA256 + AES-128-CCM/CTR` 加密握手，NAS 常驻守护进程 `<0.7s` 无感重连。
@@ -37,9 +37,9 @@
 - **免手机直推 OTA 通道 + 纯 Python WatchFace V2 编译器**：
   - 纯 Python 实现 `XiaomiDataUploadService`（`type=22` + `CHANNEL_DATA=2` 12KB 分片与 CRC-32）与 WatchFace V2（`0x5AA53412`）编译器，一行命令把 Lua + LVGL 表盘与 4 套自研 `.rpk` 直接刷入手环 11。
   - **「个人中枢 v4.9」表盘**：支持饮食热量与慢跑/踢球/快走等价运动量明细、上次进食距今时间回溯、补剂 5 秒防误触撤销消除、常驻「喝水 ×8」（含负数超额计数）、WorkBench 腕上拍板 / 设 NOW 置顶，以及底部弧顶无感三档 HRV 压力提示。
-- **跨设备「办公护航 + 专注起身」闭环（`band-focus-rpk v0.2.3`）**：
+- **跨设备「办公护航 + 专注起身」闭环（`band-focus-rpk v0.2.4`）**：
   - **Windows PC 在线心跳 + `DeskCoach`**：融合手环 4 态、键鼠活跃度、WorkBench `NOW` 心流保护与喝水余量；久坐达标（或高压 ≥75 且久坐 ≥35 分钟）时推送原生 MiWear 亮屏通知（无「在手机上打开」废按钮）并自动拉起「专注起身」。
-  - **息屏安全番茄钟 + 6 轴 IMU 拉伸/壶铃**：NAS 兜底计时可放心息屏，结束后综合心率平稳度、防犯困、手腕微动、HRV 压力与电脑活跃度给出相对专注评分；内置 6 轴加速度计+陀螺仪实测 2 分钟拉伸与 2 分钟每日壶铃峰谷自动计次（12/16/20/24kg）。
+  - **息屏安全番茄钟 + 6 轴 IMU 活动识别/走动核验与壶铃**：NAS 兜底计时可放心息屏，结束后综合心率平稳度、防犯困、手腕微动、HRV 压力与电脑活跃度给出相对专注评分；2 分钟拉伸支持换节双脉冲震动（`mode: long + short`）、6 轴 IMU 实时识别「扩胸/绕环/走动/静立」与 320–950ms 节律步态核验是否真实离座走动（融合系统计步），并内置 2 分钟每日壶铃峰谷自动计次（12/16/20/24kg）。
 - **隐身全天 HRV 压力感知与 5× 深度续航优化**：
   - 通过 `DisplayItems (type=2, subtype=29/30)` 将手环精简为 6 个原生图标（隐藏「设置」与「压力」），同时经 `Health.stress (type=8, subtype=15)` 在后台开启全天 HRV 压力监测，以无独立栏目的轻量色阶融入表盘与番茄钟。
   - 经增量 SPP（10.3s → 1.85s）、`@system.storage` 游标防重放、`150ms` `autoClose`、表盘 25s 脏检查、睡眠静默门控与 `VOLATILE_SLEEP_KEYS` 抗压力抖动优化，实机耗电由 `1.04%/h` 降至 **`~0.22%/h`**（满电 9h 剩 98%）。
@@ -59,7 +59,7 @@
 │  └──────────────────────────┘                                        │ │
 │                                  ┌───────────────────────────────┐   │ │
 │  • 原生图标精简至 6 个            │ 个人健康 v0.5.7 / WB v0.1.9   │◄──┤ │
-│  • 后台全天 HRV 压力采集 (隐身)   │ 专注起身 v0.2.3 (番茄/拉伸/壶铃)│◄──┘ │
+│  • 后台全天 HRV 压力采集 (隐身)   │ 专注起身 v0.2.4 (番茄/步态拉伸/壶铃)│◄──┘ │
 │  • MiWear 原生亮屏通知直推        │ 足球状态 v0.2.0 (50Hz IMU)     │     │
 │                                  └──────────────▲────────────────┘     │
 └─────────────────────────────────────────────────┼──────────────────────┘
@@ -108,11 +108,11 @@ miband11-personal-terminal/
 │   └── tests/                    # 48 个单元测试（协议/v6&v4解码/4态分类/压力分级与防抖/DeskCoach/专注评分/Lua门禁）
 ├── band-health-rpk/              # Vela 快应用「个人健康 v0.5.7」（全瓷白浅色 / 饮食明细 / 喝水 ×8 / 150ms 自动回退）
 ├── band-workbench-rpk/           # Vela 快应用「WorkBench v0.1.9」（游标防重放 / 待我拍板 / NOW / 150ms 自动回退）
-├── band-focus-rpk/               # Vela 快应用「专注起身 v0.2.3」（全瓷白浅色 / 压力感知番茄钟 / 6轴IMU拉伸 & 每日壶铃）
+├── band-focus-rpk/               # Vela 快应用「专注起身 v0.2.4」（全瓷白浅色 / 压力感知番茄钟 / 6轴IMU步态走动核验拉伸 & 壶铃）
 ├── band-football-rpk/            # Vela 快应用「足球状态 v0.2.0」（全瓷白浅色 / 50Hz IMU 15m 折返波形 / 赛后复盘）
 ├── scripts/render_showcase.py    # 1:1 像素级手环 11 展示图渲染脚本
 ├── docs/screenshots/             # README 高保真展示图
-├── DEV_LOG.md                    # 从零接管到 v1.5.2 的全周期开发日志与 28 个实机踩坑/硬件卡点复盘
+├── DEV_LOG.md                    # 从零接管到 v1.5.3 的全周期开发日志与 29 个实机踩坑/硬件卡点复盘
 └── LICENSE                       # MIT 开源许可证
 ```
 
@@ -160,7 +160,7 @@ miband-sync ble-daemon --health-interval 900 --queue-sweep-interval 2700 --auto-
 miband-sync build-watchface --id 167299122 --name "个人中枢 v4.9" --install --activate
 
 # 4. 直接通过蓝牙 SPP OTA 安装自定义 Vela 快应用 (.rpk)
-miband-sync install-rpk path/to/com.jason.focus.debug.0.2.3.rpk
+miband-sync install-rpk path/to/com.jason.focus.debug.0.2.4.rpk
 ```
 
 ### 4. 编译 Vela 快应用（`.rpk`）
@@ -188,7 +188,7 @@ npm run build
 
 想了解从 **BLE 鉴权失败切换 BT Classic SPP**、**逆向 `SleepDetails v6` / `DailyDetails v4`**、**将耗电从 `1.04%/h` 压到 `0.22%/h`**，到 **6 轴 IMU 壶铃计次、隐藏原生压力图标并后台开启全天 HRV 监测** 的全部 28 个实机踩坑细节，请直接阅读：
 
-- **[DEV_LOG.md](DEV_LOG.md)** — 从零接管至 `v1.5.2` 全 14 阶段迭代与 28 个硬核踩坑全景复盘
+- **[DEV_LOG.md](DEV_LOG.md)** — 从零接管至 `v1.5.3` 全 14 阶段迭代与 29 个硬核踩坑全景复盘
 
 ---
 
