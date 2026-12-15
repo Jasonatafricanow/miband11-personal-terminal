@@ -1,6 +1,6 @@
 {
   "name": "band-football-rpk",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Mi Band 11 Football Readiness & 50Hz IMU Sprint Test QuickApp",
   "license": "MIT",
   "main": "index.js",

@@ -1,8 +1,8 @@
 {
   "package": "com.jason.football",
   "name": "足球状态",
-  "versionName": "0.2.0",
-  "versionCode": 9,
+  "versionName": "0.2.1",
+  "versionCode": 10,
   "minPlatformVersion": 1000,
   "icon": "/common/logo.png",
   "deviceTypeList": [

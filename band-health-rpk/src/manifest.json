@@ -1,8 +1,8 @@
 {
   "package": "com.jason.healthband",
   "name": "个人健康",
-  "versionName": "0.5.7",
-  "versionCode": 21,
+  "versionName": "0.5.8",
+  "versionCode": 22,
   "minPlatformVersion": 1000,
   "icon": "/common/logo.png",
   "deviceTypeList": [

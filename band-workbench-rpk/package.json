@@ -1,6 +1,6 @@
 {
   "name": "band-workbench-rpk",
-  "version": "0.1.9",
+  "version": "0.1.10",
   "description": "WorkBench Wrist Task & Decision QuickApp for Xiaomi Smart Band 11",
   "main": "index.js",
   "scripts": {

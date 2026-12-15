@@ -1,6 +1,6 @@
 {
   "name": "band-health-rpk",
-  "version": "0.5.7",
+  "version": "0.5.8",
   "description": "Porcelain Light Personal Health QuickApp for Xiaomi Smart Band 11",
   "main": "index.js",
   "scripts": {
