@@ -129,7 +129,13 @@ function calcExMin(kcal, weightKg) {
   };
 }
 
-function writeWatchfaceBridge() {
+function writeWatchfaceBridge(onDone) {
+  let called = false;
+  const done = () => {
+    if (called) return;
+    called = true;
+    if (typeof onDone === "function") onDone();
+  };
   try {
     const d = HS.state.diet || {};
     const s = HS.state.sleep || {};
@@ -245,9 +251,12 @@ function writeWatchfaceBridge() {
     }
     file.writeText({
       uri: "internal://files/wf_data.txt",
-      text: lines.join("\n")
+      text: lines.join("\n"),
+      complete: done
     });
-  } catch (e) {}
+  } catch (e) {
+    done();
+  }
 }
 
 function flushWatchfacePendingDoses(onDone) {
@@ -382,11 +391,11 @@ export function flushThenSync() {
   });
 }
 
-export function saveCache() {
+export function saveCache(onBridgeDone) {
   try {
     storage.set({ key: CACHE_KEY, value: JSON.stringify(HS.state) });
   } catch (e) {}
-  writeWatchfaceBridge();
+  writeWatchfaceBridge(onBridgeDone);
 }
 
 function ensureConn() {
@@ -422,15 +431,19 @@ function ensureConn() {
           const shouldClose = msg.autoClose === true;
           HS.state = msg;
           HS.connStatus = "在线";
-          saveCache();
-          notify(shouldClose ? "静默同步完成" : "已同步");
-          if (shouldClose && !HS.closing) {
+          const finishAutoClose = () => {
+            if (!shouldClose || HS.closing) return;
             HS.closing = true;
             setTimeout(() => {
               try {
                 app.terminate();
               } catch (e) {}
-            }, 450);
+            }, 150);
+          };
+          saveCache(finishAutoClose);
+          notify(shouldClose ? "静默同步完成" : "已同步");
+          if (shouldClose && !HS.closing) {
+            setTimeout(finishAutoClose, 350);
           }
         } else if (msg && msg.actionResult) {
           notify(msg.actionResult);

@@ -413,3 +413,55 @@ def test_wb_queued_actions_preserve_auto_close_and_reconnect_keeps_sweep_timer(t
 
     asyncio.run(_run())
 
+
+def test_idle_mode_pauses_queue_sweep_but_still_pushes_real_changes(tmp_path: Path) -> None:
+    from miband_sync.raw_store import ActivityMinuteRow
+
+    async def _run() -> None:
+        cfg = _make_config(tmp_path)
+        store = HealthRawStore(tmp_path / "health_raw.db")
+        now_ms = 1_797_300_000_000
+
+        # Empty DB -> never falsely idle
+        assert store.is_band_recently_idle("dev1", now_ms=now_ms) is False
+
+        # Fresh zero-step samples -> idle/sleeping
+        store.upsert_activity_minutes(
+            [
+                ActivityMinuteRow("dev1", now_ms - i * 60_000, "2026-12-15", 0, 56, 98, None, 0, 0, None, None, None, "nas_ble")
+                for i in (5, 10, 15, 20)
+            ]
+        )
+        assert store.is_band_recently_idle("dev1", now_ms=now_ms) is True
+
+        # Any steps in the window -> active again
+        store.upsert_activity_minutes(
+            [ActivityMinuteRow("dev1", now_ms - 2 * 60_000, "2026-12-15", 42, 78, 98, None, 3000, 2, None, None, None, "nas_ble")]
+        )
+        assert store.is_band_recently_idle("dev1", now_ms=now_ms) is False
+
+        # Coordinator check: idle_mode suppresses queue_sweep, but allows real changed payloads
+        coord = AutoPushCoordinator(
+            AutoPushStateStore(tmp_path / "state.json"),
+            cooldown_sec=180.0,
+            queue_sweep_interval_sec=2700.0,
+        )
+        client = FakeBandClient()
+        hp = {"ok": True, "nutritionOnline": True, "diet": {"remKcal": 1500}}
+        coord.mark_synced(HEALTH_PKG, content_hash(hp))
+
+        # No hash change + idle_mode=True -> queue_sweep suppressed
+        launched_idle, _ = await maybe_auto_push_once(
+            client, store, cfg, coord, {HEALTH_PKG}, now=5000.0, idle_mode=True, build_health_fn=lambda _s, _c: hp
+        )
+        assert launched_idle is None
+
+        # Hash changed + idle_mode=True -> real data change STILL pushes
+        hp2 = {"ok": True, "nutritionOnline": True, "diet": {"remKcal": 1200}}
+        launched_chg, _ = await maybe_auto_push_once(
+            client, store, cfg, coord, {HEALTH_PKG}, now=5001.0, idle_mode=True, build_health_fn=lambda _s, _c: hp2
+        )
+        assert launched_chg == HEALTH_PKG
+
+    asyncio.run(_run())
+

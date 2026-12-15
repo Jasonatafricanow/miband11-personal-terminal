@@ -207,6 +207,7 @@ async def maybe_auto_push_once(
     *,
     now: float | None = None,
     clock: Callable[[], float] = time.monotonic,
+    idle_mode: bool = False,
     build_health_fn: Callable[[HealthRawStore, Config], dict[str, Any]] = build_band_summary,
     build_wb_fn: Callable[[Config], dict[str, Any]] = build_workbench_summary,
 ) -> tuple[str | None, bool]:
@@ -229,7 +230,7 @@ async def maybe_auto_push_once(
             h_hash = content_hash(h_sum)
             if coordinator.needs_push(HEALTH_PKG, h_hash):
                 candidates.append((HEALTH_PKG, "changed"))
-            elif coordinator.needs_queue_sweep(HEALTH_PKG, check_now):
+            elif not idle_mode and coordinator.needs_queue_sweep(HEALTH_PKG, check_now):
                 candidates.append((HEALTH_PKG, "queue_sweep"))
 
     if WORKBENCH_PKG in installed_pkgs and coordinator.can_launch(WORKBENCH_PKG, check_now):
@@ -238,7 +239,7 @@ async def maybe_auto_push_once(
             w_hash = content_hash(wb_sum)
             if coordinator.needs_push(WORKBENCH_PKG, w_hash):
                 candidates.append((WORKBENCH_PKG, "changed"))
-            elif coordinator.needs_queue_sweep(WORKBENCH_PKG, check_now):
+            elif not idle_mode and coordinator.needs_queue_sweep(WORKBENCH_PKG, check_now):
                 candidates.append((WORKBENCH_PKG, "queue_sweep"))
 
     if not candidates:

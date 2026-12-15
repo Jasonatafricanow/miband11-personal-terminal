@@ -1,8 +1,8 @@
 {
   "package": "com.jason.workbench",
   "name": "WorkBench",
-  "versionName": "0.1.8",
-  "versionCode": 9,
+  "versionName": "0.1.9",
+  "versionCode": 10,
   "minPlatformVersion": 1000,
   "icon": "/common/logo.png",
   "deviceTypeList": [

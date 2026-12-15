@@ -104,8 +104,8 @@ def main(argv: list[str] | None = None) -> int:
     p_dm.add_argument(
         "--auto-push-interval",
         type=int,
-        default=60,
-        help="Seconds between checking Health/WorkBench data changes for auto-push (default 60)",
+        default=120,
+        help="Seconds between checking Health/WorkBench data changes for auto-push (default 120)",
     )
     p_dm.add_argument(
         "--auto-push-cooldown",
@@ -397,6 +397,7 @@ def main(argv: list[str] | None = None) -> int:
                     last_ui_ts = init_m - args.ui_interval
                     last_push_check_ts = init_m - max(0, args.auto_push_interval - 10)
                     follow_up_push = False
+                    band_idle = False
                     coordinator.reset_connection_state()
 
                     async def _drain_rpk_queue() -> None:
@@ -422,12 +423,14 @@ def main(argv: list[str] | None = None) -> int:
                         # opens are never raced by a subsequent auto-push launch.
                         await _drain_rpk_queue()
 
-                        # 1. Periodic health/sleep/nap pull
-                        if time.monotonic() - last_health_ts >= args.health_interval:
+                        # 1. Periodic health/sleep/nap pull (relaxed to 45m while sleeping/idle)
+                        eff_health_interval = max(args.health_interval, 2700) if band_idle else args.health_interval
+                        if time.monotonic() - last_health_ts >= eff_health_interval:
                             try:
                                 raw_files = await client.fetch_activity_files(
                                     raw_bin_dir=config.data_dir / "raw_bin",
                                     ack_on_device=False,
+                                    skip_existing_past=True,
                                 )
                                 parsed = [
                                     parse_activity_file(
@@ -445,6 +448,15 @@ def main(argv: list[str] | None = None) -> int:
                                         counts["sleep_sessions"],
                                         counts["activity_minutes"],
                                         ps.pushed_ok,
+                                    )
+                                new_idle = await asyncio.to_thread(store.is_band_recently_idle, config.device_id)
+                                if new_idle != band_idle:
+                                    band_idle = new_idle
+                                    log.info(
+                                        "Band activity state -> %s (queue_sweep %s, health_interval=%ds)",
+                                        "IDLE/SLEEP" if band_idle else "ACTIVE",
+                                        "paused" if band_idle else "active",
+                                        max(args.health_interval, 2700) if band_idle else args.health_interval,
                                     )
                                 last_health_ts = time.monotonic()
                             except Exception as exc:
@@ -492,6 +504,7 @@ def main(argv: list[str] | None = None) -> int:
                                     config,
                                     coordinator,
                                     installed_pkgs,
+                                    idle_mode=band_idle,
                                 )
                                 follow_up_push = more_pending
                             except Exception as exc:
@@ -522,7 +535,7 @@ def main(argv: list[str] | None = None) -> int:
                 finally:
                     await client.disconnect()
                 await asyncio.sleep(backoff)
-                backoff = min(30, backoff * 2)
+                backoff = min(120, backoff * 2)
 
         try:
             asyncio.run(_run_daemon())

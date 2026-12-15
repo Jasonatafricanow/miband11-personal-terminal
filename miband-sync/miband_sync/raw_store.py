@@ -725,3 +725,40 @@ class HealthRawStore:
             if int(ep["total_min"]) >= int(min_total_min):
                 return ep
         return None
+
+    def is_band_recently_idle(
+        self,
+        device_id: str,
+        *,
+        now_ms: int | None = None,
+        window_min: int = 45,
+        max_stale_min: int = 90,
+        min_samples: int = 3,
+    ) -> bool:
+        """Return True when recent band activity shows zero steps (sleep or off-wrist).
+
+        Requires fresh activity samples within `max_stale_min` so an empty DB or long
+        disconnect never falsely triggers idle sleep-saving mode.
+        """
+        cur_ms = int(datetime.now(timezone.utc).timestamp() * 1000) if now_ms is None else int(now_ms)
+        stale_cutoff = cur_ms - int(max_stale_min) * 60_000
+        win_cutoff = cur_ms - int(window_min) * 60_000
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS cnt,
+                    COALESCE(SUM(COALESCE(steps, 0)), 0) AS steps_sum,
+                    MAX(ts_ms) AS max_ts
+                FROM activity_minutes
+                WHERE device_id = ? AND ts_ms >= ? AND ts_ms <= ?
+                """,
+                (device_id, win_cutoff, cur_ms + 300_000),
+            ).fetchone()
+            if not row or row["max_ts"] is None:
+                return False
+            if int(row["max_ts"]) < stale_cutoff:
+                return False
+            if int(row["cnt"] or 0) < int(min_samples):
+                return False
+            return int(row["steps_sum"] or 0) == 0

@@ -29,6 +29,7 @@ import logging
 import os
 import socket
 import struct
+import time
 import zipfile
 import zlib
 from dataclasses import dataclass
@@ -804,7 +805,7 @@ class XiaomiBleV2Client:
                 logger.info("V2 SessionConfig received (seq=%d, len=%d)", frame.seq, len(frame.payload))
                 self._session_ready.set()
             elif frame.packet_type == PACKET_TYPE_ACK:
-                logger.info("V2 ACK seq=%d", frame.seq)
+                logger.debug("V2 ACK seq=%d", frame.seq)
                 self._last_ack_seq = frame.seq
                 self._acked_seqs.add(frame.seq)
                 self._ack_ev.set()
@@ -815,7 +816,7 @@ class XiaomiBleV2Client:
                 self._nack_ev.set()
                 logger.warning("V2 NACK seq=%d (total_nacks=%d)", frame.seq, self._nack_count)
             elif frame.packet_type == PACKET_TYPE_DATA:
-                logger.info(
+                logger.debug(
                     "V2 DATA seq=%d ch=%s op=%s len=%d",
                     frame.seq,
                     frame.channel,
@@ -850,7 +851,7 @@ class XiaomiBleV2Client:
             logger.warning("Failed to decode protobuf command: %s", exc)
             return
 
-        logger.info("RX Command type=%s subtype=%s status=%s raw=%s", cmd.cmd_type, cmd.subtype, cmd.status, body.hex()[:120])
+        logger.debug("RX Command type=%s subtype=%s status=%s raw=%s", cmd.cmd_type, cmd.subtype, cmd.status, body.hex()[:120])
         self._dispatch_command(cmd)
 
     def _dispatch_command(self, cmd: DecodedCommand) -> None:
@@ -1333,10 +1334,15 @@ class XiaomiBleV2Client:
         raw_bin_dir: Path | None = None,
         ack_on_device: bool = False,
         file_timeout: float = 8.0,
+        skip_existing_past: bool = False,
+        past_immutable_age_sec: int = 7200,
     ) -> list[tuple[ActivityFileId, bytes]]:
         """Fetch today + past activity/sleep/vitals files over encrypted channel 5.
 
         By default `ack_on_device=False` so files stay intact on the band (safe for fallback).
+        When `skip_existing_past=True` and `raw_bin_dir` is set, already-archived immutable past
+        files (not in FETCH_TODAY and older than `past_immutable_age_sec`) are skipped to avoid
+        re-downloading historical segments over BT Classic SPP on every health sync.
         """
         self._health_today_ev.clear()
         self._health_today_ids = []
@@ -1354,16 +1360,39 @@ class XiaomiBleV2Client:
         except asyncio.TimeoutError:
             logger.warning("Timed out waiting for Health FETCH_PAST response")
 
+        today_raw_ids = {f.raw for f in self._health_today_ids}
+        now_sec = int(time.time())
+
         # Deduplicate while preserving deterministic chronological order
         seen: set[bytes] = set()
         queue: list[ActivityFileId] = []
+        skipped_past = 0
         for fid in self._health_today_ids + self._health_past_ids:
-            if fid.raw not in seen:
-                seen.add(fid.raw)
-                queue.append(fid)
+            if fid.raw in seen:
+                continue
+            seen.add(fid.raw)
+            if (
+                skip_existing_past
+                and raw_bin_dir is not None
+                and fid.raw not in today_raw_ids
+                and fid.ts_sec > 0
+                and (now_sec - fid.ts_sec) >= past_immutable_age_sec
+            ):
+                archived = raw_bin_dir / fid.filename
+                try:
+                    if archived.is_file() and archived.stat().st_size > 0:
+                        skipped_past += 1
+                        continue
+                except OSError:
+                    pass
+            queue.append(fid)
         queue.sort(key=lambda f: (f.ts_sec, f.file_type, f.subtype, f.detail_type, f.version))
 
-        logger.info("Fetching %d unique activity files from Mi Band 11...", len(queue))
+        logger.info(
+            "Fetching %d activity files from Mi Band 11 (skipped %d archived past files)...",
+            len(queue),
+            skipped_past,
+        )
         if raw_bin_dir is not None:
             raw_bin_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1372,7 +1401,7 @@ class XiaomiBleV2Client:
             self._activity_assembler.reset()
             self._activity_last_file = None
             self._activity_file_ev.clear()
-            logger.info("[%d/%d] Requesting %s", idx, len(queue), fid.label)
+            logger.debug("[%d/%d] Requesting %s", idx, len(queue), fid.label)
             await self._send_command(encode_health_request_file(fid.raw), encrypted=True)
             try:
                 await asyncio.wait_for(self._activity_file_ev.wait(), timeout=file_timeout)

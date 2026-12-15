@@ -116,7 +116,13 @@ function cleanWb(v) {
   return String(v === null || v === undefined ? "" : v).replace(/[\r\n|]+/g, " ").trim();
 }
 
-function writeWatchfaceBridge() {
+function writeWatchfaceBridge(onDone) {
+  let called = false;
+  const done = () => {
+    if (called) return;
+    called = true;
+    if (typeof onDone === "function") onDone();
+  };
   try {
     const c = S.state.counts || {};
     const now = S.state.nowSlot;
@@ -173,16 +179,19 @@ function writeWatchfaceBridge() {
     }
     file.writeText({
       uri: "internal://files/wf_data.txt",
-      text: lines.join("\n")
+      text: lines.join("\n"),
+      complete: done
     });
-  } catch (e) {}
+  } catch (e) {
+    done();
+  }
 }
 
-function saveCache() {
+function saveCache(onBridgeDone) {
   try {
     storage.set({ key: CACHE_KEY, value: JSON.stringify(S.state) });
   } catch (e) {}
-  writeWatchfaceBridge();
+  writeWatchfaceBridge(onBridgeDone);
 }
 
 function saveSnoozed() {
@@ -353,15 +362,19 @@ function ensureConn() {
           const shouldClose = msg.autoClose === true;
           S.state = msg;
           S.connStatus = "在线";
-          saveCache();
-          notify(shouldClose ? "静默同步完成" : (msg.actionResult || "已同步"));
-          if (shouldClose && !S.closing) {
+          const finishAutoClose = () => {
+            if (!shouldClose || S.closing) return;
             S.closing = true;
             setTimeout(() => {
               try {
                 app.terminate();
               } catch (e) {}
-            }, 450);
+            }, 150);
+          };
+          saveCache(finishAutoClose);
+          notify(shouldClose ? "静默同步完成" : (msg.actionResult || "已同步"));
+          if (shouldClose && !S.closing) {
+            setTimeout(finishAutoClose, 350);
           }
         } else if (msg && msg.actionResult) {
           notify(msg.actionResult);

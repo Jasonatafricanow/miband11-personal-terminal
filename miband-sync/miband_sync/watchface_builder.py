@@ -489,6 +489,25 @@ local function parse_kv_file(path)
     return t
 end
 
+local function read_raw_file(path)
+    local ok, f = pcall(io.open, path, "r")
+    if not ok or not f then return "" end
+    local ok_r, content = pcall(function() return f:read("*a") end)
+    pcall(function() f:close() end)
+    if not ok_r or not content then return "" end
+    return content
+end
+
+local function parse_kv_str(content)
+    if not content or #content == 0 then return nil end
+    local t = {}
+    for line in content:gmatch("[^\r\n]+") do
+        local k, v = line:match("^([^=]+)=(.*)$")
+        if k then t[k] = v end
+    end
+    return t
+end
+
 local function wrap_utf8(s, max_units, max_lines)
     if not s or #s == 0 then return "" end
     local lines = {}
@@ -667,6 +686,8 @@ local function show_view(idx)
     set_hidden(view_home, idx ~= 0)
     set_hidden(view_health, idx ~= 1)
     set_hidden(view_wb, idx ~= 2)
+    if MUI.load_files then pcall(MUI.load_files, false) end
+    if MUI.draw_clock then pcall(MUI.draw_clock, true) end
     if idx == 0 and render_home then render_home() end
 end
 
@@ -1563,6 +1584,9 @@ function MUI.set_supp_toast(msg, secs, col)
 end
 
 function MUI.tick_supp_1s()
+    if not next(MUI.supp_pend) and (MUI.water_pend or 0) <= 0 and (MUI.supp_toast_sec or 0) <= 0 then
+        return
+    end
     pcall(function()
         local changed = false
         local committed = {}
@@ -2235,28 +2259,50 @@ make_clickable(w_tab_pg, function()
 end)
 
 -- ==================== CLOCK & FILE REFRESH ====================
-local function draw_clock()
+local function draw_clock(force)
     pcall(function()
         local hh_s = string.format("%02d", st.h)
         local mm_s = string.format("%02d", st.m)
         local hm_s = hh_s .. ":" .. mm_s
-        lbl_hh:set({ text = hh_s })
-        lbl_mm:set({ text = mm_s })
-        lbl_h_time:set({ text = hm_s })
-        lbl_w_time:set({ text = hm_s })
-        local wk_s = WEEK_CN[st.wk % 7] or ""
-        if st.mon > 0 and st.day > 0 then
-            lbl_date:set({ text = string.format("%d/%d %s", st.mon, st.day, wk_s) })
-        else
-            lbl_date:set({ text = wk_s })
-        end
-        lbl_vitals:set({ text = string.format("%d%% · 心%d · %d步", st.bat, st.hr, st.steps) })
-        lbl_h_apex:set({ text = string.format("电%d%% · 同步%s", st.bat, h_data.updated or "--:--") })
-        if cur_view == 1 and health_tab == 2 then
-            render_health_detail()
+        if cur_view == 0 then
+            if force or MUI.clk_hm ~= hm_s then
+                MUI.clk_hm = hm_s
+                lbl_hh:set({ text = hh_s })
+                lbl_mm:set({ text = mm_s })
+            end
+            local wk_s = WEEK_CN[st.wk % 7] or ""
+            local date_s = (st.mon > 0 and st.day > 0) and string.format("%d/%d %s", st.mon, st.day, wk_s) or wk_s
+            if force or MUI.clk_date ~= date_s then
+                MUI.clk_date = date_s
+                lbl_date:set({ text = date_s })
+            end
+            local vit_s = string.format("%d%% · 心%d · %d步", st.bat, st.hr, st.steps)
+            if force or MUI.clk_vit ~= vit_s then
+                MUI.clk_vit = vit_s
+                lbl_vitals:set({ text = vit_s })
+            end
+        elseif cur_view == 1 then
+            if force or MUI.clk_h_hm ~= hm_s then
+                MUI.clk_h_hm = hm_s
+                lbl_h_time:set({ text = hm_s })
+            end
+            local hapex = string.format("电%d%% · 同步%s", st.bat, h_data.updated or "--:--")
+            if force or MUI.clk_h_apex ~= hapex then
+                MUI.clk_h_apex = hapex
+                lbl_h_apex:set({ text = hapex })
+            end
+            if health_tab == 2 then
+                render_health_detail()
+            end
+        elseif cur_view == 2 then
+            if force or MUI.clk_w_hm ~= hm_s then
+                MUI.clk_w_hm = hm_s
+                lbl_w_time:set({ text = hm_s })
+            end
         end
     end)
 end
+MUI.draw_clock = draw_clock
 
 local function merge_kv(base_t, live_t)
     local out = {}
@@ -2269,14 +2315,25 @@ local function merge_kv(base_t, live_t)
     return out
 end
 
-local function load_dashboard_files()
-    local h_seed = parse_kv_file(DIR .. "health_seed.txt")
-    local h_live = parse_kv_file("/data/quickapp/files/com.jason.healthband/wf_data.txt")
-    h_data = merge_kv(h_seed, h_live)
+local function load_dashboard_files(force)
+    if not MUI.h_seed_loaded then
+        MUI.h_seed = parse_kv_file(DIR .. "health_seed.txt")
+        MUI.w_seed = parse_kv_file(DIR .. "wb_seed.txt")
+        MUI.h_seed_loaded = true
+    end
+    local h_raw = read_raw_file("/data/quickapp/files/com.jason.healthband/wf_data.txt")
+    local w_raw = read_raw_file("/data/quickapp/files/com.jason.workbench/wf_data.txt")
+    local sig = h_raw .. "\0" .. w_raw
+    if not force and MUI.last_file_sig == sig then
+        return
+    end
+    MUI.last_file_sig = sig
 
-    local w_seed = parse_kv_file(DIR .. "wb_seed.txt")
-    local w_live = parse_kv_file("/data/quickapp/files/com.jason.workbench/wf_data.txt")
-    w_data = merge_kv(w_seed, w_live)
+    local h_live = parse_kv_str(h_raw)
+    h_data = merge_kv(MUI.h_seed, h_live)
+
+    local w_live = parse_kv_str(w_raw)
+    w_data = merge_kv(MUI.w_seed, w_live)
 
     load_local_supp_state()
     load_local_wb_done()
@@ -2429,6 +2486,7 @@ local function load_dashboard_files()
     if cur_view == 1 then render_health_detail() end
     if cur_view == 2 then render_wb_detail() end
 end
+MUI.load_files = load_dashboard_files
 
 if ok_dm and dataman and dataman.subscribe then
     local function sub(name, fn)
@@ -2447,8 +2505,8 @@ if ok_dm and dataman and dataman.subscribe then
 end
 
 show_view(0)
-draw_clock()
-load_dashboard_files()
+draw_clock(true)
+load_dashboard_files(true)
 
 if lvgl.Timer then
     MUI.tick_n = 0
@@ -2458,9 +2516,9 @@ if lvgl.Timer then
             cb = function()
                 MUI.tick_supp_1s()
                 MUI.tick_n = (MUI.tick_n or 0) + 1
-                if MUI.tick_n >= 4 then
+                if MUI.tick_n >= 25 then
                     MUI.tick_n = 0
-                    pcall(load_dashboard_files)
+                    pcall(load_dashboard_files, false)
                 end
             end,
         })
