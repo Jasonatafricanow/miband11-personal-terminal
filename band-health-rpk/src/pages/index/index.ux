@@ -149,7 +149,8 @@ export default {
       this.dietStripWarn = true;
     } else if (meals.length > 0) {
       const ik = d.intakeKcal !== null && d.intakeKcal !== undefined ? d.intakeKcal : 0;
-      this.dietStripText = "已吃 " + meals.length + "项 · " + ik + "卡";
+      const ago = formatAgoFromTs(d.lastMealTs, d.lastMealAgo);
+      this.dietStripText = ago ? "已" + ik + "卡 · " + ago : "已吃 " + meals.length + "项 · " + ik + "卡";
       this.dietStripWarn = false;
     } else {
       this.dietStripText = "点看饮食明细";

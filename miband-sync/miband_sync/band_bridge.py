@@ -13,7 +13,7 @@ import os
 import statistics
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -174,7 +174,7 @@ def resolve_sleep_cycle(
         dynamic_min = max(120, min(240, int(round(baseline_min * 0.65))))
     elif recent_samples:
         baseline_min = int(round(statistics.median(recent_samples)))
-        dynamic_min = max(120, min(210, int(round(baseline_min * 0.75))))
+        dynamic_min = max(120, min(210, int(round(baseline_min * 0.65))))
     else:
         baseline_min = LONG_SLEEP_MIN_MINUTES
         dynamic_min = LONG_SLEEP_MIN_MINUTES
@@ -329,6 +329,66 @@ def _format_elapsed(delta_sec: float) -> str:
     if rem_h > 0:
         return f"{days}天{rem_h}小时前"
     return f"{days}天前"
+
+
+def _fetch_meal_history_for_date(
+    base: str,
+    member_id: str,
+    dt_str: str,
+    *,
+    headers: dict[str, str] | None = None,
+) -> dict[str, Any] | None:
+    """Fetch full day meal history from nutrition-tracker-mcp via /api/mcp-dispatch."""
+    hdrs = headers
+    if hdrs is None:
+        sess = _get_json(f"{base}/api/session", timeout=3.0) or {}
+        csrf = str(sess.get("csrfToken") or "")
+        if not csrf:
+            return None
+        hdrs = {"X-Nutrition-CSRF": csrf, "Origin": base}
+    resp = _post_json(
+        f"{base}/api/mcp-dispatch",
+        {"memberId": member_id, "tool": "get_meal_history", "args": {"date": dt_str}},
+        headers=hdrs,
+        timeout=4.0,
+    )
+    return resp if isinstance(resp, dict) else None
+
+
+def _extract_latest_meal_meta(
+    raw_meals: list[dict[str, Any]],
+    dt_str: str,
+    now_utc: datetime,
+    tzinfo: Any,
+) -> dict[str, Any] | None:
+    """Extract timestamp & elapsed metadata of the most recent meal in `raw_meals`."""
+    if not raw_meals:
+        return None
+    dated: list[tuple[datetime | None, dict[str, Any]]] = [(_parse_iso_ts(m.get("created_at")), m) for m in raw_meals]
+    valid_dts = [t for t, _ in dated if t is not None]
+    latest_dt = max(valid_dts) if valid_dts else None
+    latest_slot = ""
+    if latest_dt is not None:
+        for t, m in reversed(dated):
+            if t == latest_dt:
+                latest_slot = str(m.get("slot") or "")
+                break
+        local_dt = latest_dt.astimezone(tzinfo)
+        return {
+            "date": local_dt.strftime("%m-%d"),
+            "time": local_dt.strftime("%H:%M"),
+            "slot": latest_slot or "进食",
+            "ago": _format_elapsed((now_utc - latest_dt).total_seconds()),
+            "ts": int(latest_dt.timestamp()),
+        }
+    latest_slot = str(raw_meals[-1].get("slot") or "")
+    return {
+        "date": dt_str[-5:],
+        "time": "",
+        "slot": latest_slot or "进食",
+        "ago": "",
+        "ts": 0,
+    }
 
 
 def _fetch_last_meal_session(
@@ -511,21 +571,80 @@ def build_band_summary(
     profile = snap.get("profile") or {}
     weight_kg = latest_hh.get("weightTrendKg") or profile.get("ewma_weight_kg") or profile.get("weight_kg") or 70.0
 
-    # 1. Diet (饮食)
+    # Resolve sleep-linked biological day cycle first so diet, supplements, and water all stay in sync
+    cycle = resolve_sleep_cycle(store, config, today_str=today_str, now_utc=now_utc)
+    cycle_anchor_ts = int(cycle.get("anchorTs") or 0)
+    water = load_water_state(config.data_dir, cycle["key"], target=WATER_TARGET_DEFAULT)
+
+    # 1. Diet (饮食 — aligned to active biological day across midnight before main sleep!)
     today_row = snap.get("today") or {}
     nut = owner_member.get("nutrition") or {}
-    rem = nut.get("remaining") or {}
-    tgt = nut.get("targets") or {}
-    meals_raw = snap.get("meals") or []
+    rem = dict(nut.get("remaining") or {})
+    tgt = dict(nut.get("targets") or {})
+    diet_date = today_str
+    meals_raw = list(snap.get("meals") or [])
     meals_scope = "today"
     last_meal_info: dict[str, Any] | None = None
+    bio_intake_kcal: int | None = None
+
+    if not meals_raw and nutrition_online and (today_row.get("intake_kcal") or 0) <= 0:
+        # Cross-midnight biological-day carryover: if the user hasn't woken from a main sleep on
+        # `today_str` yet (e.g. awake at 03:50–05:00 logging late-night dinner/snack onto yesterday),
+        # keep showing yesterday's full active diet day instead of resetting to 0 kcal!
+        prev_date = (now_local.date() - timedelta(days=1)).strftime("%Y-%m-%d")
+        cycle_reset = str(cycle.get("resetCalendarDate") or "")
+        hist_by_date = {str(r.get("date") or ""): r for r in (snap.get("history") or []) if isinstance(r, dict)}
+        prev_hist = hist_by_date.get(prev_date) or {}
+        still_in_prev_bio_day = (
+            cycle.get("mode") == "sleep"
+            and bool(cycle_reset)
+            and cycle_reset < today_str
+            and (prev_hist.get("intake_kcal") or 0) > 0
+        )
+        if still_in_prev_bio_day:
+            prev_resp = _fetch_meal_history_for_date(base, config.nutrition_member_id, prev_date)
+            prev_meals = (prev_resp or {}).get("meals") or []
+            if prev_meals:
+                diet_date = prev_date
+                meals_raw = list(prev_meals)
+                meals_scope = "today"
+                if prev_hist:
+                    today_row = prev_hist
+                ik = prev_resp.get("intakeKcal") if prev_resp else None
+                if ik is None:
+                    ik = prev_hist.get("intake_kcal")
+                if ik is not None:
+                    bio_intake_kcal = int(round(float(ik)))
+                p_used = float((prev_resp or {}).get("proteinG") or prev_hist.get("p_g") or 0.0)
+                c_used = float((prev_resp or {}).get("carbG") or prev_hist.get("c_g") or 0.0)
+                f_used = float((prev_resp or {}).get("fatG") or prev_hist.get("f_g") or 0.0)
+                if tgt.get("kcal") is not None and bio_intake_kcal is not None:
+                    rem["kcal"] = int(round(float(tgt["kcal"]) - bio_intake_kcal))
+                if tgt.get("p") is not None:
+                    rem["p"] = int(round(float(tgt["p"]) - p_used))
+                if tgt.get("c") is not None:
+                    rem["c"] = int(round(float(tgt["c"]) - c_used))
+                if tgt.get("f") is not None:
+                    rem["f"] = int(round(float(tgt["f"]) - f_used))
+
     if not meals_raw and nutrition_online:
         last_meal_info = _fetch_last_meal_session(
             base, config.nutrition_member_id, snap, today_str, now_utc, config.tzinfo
         )
         if last_meal_info and last_meal_info.get("meals"):
             meals_scope = "last"
-            meals_raw = last_meal_info["meals"]
+            meals_raw = list(last_meal_info["meals"])
+
+    if meals_raw and meals_scope == "today":
+        # Always expose latest-meal timestamp/elapsed even when today has logged meals,
+        # and sort newest-first so the latest entry sits at the top of the 212x520 screen.
+        last_meal_info = _extract_latest_meal_meta(meals_raw, diet_date, now_utc, config.tzinfo)
+        if any(_parse_iso_ts(m.get("created_at")) is not None for m in meals_raw):
+            meals_raw = sorted(
+                meals_raw,
+                key=lambda m: (_parse_iso_ts(m.get("created_at")) or datetime.min.replace(tzinfo=timezone.utc)),
+                reverse=True,
+            )
 
     meals_compact: list[dict[str, Any]] = []
     for m in meals_raw[:12]:
@@ -549,7 +668,11 @@ def build_band_summary(
                 "walkMin": ex["walkMin"],
             }
         )
-    intake_kcal = int(round(today_row["intake_kcal"])) if today_row.get("intake_kcal") is not None else None
+    intake_kcal = (
+        bio_intake_kcal
+        if bio_intake_kcal is not None
+        else (int(round(today_row["intake_kcal"])) if today_row.get("intake_kcal") is not None else None)
+    )
     if meals_scope == "today" and (intake_kcal is None or intake_kcal == 0) and meals_compact:
         summed = sum(int(x["kcal"] or 0) for x in meals_compact)
         if summed > 0:
@@ -564,7 +687,7 @@ def build_band_summary(
 
     carb_map = {"low": "低碳", "medium": "中碳", "high": "高碳"}
     diet = {
-        "date": today_str,
+        "date": diet_date,
         "carb": carb_map.get(str(today_row.get("carb_level") or nut.get("carbLevel") or ""), "常规"),
         "train": bool(today_row.get("is_training_day") or nut.get("training")),
         "intakeKcal": intake_kcal,
@@ -623,10 +746,6 @@ def build_band_summary(
     }
 
     # 3. Supplements & Meds (补剂 — anchored to latest long-sleep wakeup cycle!)
-    cycle = resolve_sleep_cycle(store, config, today_str=today_str, now_utc=now_utc)
-    cycle_anchor_ts = int(cycle.get("anchorTs") or 0)
-    water = load_water_state(config.data_dir, cycle["key"], target=WATER_TARGET_DEFAULT)
-
     def _norm_key(text: str) -> str:
         s = _short_name(text, 32).lower()
         return "".join(ch for ch in s if ch.isalnum() or "\u4e00" <= ch <= "\u9fff")

@@ -1563,6 +1563,30 @@ function MUI.fmt_ago()
     return h_data.last_meal_ago or ""
 end
 
+function MUI.fmt_ago_short()
+    local ts = tonumber(h_data.last_meal_ts or "0") or 0
+    if ts > 1700000000 and os and os.time then
+        local ok_t, now = pcall(os.time)
+        if ok_t and type(now) == "number" and now > 1700000000 and now >= ts then
+            local sec = math.floor(now - ts)
+            if sec < 60 then return "刚刚" end
+            local mins = math.floor(sec / 60)
+            if mins < 60 then return tostring(mins) .. "分前" end
+            local hrs10 = math.floor((mins * 10) / 60 + 0.5)
+            if hrs10 < 240 then
+                if hrs10 < 100 and (hrs10 % 10) ~= 0 then
+                    return string.format("%.1fh前", hrs10 / 10)
+                end
+                return tostring(math.floor(hrs10 / 10)) .. "h前"
+            end
+            return tostring(math.floor(mins / 1440)) .. "天前"
+        end
+    end
+    local fb = h_data.last_meal_ago or ""
+    if #fb > 0 and #fb <= 12 then return fb end
+    return ""
+end
+
 function MUI.vis_supps()
     local vis = {}
     local pending_supps = 0
@@ -1770,13 +1794,15 @@ local function render_health_detail()
         -- Tab 1: Diet & Recipes
         local ml = MST.list
         local is_last = (h_data.meals_scope == "last" and #ml > 0)
-        local ago_s = is_last and MUI.fmt_ago() or ""
+        local ago_s = (#ml > 0) and MUI.fmt_ago() or ""
+        local ago_sh = (#ml > 0) and MUI.fmt_ago_short() or ""
         d_title:set({ text = "饮食 · " .. (h_data.carb or "常规") .. "日" })
         if is_last then
-            local hint_t = (#ago_s > 0 and #ago_s <= 11) and (ago_s .. " ›") or "上次 ›"
+            local hint_t = (#ago_sh > 0) and (ago_sh .. " ›") or "上次 ›"
             MUI.d_hint:set({ text = hint_t, text_color = "#D97706" })
         elseif #ml > 0 then
-            MUI.d_hint:set({ text = "已吃" .. tostring(#ml) .. " ›", text_color = "#059669" })
+            local hint_t = (#ago_sh > 0) and (ago_sh .. " ›") or ("已吃" .. tostring(#ml) .. " ›")
+            MUI.d_hint:set({ text = hint_t, text_color = "#059669" })
         else
             MUI.d_hint:set({ text = "明细 ›", text_color = "#059669" })
         end
@@ -1836,7 +1862,9 @@ local function render_health_detail()
             MUI.hdr_card:set({ bg_color = 0xECFDF5, border_color = 0x6EE7B7 })
             MUI.m_hdr_back:set({ text_color = "#059669" })
             MUI.m_hdr_title:set({ text = "已吃 " .. tostring(tot_k) .. " kcal", text_color = "#047857" })
-            if tot_k > 0 then
+            if tot_k > 0 and #ago_s > 0 then
+                MUI.m_hdr_ex:set({ text = "距上次 " .. ago_s:gsub("前$", "") .. " · 跑" .. tostring(tr) .. "分" })
+            elseif tot_k > 0 then
                 MUI.m_hdr_ex:set({ text = "≈ 跑" .. tostring(tr) .. "分 · 踢球" .. tostring(tb) .. "分" })
             else
                 MUI.m_hdr_ex:set({ text = "今日暂无热量记录" })

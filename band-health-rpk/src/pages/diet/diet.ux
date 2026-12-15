@@ -67,8 +67,8 @@
           <!-- 今日已吃 / 上次进食明细（点任意食物看运动量详情） -->
           <div class="{{ isLastMode ? 'meals-card-amber' : 'meals-card' }}">
             <div class="row-164" if="{{ !isLastMode }}">
-              <text class="sec-title c-green">今日已吃</text>
-              <text class="sec-cnt" if="{{ mealList.length > 0 }}">{{ mealList.length }} 项</text>
+              <text class="sec-title c-green">今日已吃({{ mealList.length }})</text>
+              <text class="sec-cnt" if="{{ sinceLastText }}">{{ sinceLastText }}</text>
             </div>
 
             <div class="last-hdr" if="{{ isLastMode }}">
@@ -133,6 +133,7 @@ export default {
     mealList: [],
     isLastMode: false,
     agoText: "",
+    sinceLastText: "",
     selMeal: null,
     detailBadge: "",
     detailSub: "",
@@ -160,7 +161,8 @@ export default {
     const s = (state && state.sleep) || {};
     this.mealList = d.meals || [];
     this.isLastMode = d.mealsScope === "last" && this.mealList.length > 0;
-    this.agoText = this.isLastMode ? formatAgoFromTs(d.lastMealTs, d.lastMealAgo) : "";
+    this.agoText = this.mealList.length > 0 ? formatAgoFromTs(d.lastMealTs, d.lastMealAgo) : "";
+    this.sinceLastText = this.agoText ? "距上次" + this.agoText.replace(/前$/, "") : "";
     this.weightStr = s.weightKg ? String(s.weightKg) + "kg" : "70kg";
   },
 
