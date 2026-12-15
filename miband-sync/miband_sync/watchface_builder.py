@@ -714,9 +714,9 @@ local lbl_mm = add_label(view_home, "--", "#1D4ED8", 58, {
     align = { type = lvgl.ALIGN.TOP_MID, x_ofs = 44, y_ofs = 38 },
 }, true)
 
--- Live vitals inside frosted porcelain capsule (y=106..134): Bat · HR · SpO2 · Steps
-local lbl_vitals = add_label(view_home, "--% · 心-- · 氧-- · 0", "#334155", 14, {
-    align = { type = lvgl.ALIGN.TOP_MID, x_ofs = 0, y_ofs = 111 },
+-- Live vitals inside frosted porcelain capsule (y=106..134): Bat · HR · SpO2 (3 clean items!)
+local lbl_vitals = add_label(view_home, "--% · 心-- · 氧--", "#334155", 16, {
+    align = { type = lvgl.ALIGN.TOP_MID, x_ofs = 0, y_ofs = 110 },
 }, false)
 
 -- ----- MODULE 1: HEALTH PORCELAIN COMPLICATION (x=8, y=144, w=196, h=164) -----
@@ -1501,22 +1501,7 @@ render_home = function()
                 text_color = "#475569",
             })
         end
-        local upd = (w_data.updated and #w_data.updated > 0 and w_data.updated ~= "--:--")
-            and w_data.updated or (h_data.updated or "--:--")
-        local rhr_s = (h_data.rhr and h_data.rhr ~= "--") and (" · 静" .. tostring(h_data.rhr)) or ""
-        local sv = tonumber(h_data.stress or "")
-        local slv = h_data.stress_level or "none"
-        if sv and sv > 0 then
-            if slv == "high" or sv >= 75 then
-                lbl_home_apex:set({ text = "压" .. tostring(sv) .. " · 需呼吸放松", text_color = "#BE123C" })
-            elseif slv == "warn" or sv >= 60 then
-                lbl_home_apex:set({ text = "压" .. tostring(sv) .. " · 建议小休", text_color = "#D97706" })
-            else
-                lbl_home_apex:set({ text = "压" .. tostring(sv) .. " · 同步" .. upd, text_color = "#64748B" })
-            end
-        else
-            lbl_home_apex:set({ text = "同步" .. upd .. rhr_s, text_color = "#64748B" })
-        end
+        if MUI.draw_home_apex then MUI.draw_home_apex(true) end
         lbl_w_apex:set({ text = "进行" .. (w_data.doing or "0") .. " · 待办" .. (w_data.active_next or tostring(#task_list)) })
     end)
 end
@@ -2275,6 +2260,32 @@ make_clickable(w_tab_pg, function()
     render_wb_detail()
 end)
 
+function MUI.draw_home_apex(force)
+    pcall(function()
+        local upd = (w_data.updated and #w_data.updated > 0 and w_data.updated ~= "--:--")
+            and w_data.updated or (h_data.updated or "--:--")
+        local sv = tonumber(h_data.stress or "")
+        local slv = h_data.stress_level or "none"
+        local txt, col
+        if sv and sv > 0 then
+            if slv == "high" or sv >= 75 then
+                txt, col = "压" .. tostring(sv) .. " · 需呼吸放松", "#BE123C"
+            elseif slv == "warn" or sv >= 60 then
+                txt, col = "压" .. tostring(sv) .. " · 建议小休", "#D97706"
+            else
+                txt, col = tostring(st.steps) .. "步 · 压" .. tostring(sv), "#64748B"
+            end
+        else
+            txt, col = tostring(st.steps) .. "步 · 同步" .. upd, "#64748B"
+        end
+        local key = txt .. "|" .. col
+        if force or MUI.clk_apex ~= key then
+            MUI.clk_apex = key
+            lbl_home_apex:set({ text = txt, text_color = col })
+        end
+    end)
+end
+
 -- ==================== CLOCK & FILE REFRESH ====================
 local function draw_clock(force)
     pcall(function()
@@ -2294,12 +2305,12 @@ local function draw_clock(force)
                 lbl_date:set({ text = date_s })
             end
             local spo2_s = (st.spo2 and st.spo2 > 0) and tostring(st.spo2) or "--"
-            local stp_s = (st.steps >= 1000) and string.format("%.1fk", st.steps / 1000) or tostring(st.steps)
-            local vit_s = string.format("%d%% · 心%d · 氧%s · %s", st.bat, st.hr, spo2_s, stp_s)
+            local vit_s = string.format("%d%% · 心%d · 氧%s", st.bat, st.hr, spo2_s)
             if force or MUI.clk_vit ~= vit_s then
                 MUI.clk_vit = vit_s
                 lbl_vitals:set({ text = vit_s })
             end
+            MUI.draw_home_apex(force)
         elseif cur_view == 1 then
             if force or MUI.clk_h_hm ~= hm_s then
                 MUI.clk_h_hm = hm_s
