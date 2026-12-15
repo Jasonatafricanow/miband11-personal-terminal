@@ -1,7 +1,7 @@
-"""Render 1:1 pixel-accurate Xiaomi Smart Band 11 (212x520) device-framed showcase galleries (v1.5.5).
+"""Render 1:1 pixel-accurate Xiaomi Smart Band 11 (212x520) device-framed showcase galleries (v1.6.0).
 
 Uses the real 4x-supersampled WatchFace V2 backgrounds (`miband_sync/wf_assets/bg_*.png`)
-and exact LVGL / Vela Morning Mist Porcelain Light (`#eef4f1`) layouts across WatchFace v4.9
+and exact LVGL / Vela Morning Mist Porcelain Light (`#eef4f1`) layouts across WatchFace v4.15
 and our Porcelain Light Vela QuickApps, populated with clean, anonymized demonstration data.
 """
 
@@ -284,7 +284,7 @@ def render_wf_wb_task_detail() -> Image.Image:
 
 def render_wf_health_supp_water() -> Image.Image:
     im = Image.open(ASSETS / "bg_detail.png").convert("RGBA")
-    _draw_detail_chrome(im, "补剂与喝水", "#0F172A", "周期12-15", ["补剂", "饮食", "体征"], 0, "电98% · 同步14:50")
+    _draw_detail_chrome(im, "补剂与喝水", "#0F172A", "周期12-15", ["补剂", "饮食", "体征"], 0, "同步 14:50")
 
     py = 112
     # Permanent sky-blue Water x8 card (v1.3+)
@@ -318,14 +318,14 @@ def render_wf_health_supp_water() -> Image.Image:
 
 def render_wf_health_diet() -> Image.Image:
     im = Image.open(ASSETS / "bg_detail.png").convert("RGBA")
-    _draw_detail_chrome(im, "饮食与菜谱", "#0F172A", "高碳日", ["补剂", "饮食", "体征"], 1, "电98% · 同步14:50")
+    _draw_detail_chrome(im, "饮食与菜谱", "#0F172A", "高碳日", ["补剂", "饮食", "体征"], 1, "同步 14:50")
 
     py = 112
-    # Calorie + 3 macro bars + tap for meal details
+    # Calorie + 3 macro bars + live time-since-last-meal hint
     draw_rr(im, (10, py + 2, 202, py + 174), 22, fill=hex_rgba(0xFFFFFF, 246), outline=hex_rgba(0xBFDBFE, 210))
-    draw_text_tl(im, 24, py + 12, "今日剩余热量", 13, "#64748B")
-    draw_text_tr(im, 188, py + 12, "已吃明细 ›", 12, "#2563EB", bold=True)
-    draw_text_tl(im, 24, py + 32, "1620 kcal", 24, "#0F172A", bold=True)
+    draw_text_tl(im, 24, py + 12, "饮食 · 高碳日", 13, "#047857", bold=True)
+    draw_text_tr(im, 188, py + 12, "1.8h前 ›", 12, "#059669", bold=True)
+    draw_text_tl(im, 24, py + 32, "已680 · 余1620", 18, "#0F172A", bold=True)
 
     bars = [
         ("蛋", "余98g", 0.68, 0x10B981),
@@ -339,7 +339,7 @@ def render_wf_health_diet() -> Image.Image:
         draw_rr(im, (46, by + 5, 46 + int(88 * frac), by + 13), 4, fill=hex_rgba(col))
         draw_text_tr(im, 190, by, val, 12, "#475569")
 
-    draw_text_tl(im, 24, py + 150, "已入 680kcal · 跑58分", 12, "#059669", bold=True)
+    draw_text_tl(im, 24, py + 150, "距上次 1时48分 · 跑58分", 12, "#059669", bold=True)
 
     # Family cookbook card
     draw_rr(im, (10, py + 184, 202, py + 306), 22, fill=hex_rgba(0xFFFFFF, 246), outline=hex_rgba(0xFDE68A, 220))
@@ -352,7 +352,7 @@ def render_wf_health_diet() -> Image.Image:
 
 def render_wf_health_meal_detail() -> Image.Image:
     im = Image.open(ASSETS / "bg_detail.png").convert("RGBA")
-    _draw_detail_chrome(im, "已吃明细 · 运动量", "#0F172A", "1/2", ["补剂", "饮食", "体征"], 1, "电98% · 同步14:50")
+    _draw_detail_chrome(im, "已吃明细 · 运动量", "#0F172A", "距1.8h", ["补剂", "饮食", "体征"], 1, "同步 14:50")
 
     py = 112
     # Meal exercise equivalence detail card (tap to return!)
@@ -384,7 +384,7 @@ def render_wf_health_meal_detail() -> Image.Image:
 
 def render_wf_health_body() -> Image.Image:
     im = Image.open(ASSETS / "bg_detail.png").convert("RGBA")
-    _draw_detail_chrome(im, "睡眠与体征", "#0F172A", "实时", ["补剂", "饮食", "体征"], 2, "电98% · 同步14:50")
+    _draw_detail_chrome(im, "睡眠与体征", "#0F172A", "实时", ["补剂", "饮食", "体征"], 2, "同步 14:50")
 
     py = 112
     # Sleep + subtle HRV stress subtitle (v4.9)
@@ -428,9 +428,9 @@ def render_rpk_health_porcelain() -> Image.Image:
     draw_rr(im, (22, 148, 190, 156), 4, fill=hex_rgba(0xE2E8F0))
     draw_rr(im, (22, 148, 132, 156), 4, fill=hex_rgba(0x10B981))
     draw_text_tl(im, 22, 166, "蛋98  碳184  脂46", 13, "#334155")
-    # Dedicated full-width last-meal bar (zero overlap, clean horizontal margin!)
-    draw_rr(im, (18, 194, 194, 224), 12, fill=hex_rgba(0xFEF3C7))
-    draw_text_center(im, 106, 209, "上次进食 2h15m前 · 540千卡", 11, "#B45309", bold=True)
+    # Dedicated full-width last-meal bar (v0.5.10: always shows elapsed since last meal!)
+    draw_rr(im, (18, 194, 194, 224), 12, fill=hex_rgba(0xECFDF5))
+    draw_text_center(im, 106, 209, "已680卡 · 1时48分前 ›", 12, "#047857", bold=True)
 
     # Side-by-side Supplements/Water + Sleep tiles (y=246..364)
     draw_rr(im, (10, 246, 102, 364), 20, fill=hex_rgba(0xFFFFFF), outline=hex_rgba(0xBAE6FD))
@@ -651,8 +651,8 @@ def compose_gallery(
 
 def main() -> None:
     compose_gallery(
-        title="个人中枢 v4.12 · 晨雾瓷白交互表盘",
-        subtitle="Xiaomi Smart Band 11 (212×520) · 顶部弧长实时电量环 · 心/氧/步 3 项胶囊 · 底弧轻压力",
+        title="个人中枢 v4.15 · 晨雾瓷白交互表盘（v1.6.0）",
+        subtitle="Xiaomi Smart Band 11 (212×520) · 顶弧实时电量环 · 心/氧/步 3 项胶囊 · 智能静息血氧 · 轻压力底弧",
         items=[
             (render_wf_home(alert_mode=False, high_stress=False, bat_pct=96), "主表盘 · 静谧 NOW 态", "顶弧96%翠青满电 · 心/氧/步清爽3项"),
             (render_wf_home(alert_mode=True, high_stress=True, bat_pct=42), "主表盘 · 待我红警 + 42%电量", "顶弧42%琥珀半弧 · 底弧轻提示需放松"),
@@ -664,23 +664,23 @@ def main() -> None:
     )
 
     compose_gallery(
-        title="表盘内置「个人健康」交互中枢（v4.9）",
-        subtitle="常驻喝水 ×8 + 5 秒防误触撤销 · 饮食热量与等价运动量明细 · SleepDetails v6 + 轻量压力",
+        title="表盘内置「个人健康」交互中枢（v4.15）",
+        subtitle="睡眠生物日跨午夜饮食 + 距上次进食计时 · 喝水 ×8 & 5s 撤销 · SleepDetails v6 + 轻量压力",
         items=[
             (render_wf_health_supp_water(), "喝水 ×8 & 补剂 5s 撤销", "常驻水蓝喝水卡 · 5 秒内再点可撤销"),
-            (render_wf_health_diet(), "饮食与家庭菜谱", "剩余热量/三宏量进度条 · 点看已吃明细"),
+            (render_wf_health_diet(), "生物日饮食 & 距上次计时", "全天候显示距上次进食 · 跨午夜不断档"),
             (render_wf_health_meal_detail(), "单餐热量 & 等价运动量", "按体重 MET 换算慢跑 / 踢球 / 快走分钟"),
-            (render_wf_health_body(), "睡眠与实时体征", "v6 睡眠分期 + 轻压力 + 实时心率/血氧"),
+            (render_wf_health_body(), "睡眠与实时体征", "v6 睡眠分期 + 轻压力 + 90m静息血氧"),
         ],
         out_path=OUT_DIR / "health-hub.png",
         dark_stage=False,
     )
 
     compose_gallery(
-        title="晨雾瓷白 Vela 快应用套件（v1.5.5）",
-        subtitle="全量浅色无 Dark Mode · 150ms 静默同步回退 · 真机标定 3 轴 20Hz 步态拉伸与每日壶铃",
+        title="晨雾瓷白 Vela 快应用套件（v1.6.0）",
+        subtitle="全量浅色无 Dark Mode · <1.8KB RPK 极简同步 · 150ms 自动回退 · 3 轴 20Hz 步态拉伸与每日壶铃",
         items=[
-            (render_rpk_health_porcelain(), "个人健康 v0.5.7", "一屏无滚动瓷白首页 · 上次进食回溯"),
+            (render_rpk_health_porcelain(), "个人健康 v0.5.10", "生物日饮食与距上次计时 · 就地运动量换算"),
             (render_rpk_focus_pomodoro(), "专注起身 · 番茄钟", "关联 NOW · 轻压力建议 15 分轻任务"),
             (render_rpk_focus_break(), "专注起身 · 3轴步态拉伸", "换节双震 · 兼容端杯走步态核验"),
             (render_rpk_focus_kettlebell(), "专注起身 · 每日壶铃", "2 分钟 3 轴 20Hz 峰谷自动计次"),
