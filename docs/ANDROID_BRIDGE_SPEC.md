@@ -178,15 +178,16 @@ implementation("androidx.health.connect:connect-client:1.1.0-alpha11")
 
 ---
 
-## 五、vivo X Fold5（OriginOS 5 / Android 15）系统保活与折叠屏适配清单
+## 五、vivo X Fold5（OriginOS 5 / Android 15）系统保活与极简接入边界（无重前端）
+
+> **核心极简原则**：健康/睡眠/心率/饮食图表全部交给 **Google Health Connect / Google Fit** 原生展示，**不要在 `HomeHub-Android` 中重复编写健康图表前端或额外桌面组件**。本模块作为纯无头（Headless）协议转发与同步层接入即可。
 
 1. **AndroidManifest 声明（`targetSdk 35`）**：
-   - 权限：`BLUETOOTH_CONNECT`、`BLUETOOTH_SCAN`、`FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_CONNECTED_DEVICE`、`POST_NOTIFICATIONS`、`ACCESS_WIFI_STATE`、`ACCESS_FINE_LOCATION`、`ACCESS_BACKGROUND_LOCATION`（时间轴围栏按需申请）、`ACTIVITY_RECOGNITION`、`health.READ_*/WRITE_*`。
-   - 前台服务：`android:foregroundServiceType="connectedDevice"`，并用 **`CompanionDeviceManager (CDM)`** 关联手环 MAC 获得系统级后台唤醒豁免。
-2. **OriginOS 5 一次性设置（3 步）**：
+   - Stage 2A（仅 Health Connect 同步）：`health.READ_*/WRITE_*` 权限 + `WorkManager` 后台同步；
+   - Stage 2B（手机蓝牙接管）：新增 `BLUETOOTH_CONNECT`、`BLUETOOTH_SCAN`、`FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_CONNECTED_DEVICE`、`POST_NOTIFICATIONS`，前台服务声明 `android:foregroundServiceType="connectedDevice"` 并用 **`CompanionDeviceManager (CDM)`** 关联手环 MAC 获得系统级保活豁免。
+2. **OriginOS 5 一次性设置（3 步，仅 2B 蓝牙常驻时需要）**：
    - 设置 → 电池 → 后台耗电管理 → 「中枢」设为 **允许后台高耗电**；
    - 设置 → 应用与权限 → 权限管理 → 开启 **自启动** 与 **关联启动**；
    - 最近任务列表将「中枢」卡片 **下拉加锁**。
-3. **折叠屏 UI 与桌面原子组件**：
-   - 折叠外屏单列卡片，展开 8.03" 内屏采用双栏布局（左：实时生理/睡眠/饮食；右：全天行为时间轴）；
-   - 直接复用 `HomeHub-Android` 现有的 **`vivo_widget v2`** 机制，新增 1 张「健康与时间轴」原子组件放到 OriginOS 桌面。
+3. **`HomeHub-Android` 极简 UI 触点（只做最小开关，不画重前端）**：
+   - 仅保留一处极简入口：**「Health Connect 授权 + 手动同步按钮 + 上次同步状态」**（2B 时加一个手环连接状态/电量指示），所有数据图表直接看 Google Fit。
