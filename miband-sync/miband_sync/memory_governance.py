@@ -83,6 +83,7 @@ _KIND_LABELS_ZH: dict[str, str] = {
     "sleep_main": "主睡眠",
     "sleep_nap": "午睡/补觉",
     "desk_work": "书房办公",
+    "desk_break": "久坐起身活动",
     "outing": "外出活动",
     "driving": "驾车出行",
     "walk": "步行",
@@ -137,7 +138,7 @@ def _compact_segment(seg: dict[str, Any]) -> dict[str, Any]:
         "start": str(seg.get("start") or ""),
         "end": str(seg.get("end") or ""),
         "durationMin": int(seg.get("durationMin") or 0),
-        "label": str(seg.get("label") or "")[:80],
+        "label": str(seg.get("title") or seg.get("label") or "")[:80],
         "place": str(seg.get("place") or "")[:48],
         "source": str(seg.get("source") or ""),
     }
@@ -170,11 +171,13 @@ def render_action_record_narrative(payload: dict[str, Any]) -> str:
         vital_bits.append(f"步数 {int(summary['bandSteps'])}")
     if summary.get("waterCount") is not None:
         vital_bits.append(f"饮水 {int(summary['waterCount'])}杯({int(summary.get('waterMl') or 0)}mL)")
+    if summary.get("deskBreakCount"):
+        vital_bits.append(f"久坐起身活动 {int(summary['deskBreakCount'])}次")
     if vitals.get("readinessScore") is not None:
         vital_bits.append(f"准备度 {int(vitals['readinessScore'])}/100")
 
     seg_lines: list[str] = []
-    for seg in segments[:24]:
+    for seg in segments[:80]:
         if not isinstance(seg, dict):
             continue
         kind = str(seg.get("kind") or "activity")

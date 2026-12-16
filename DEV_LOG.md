@@ -364,6 +364,9 @@
    - **默认阻断未经认定的原始体征裸写**：新增 `MRMEM_REQUIRE_APPROVAL=true` 默认硬闸门与独立 `MRMEM_APPROVER_TOKEN` 鉴权（环回与 MCP 同样强校，防止 Agent 自批）。
    - **先生成 7 源行动记录草稿，再认定入库**：新增 SQLite `memory_proposals` + `memory_proposal_audit` 治理账本与 7 个 `/api/memory/proposals/*` 接口、2 个治理 MCP 工具（总计 9 个工具）及 4 个 CLI 子命令，保留算法原始快照支持前后 Diff 审计与分段修正。
    - **独立物理回滚与原子修订（`r+1`）**：对接 MR-Mem `POST /v1/memory/purge`（`strict_retract_contaminated_sb=true`）精准清除错误 `session_id`，失败自动进入 `ROLLBACK_PENDING`（fail-closed 不造假），支持 `amend` 原子先清旧版再入新版；全套单测增至 **`91 passed`**，NAS 实机已成功生成 `2026-12-16` 16 分段真实行动记录草稿并验证裸写门禁生效。
+7. **久坐防误静默修复 & 书房办公确定性久坐微活动切分**：
+   - **修复久坐「睡觉不抢了但清醒也不提示」双根因**：① `DeskCoach.evaluate` 此前对未锁屏 PC `idleSec=300..599s`（5–9 分钟看文档/停顿）误触发无 PC 午睡保护并反复写入 `lastSleepTs` 清空久坐计时；改为引入 `pc_at_desk`（未锁屏 `<10m`），仅在离席/锁屏/关机时触发午睡保护；② `raw_store.classify_band_activity_state` 此前 30 分钟窗口内走 25 步（如接杯水）会让 `ACTIVE` 粘滞整整 30 分钟清空久坐计时；改为要求尾部 10 分钟有步数或 30 分钟累计 `>=120` 步才维持 `ACTIVE`，其余回落 `AWAKE_SEDENTARY` 并计入静坐尾段。
+   - **书房办公内确定性久坐活动全量纳入时间轴与行动记录**：`FocusSessionStore.record_break_done` 新增 `breakHistory[]`、`DeskCoach.mark_break_taken` 新增 `breakLog[]`；`build_day_activity_timeline` 抽取引导拉伸（`focus_break`）、打卡起身（`desk_coach`）以及书房办公块内确定性 `>=20` 步起身活动（`band_steps+pc`）作为一等 `desk_break` 分段切分 `书房办公` 并汇总 `deskBreakCount/Min/Steps`；同步修复 `memory_governance.py` 读取 `title` 与移除 24 段截断上限，全套单测增至 **`93 passed`**。
 
 ---
 

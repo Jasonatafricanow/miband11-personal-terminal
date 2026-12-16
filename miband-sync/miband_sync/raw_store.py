@@ -1320,7 +1320,7 @@ class HealthRawStore:
         sleep_hr_thresh = min(max(rhr + 7, 66), 72)
         sleep_hr_cap = min(max(rhr + 14, 73), 77)
 
-        def _classify_slice(grp: list[sqlite3.Row]) -> tuple[str, dict[str, Any]]:
+        def _classify_slice(grp: list[sqlite3.Row], *, require_tail_active: bool = False) -> tuple[str, dict[str, Any]]:
             n = len(grp)
             steps_sum = sum(int(r["steps"] or 0) for r in grp)
             kcal_sum = sum(int(r["active_calories"] or 0) for r in grp)
@@ -1351,7 +1351,17 @@ class HealthRawStore:
 
             if steps_sum == 0 and hr_cov < 0.45:
                 return "OFF_WRIST", metrics
-            if steps_sum >= 25 or (active_kind_ratio is not None and active_kind_ratio >= 0.2):
+            if require_tail_active and n > 0:
+                # For the current live 30m window, a brief 25..119-step trip >10m ago must NOT
+                # keep the user stuck in ACTIVE for 30 straight minutes after sitting back down.
+                tail_cut = int(grp[-1]["ts_ms"]) - 10 * 60_000
+                tail_grp = [r for r in grp if int(r["ts_ms"]) >= tail_cut]
+                tail_steps = sum(int(r["steps"] or 0) for r in tail_grp)
+                tail_kinds = [int(r["raw_kind"]) for r in tail_grp if r["raw_kind"] is not None]
+                tail_active = (sum(1 for k in tail_kinds if k in (2, 3)) / len(tail_kinds)) if tail_kinds else 0.0
+                if tail_steps >= 15 or tail_active >= 0.2 or steps_sum >= 120:
+                    return "ACTIVE", metrics
+            elif steps_sum >= 25 or (active_kind_ratio is not None and active_kind_ratio >= 0.2):
                 return "ACTIVE", metrics
 
             # True Sleep signature (calibrated on Mi Band 11 v4 live sleep traces 2026-12-15/16):
@@ -1400,7 +1410,7 @@ class HealthRawStore:
         if len(recent) < int(min_samples):
             return {"state": "UNKNOWN", "sedentary_minutes": 0, "samples": len(recent)}
 
-        state, metrics = _classify_slice(recent)
+        state, metrics = _classify_slice(recent, require_tail_active=True)
 
         # Build 15-minute historical buckets once for both sleep-exit hysteresis and sedentary streak
         buckets: dict[int, list[sqlite3.Row]] = {}
@@ -1459,6 +1469,11 @@ class HealthRawStore:
                 b_steps = sum(int(r["steps"] or 0) for r in grp)
                 b_state, _ = _classify_slice(grp)
                 if b_steps >= 20 or b_state in ("ACTIVE", "SLEEP", "OFF_WRIST"):
+                    if b_state not in ("SLEEP", "OFF_WRIST"):
+                        step_ticks = [int(r["ts_ms"]) for r in grp if int(r["steps"] or 0) >= 10]
+                        if step_ticks:
+                            tail_min = max(0, int((b_end_ms - max(step_ticks)) // 60_000))
+                            sedentary_minutes += tail_min
                     break
                 sedentary_minutes += max(len(grp), 15) if len(grp) >= 10 else len(grp)
 

@@ -675,3 +675,127 @@ def test_calibrate_sleep_session_persists_and_blocks_auto_sync_overwrite(tmp_pat
     assert rows[0]["wakeup_ts_ms"] == real_ms
     assert rows[0]["total_min"] == 338
     assert rows[0]["source"] == "manual_calibrated"
+
+
+def test_desk_coach_survives_reading_pause_and_short_walk_tail_lag(tmp_path: Path) -> None:
+    """Regression for 2026-12-17: 5-9 min reading pause at unlocked PC must NOT stamp lastSleepTs
+    or wipe sedentaryStartTs, and a brief 34-step water trip >10m ago must NOT lock bandState=ACTIVE for 30m."""
+    store = HealthRawStore(tmp_path / "health_raw.db")
+    base_ms = 1_797_438_000_000
+    # 30m window: brief 34-step trip at minute 3-6, then 22 straight seated minutes (0 steps, HR=82)
+    rows = []
+    for i in range(28):
+        st = 12 if i == 3 else (22 if i == 6 else 0)
+        rows.append(
+            ActivityMinuteRow(
+                "dev1",
+                base_ms + i * 60_000,
+                "2026-12-17",
+                st,
+                82,
+                None,
+                36,
+                0,
+                1 if i % 4 == 0 else 0,
+                None,
+                1 if i % 3 == 0 else 0,
+                1,
+                "nas_ble",
+                is_worn=1,
+            )
+        )
+    store.upsert_activity_minutes(rows)
+
+    # 21 minutes after the 34-step trip -> MUST already be AWAKE_SEDENTARY (not stuck on ACTIVE!)
+    st_now = store.classify_band_activity_state("dev1", now_ms=base_ms + 28 * 60_000)
+    assert st_now["state"] == "AWAKE_SEDENTARY"
+    assert st_now["sedentary_minutes"] >= 15
+
+    # DeskCoach with unlocked PC experiencing a 6-min reading pause (idleSec=359) at minute 30 -> MUST NOT reset or stamp lastSleepTs!
+    coach = DeskCoach(tmp_path, sedentary_min=55, flow_max_min=70, cooldown_min=45)
+    t0 = base_ms / 1000.0
+    assert (
+        coach.evaluate(
+            {"state": "AWAKE_SEDENTARY", "sedentary_minutes": 10, "motion_ratio": 0.25, "hr_mean": 82.0},
+            now_ts=t0,
+            pc_presence={"active": True, "locked": False, "idleSec": 10},
+            local_day="2026-12-17",
+        )
+        is None
+    )
+    anchor = coach.snapshot()["sedentaryStartTs"]
+    assert anchor is not None
+
+    # 6-min reading pause (idleSec=359, low wrist motion=0.05) -> timer preserved, lastSleepTs NOT stamped!
+    assert (
+        coach.evaluate(
+            {"state": "AWAKE_SEDENTARY", "sedentary_minutes": 35, "motion_ratio": 0.05, "hr_mean": 72.0, "steps": 0, "kcal": 1},
+            now_ts=t0 + 25 * 60,
+            pc_presence={"active": False, "locked": False, "idleSec": 359},
+            local_day="2026-12-17",
+        )
+        is None
+    )
+    snap_mid = coach.snapshot()
+    assert snap_mid["sedentaryStartTs"] == anchor
+    assert snap_mid.get("lastSleepTs") is None
+
+    # At 56 min seated -> fires DeskCoach prompt reliably!
+    fired = coach.evaluate(
+        {"state": "AWAKE_SEDENTARY", "sedentary_minutes": 56, "motion_ratio": 0.2, "hr_mean": 82.0},
+        now_ts=t0 + 56 * 60,
+        pc_presence={"active": True, "locked": False, "idleSec": 30},
+        local_day="2026-12-17",
+    )
+    assert fired is not None
+    assert "久坐" in fired.title
+
+
+def test_timeline_captures_guided_desk_breaks_and_in_desk_standup_bursts(tmp_path: Path) -> None:
+    """Desk work timeline must split around guided Focus breaks and deterministic >=20-step stand-up bursts."""
+    from datetime import datetime
+    from miband_sync.config import Config
+    from miband_sync.desk_coach import FocusSessionStore
+    from miband_sync.mobile_bridge import build_day_activity_timeline
+
+    tz = ZoneInfo("Asia/Shanghai")
+    cfg = Config.from_env(tmp_path)
+    store = HealthRawStore(cfg.raw_db_path)
+    day_dt = datetime(2026, 12, 16, 0, 0, tzinfo=tz)
+
+    # Continuous PC desk work from 19:00 to 21:00 (every 2 min)
+    for m in range(0, 121, 2):
+        ts = (day_dt.timestamp() + (19 * 60 + m) * 60)
+        save_pc_presence(tmp_path, {"host": "PC", "active": True, "idleSec": 10, "locked": False, "app": "Code.exe"}, now_ts=ts)
+
+    # Guided 2-min stretch break at 19:50..19:52 via FocusSessionStore
+    brk_end_ts = day_dt.timestamp() + (19 * 60 + 52) * 60
+    FocusSessionStore(tmp_path).record_break_done(
+        active_score=74,
+        walk_steps=18,
+        walk_verified=True,
+        step_audit="舒展✓ 绕臂✓ 走动✓ 静稳✓",
+        now_ts=brk_end_ts,
+        local_day="2026-12-16",
+    )
+
+    # Unlogged 35-step stand-up water trip at 20:30..20:32
+    act_rows = []
+    for m in range(120):
+        ts_ms = int((day_dt.timestamp() + (19 * 60 + m) * 60) * 1000)
+        st = 20 if m == 90 else (15 if m == 91 else 0)
+        act_rows.append(
+            ActivityMinuteRow(cfg.device_id, ts_ms, "2026-12-16", st, 80, None, 35, 0, 1 if st else 0, None, 1 if st else 0, 1, "nas_ble", is_worn=1)
+        )
+    store.upsert_activity_minutes(act_rows)
+
+    tl = build_day_activity_timeline(store, cfg, date_str="2026-12-16")
+    breaks = [s for s in tl["segments"] if s["kind"] == "desk_break"]
+    desks = [s for s in tl["segments"] if s["kind"] == "desk_work"]
+    assert len(breaks) == 2
+    assert any("起身拉伸" in b["title"] and "74%" in b["title"] for b in breaks)
+    assert any("久坐起身活动" in b["title"] and "35步" in b["title"] for b in breaks)
+    # The 2-hour desk block is cleanly split into 3 desk_work slices around the 2 desk breaks!
+    assert len(desks) == 3
+    assert tl["summary"]["deskBreakCount"] == 2
+
