@@ -274,6 +274,8 @@ class DeskCoach:
         )
         pc_idle_sec = int(pc.get("idleSec", 999)) if pc else 999
         pc_working = bool(pc and not pc.get("locked") and pc_idle_sec < 300)
+        # Reading/reviewing at an unlocked PC for 5-9 min is still desk sitting, NOT sleeping!
+        pc_at_desk = bool(pc and not pc.get("locked") and pc_idle_sec < 600)
         pc_away = bool(pc and (pc.get("locked") or pc_idle_sec >= 240))
 
         # 1. Hard stop on sleep, suspected sleep, off-wrist, or active walking
@@ -283,7 +285,7 @@ class DeskCoach:
                 self._state.get("sedentaryStartTs") is not None
                 or int(self._state.get("consecutiveAlerts") or 0) > 0
             )
-            if is_sleep_state and not pc_working:
+            if is_sleep_state and not pc_at_desk:
                 self._state["lastSleepTs"] = round(cur, 1)
                 dirty = True
             if dirty:
@@ -292,11 +294,11 @@ class DeskCoach:
                 self._save_state()
             return None
 
-        # 1b. Sleep/Rest Silence Guard: if PC is NOT actively used, never alert when the user is
-        # away from home/driving, or when the wrist shows sleep-kind ticks (>=8%), low micro-motion
-        # (<12%), or quiet resting HR (<= sleep_hr_cap) — prevents buzzing during daytime/afternoon
-        # sleep even if the PC is powered off/asleep (`pc is None`)!
-        if away_from_home and not pc_working:
+        # 1b. Sleep/Rest Silence Guard: ONLY when PC is NOT actively at desk (offline, locked, or
+        # idle >= 10m), never alert when away/driving or when wrist shows sleep-kind ticks (>=8%),
+        # low micro-motion (<12%), or quiet resting HR — prevents buzzing during daytime/afternoon
+        # naps while ensuring 5-9m reading pauses at an unlocked PC never falsely stamp lastSleepTs!
+        if away_from_home and not pc_at_desk:
             if self._state.get("sedentaryStartTs") is not None or int(self._state.get("consecutiveAlerts") or 0) > 0:
                 self._state["sedentaryStartTs"] = None
                 self._state["consecutiveAlerts"] = 0
@@ -315,7 +317,7 @@ class DeskCoach:
         )
         steps_val = band_state.get("steps")
         kcal_val = band_state.get("kcal")
-        if not pc_working:
+        if not pc_at_desk:
             quiet_low_hr = (
                 (steps_val is None or int(steps_val) == 0)
                 and (kcal_val is None or int(kcal_val) <= 3)
@@ -332,7 +334,10 @@ class DeskCoach:
                 if self._state.get("sedentaryStartTs") is not None or int(self._state.get("consecutiveAlerts") or 0) > 0:
                     self._state["sedentaryStartTs"] = None
                     self._state["consecutiveAlerts"] = 0
-                self._state["lastSleepTs"] = round(cur, 1)
+                # Only stamp lastSleepTs when PC is offline/locked/>=15m idle or explicit sleep signal
+                pc_briefly_away = pc is not None and not pc.get("locked") and pc_idle_sec < 900
+                if not pc_briefly_away or (slp_ratio is not None and float(slp_ratio) >= 0.08) or quiet_low_hr:
+                    self._state["lastSleepTs"] = round(cur, 1)
                 self._save_state()
                 return None
 
@@ -352,8 +357,6 @@ class DeskCoach:
         # 2. Must have awake-sedentary proof from either wrist or active PC
         band_awake_sed = bstate == "AWAKE_SEDENTARY"
         if not band_awake_sed and not pc_working:
-            # If user stepped away from PC (>=4m idle or locked) while band isn't confirming desk sitting,
-            # reset the continuous seated clock so returning doesn't carry over an old streak.
             if pc_away and self._state.get("sedentaryStartTs") is not None:
                 self._state["sedentaryStartTs"] = None
                 self._state["consecutiveAlerts"] = 0
@@ -403,9 +406,9 @@ class DeskCoach:
         consec = int(self._state.get("consecutiveAlerts") or 0)
         # When PC is offline/asleep (no desk proof), cap unacknowledged band-only alerts at 2
         # so an overlooked alert during rest/nap/offline can never drain the watch battery all day.
-        if not pc_working and consec >= 2:
+        if not pc_at_desk and consec >= 2:
             return None
-        if not pc_working and consec >= 1:
+        if not pc_at_desk and consec >= 1:
             cooldown_mult = 2.0
         else:
             cooldown_mult = 1.0 if consec <= 1 else (1.5 if consec == 2 else 2.0)
@@ -459,7 +462,7 @@ class DeskCoach:
         self._state["consecutiveAlerts"] = new_consec
         self._save_state()
 
-        reason = "high_stress" if high_stress else ("flow_cap" if in_deep_flow else ("pc_band_fused" if pc_working else "band_awake_sedentary"))
+        reason = "high_stress" if high_stress else ("flow_cap" if in_deep_flow else ("pc_band_fused" if pc_at_desk else "band_awake_sedentary"))
         return DeskAlert(
             title=title,
             body=body,
@@ -476,6 +479,9 @@ class DeskCoach:
         self._state["sedentaryStartTs"] = None
         self._state["lastBreakTs"] = round(cur, 1)
         self._state["consecutiveAlerts"] = 0
+        blog = list(self._state.get("breakLog") or [])
+        blog.append({"ts": round(cur, 1), "source": "desk_coach"})
+        self._state["breakLog"] = blog[-60:]
         self._save_state()
 
 
@@ -788,19 +794,36 @@ class FocusSessionStore:
         walk_steps: int = 0,
         walk_verified: bool | None = None,
         step_audit: str = "",
+        duration_sec: int = 120,
         now_ts: float | None = None,
         local_day: str = "",
     ) -> dict[str, Any]:
         cur = float(time.time() if now_ts is None else now_ts)
         self._roll_day(local_day)
+        score = max(0, min(100, int(active_score)))
+        steps = max(0, int(walk_steps))
+        audit_s = str(step_audit)[:48] if step_audit else ""
         self._state["todayBreaks"] = int(self._state.get("todayBreaks") or 0) + 1
-        self._state["lastBreakScore"] = max(0, min(100, int(active_score)))
-        self._state["lastBreakWalkSteps"] = max(0, int(walk_steps))
+        self._state["lastBreakScore"] = score
+        self._state["lastBreakWalkSteps"] = steps
         if walk_verified is not None:
             self._state["lastBreakWalkVerified"] = bool(walk_verified)
-        if step_audit:
-            self._state["lastBreakStepAudit"] = str(step_audit)[:48]
+        if audit_s:
+            self._state["lastBreakStepAudit"] = audit_s
         self._state["lastBreakTs"] = round(cur, 1)
+        b_hist = list(self._state.get("breakHistory") or [])
+        b_hist.append(
+            {
+                "ts": round(cur, 1),
+                "date": local_day,
+                "durationSec": max(30, int(duration_sec)),
+                "activeScore": score,
+                "walkSteps": steps,
+                "walkVerified": bool(walk_verified) if walk_verified is not None else None,
+                "stepAudit": audit_s,
+            }
+        )
+        self._state["breakHistory"] = b_hist[-60:]
         self._save()
         return self.snapshot(now_ts=cur)
 

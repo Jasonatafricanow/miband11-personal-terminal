@@ -1576,8 +1576,7 @@ def build_day_activity_timeline(
         if _is_meaningful_walk(walk_start, w_end, walk_steps) and not _is_blocked_walk(walk_start, w_end):
             _add_seg(walk_start, w_end, "walk", f"步行活动 ({walk_steps}步)", source="band_steps")
 
-    # 8. Non-overlapping PC Desk Work blocks (subtract all higher-priority segments; keep >= 10 min)
-    higher_priority_ranges = [(seg["startTsMs"], seg["endTsMs"]) for seg in segments]
+    # 8. PC Desk Work blocks + Deterministic In-Desk Sedentary Break Activities (`desk_break`)
     pc_rows = load_pc_presence_window(config.data_dir, s_ms / 1000.0, e_ms / 1000.0)
     active_pc = [p for p in pc_rows if p.get("active") and not p.get("locked") and int(p.get("idleSec", 999)) < 300]
     active_pc.sort(key=lambda p: float(p.get("ts") or 0.0))
@@ -1600,8 +1599,149 @@ def build_day_activity_timeline(
     if blk_start is not None and blk_end is not None and (blk_end - blk_start) >= 10 * 60.0:
         raw_pc_blocks.append((max(s_ms, int(blk_start * 1000)), min(e_ms, int(blk_end * 1000))))
 
+    # 8a. Explicit Guided Desk Breaks (`focus_state.json` breakHistory + legacy lastBreakTs)
+    #     and DeskCoach acknowledged breaks (`desk_coach_state.json` breakLog + legacy lastBreakTs)
+    recorded_break_centers: list[int] = []
+    focus_raw = _read_json(config.data_dir / "focus_state.json")
+    f_breaks: list[dict[str, Any]] = []
+    if isinstance(focus_raw.get("breakHistory"), list):
+        f_breaks.extend([x for x in focus_raw["breakHistory"] if isinstance(x, dict)])
+    last_f_ts = float(focus_raw.get("lastBreakTs") or 0.0)
+    if last_f_ts > 1_700_000_000 and not any(abs(float(x.get("ts") or 0.0) - last_f_ts) < 60.0 for x in f_breaks):
+        f_breaks.append(
+            {
+                "ts": last_f_ts,
+                "durationSec": 120,
+                "activeScore": int(focus_raw.get("lastBreakScore") or 0),
+                "walkSteps": int(focus_raw.get("lastBreakWalkSteps") or 0),
+                "stepAudit": str(focus_raw.get("lastBreakStepAudit") or ""),
+            }
+        )
+    for fb in f_breaks:
+        end_ts = float(fb.get("ts") or 0.0)
+        if end_ts <= 1_700_000_000:
+            continue
+        dur_sec = max(60, int(fb.get("durationSec") or 120))
+        b_en_ms = int(round(end_ts * 1000))
+        b_st_ms = b_en_ms - dur_sec * 1000
+        if b_en_ms <= s_ms or b_st_ms >= e_ms:
+            continue
+        sc = int(fb.get("activeScore") or 0)
+        ws_n = int(fb.get("walkSteps") or 0)
+        band_break_steps = sum(
+            int(r.get("steps") or 0)
+            for r in act_rows
+            if (b_st_ms - 60_000) <= int(r.get("ts_ms") or 0) <= (b_en_ms + 120_000)
+        )
+        eff_steps = max(ws_n, band_break_steps)
+        detail_bits: list[str] = []
+        if sc > 0:
+            detail_bits.append(f"活动度{sc}%")
+        if eff_steps > 0:
+            detail_bits.append(f"{eff_steps}步")
+        audit_s = str(fb.get("stepAudit") or "").strip()
+        if audit_s and not detail_bits:
+            detail_bits.append(audit_s)
+        lbl = f"起身拉伸 ({' · '.join(detail_bits)})" if detail_bits else "起身拉伸 (2分钟)"
+        _add_seg(
+            max(s_ms, b_st_ms),
+            min(e_ms, b_en_ms),
+            "desk_break",
+            lbl,
+            place="书房",
+            source="focus_break",
+            extra={"activeScore": sc or None, "steps": eff_steps or None},
+        )
+        recorded_break_centers.append((b_st_ms + b_en_ms) // 2)
+
+    coach_raw = _read_json(config.data_dir / "desk_coach_state.json")
+    c_breaks: list[float] = []
+    if isinstance(coach_raw.get("breakLog"), list):
+        for item in coach_raw["breakLog"]:
+            if isinstance(item, dict) and float(item.get("ts") or 0.0) > 1_700_000_000:
+                c_breaks.append(float(item["ts"]))
+    last_c_ts = float(coach_raw.get("lastBreakTs") or 0.0)
+    if last_c_ts > 1_700_000_000 and not any(abs(t - last_c_ts) < 60.0 for t in c_breaks):
+        c_breaks.append(last_c_ts)
+    for c_ts in c_breaks:
+        b_en_ms = int(round(c_ts * 1000))
+        b_st_ms = b_en_ms - 120_000
+        if b_en_ms <= s_ms or b_st_ms >= e_ms:
+            continue
+        mid = (b_st_ms + b_en_ms) // 2
+        if any(abs(mid - prev_mid) <= 4 * 60_000 for prev_mid in recorded_break_centers):
+            continue
+        _add_seg(
+            max(s_ms, b_st_ms),
+            min(e_ms, b_en_ms),
+            "desk_break",
+            "久坐起身活动 (已打卡)",
+            place="书房",
+            source="desk_coach",
+        )
+        recorded_break_centers.append(mid)
+
+    # 8b. Deterministic Stand-Up / Walk Micro-Breaks inside PC Desk Work (`steps >= 20` within 1-6m)
+    if raw_pc_blocks:
+        desk_break_blockers = [
+            (seg["startTsMs"] - 120_000, seg["endTsMs"] + 120_000)
+            for seg in segments
+            if seg["kind"] in ("sleep_main", "sleep_nap", "outing", "driving", "workout", "walk", "meal", "desk_break", "breathing")
+        ]
+
+        def _inside_pc_block(a_ms: int, b_ms: int) -> bool:
+            mid = (a_ms + b_ms) // 2
+            return any((pa - 120_000) <= mid <= (pb + 120_000) for pa, pb in raw_pc_blocks)
+
+        def _blocked_desk_break(a_ms: int, b_ms: int) -> bool:
+            mid = (a_ms + b_ms) // 2
+            return any(ba <= mid <= bb for ba, bb in desk_break_blockers)
+
+        db_start: int | None = None
+        db_end: int | None = None
+        db_steps = 0
+        for r in act_rows:
+            ts = int(r.get("ts_ms") or 0)
+            st_n = int(r.get("steps") or 0)
+            if st_n >= 10:
+                if db_start is None:
+                    db_start = ts
+                    db_end = ts + 60_000
+                    db_steps = st_n
+                elif ts - (db_end or ts) <= 3 * 60_000:
+                    db_end = ts + 60_000
+                    db_steps += st_n
+                else:
+                    d_end = db_end or (db_start + 60_000)
+                    if db_steps >= 20 and _inside_pc_block(db_start, d_end) and not _blocked_desk_break(db_start, d_end):
+                        _add_seg(
+                            db_start,
+                            d_end,
+                            "desk_break",
+                            f"久坐起身活动 ({db_steps}步)",
+                            place="书房",
+                            source="band_steps+pc",
+                            extra={"steps": db_steps},
+                        )
+                    db_start = ts
+                    db_end = ts + 60_000
+                    db_steps = st_n
+        if db_start is not None:
+            d_end = db_end or (db_start + 60_000)
+            if db_steps >= 20 and _inside_pc_block(db_start, d_end) and not _blocked_desk_break(db_start, d_end):
+                _add_seg(
+                    db_start,
+                    d_end,
+                    "desk_break",
+                    f"久坐起身活动 ({db_steps}步)",
+                    place="书房",
+                    source="band_steps+pc",
+                    extra={"steps": db_steps},
+                )
+
+    higher_priority_ranges = [(seg["startTsMs"], seg["endTsMs"]) for seg in segments]
     for b_a, b_b in raw_pc_blocks:
-        for sl_a, sl_b in _subtract_intervals((b_a, b_b), higher_priority_ranges, min_len_ms=10 * 60_000):
+        for sl_a, sl_b in _subtract_intervals((b_a, b_b), higher_priority_ranges, min_len_ms=5 * 60_000):
             _add_seg(sl_a, sl_b, "desk_work", "书房办公", place="书房", source="pc_heartbeat+band")
 
     segments.sort(key=lambda s: (s["startTsMs"], s["endTsMs"]))
@@ -1674,6 +1814,9 @@ def build_day_activity_timeline(
     summary = {
         "sleepMin": sum(int(s["durationMin"]) for s in segments if s["kind"] in ("sleep_main", "sleep_nap")),
         "deskWorkMin": sum(int(s["durationMin"]) for s in segments if s["kind"] == "desk_work"),
+        "deskBreakCount": sum(1 for s in segments if s["kind"] == "desk_break"),
+        "deskBreakMin": sum(int(s["durationMin"]) for s in segments if s["kind"] == "desk_break"),
+        "deskBreakSteps": sum(int(s.get("steps") or 0) for s in segments if s["kind"] == "desk_break"),
         "outingMin": sum(int(s["durationMin"]) for s in segments if s["kind"] == "outing"),
         "drivingMin": sum(int(s["durationMin"]) for s in segments if s["kind"] == "driving"),
         "walkMin": sum(int(s["durationMin"]) for s in segments if s["kind"] == "walk"),
