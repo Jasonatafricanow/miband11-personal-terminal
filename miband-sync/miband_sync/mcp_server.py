@@ -8,6 +8,7 @@ Mind-Runtime / companion agents).
 
 from __future__ import annotations
 
+import hmac
 import json
 import sys
 from dataclasses import asdict
@@ -27,6 +28,16 @@ from .memory_bridge import (
     StatebarClient,
     sync_days_to_mrmem,
     sync_days_to_statebar,
+)
+from .memory_governance import (
+    amend_action_proposal,
+    approve_and_commit_proposal,
+    edit_action_proposal,
+    generate_action_record_proposal,
+    get_action_proposal,
+    list_action_proposals,
+    reject_action_proposal,
+    rollback_action_proposal,
 )
 from .mobile_bridge import build_day_activity_timeline
 from .raw_store import HealthRawStore
@@ -160,6 +171,61 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "miband.propose_daily_action_record",
+        "description": (
+            "Generate a structured Daily Action Record draft (7-source behavior segments + vitals + "
+            "algorithm warnings) staged locally in SQLite for owner review. NEVER writes directly to MR-Mem."
+        ),
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "date": {"type": "string", "description": "Optional YYYY-MM-DD date (default: today)"},
+                "force_new": {"type": "boolean", "description": "Create a new revision even if unchanged"},
+            },
+        },
+    },
+    {
+        "name": "miband.manage_memory_proposal",
+        "description": (
+            "List, inspect, edit, owner-approve/commit, reject, physically rollback (via MR-Mem "
+            "POST /v1/memory/purge), or amend a Daily Action Record proposal. Mutating certification "
+            "and rollback actions require `approver_token` whenever `MRMEM_APPROVER_TOKEN` is configured."
+        ),
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": True,
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "get", "edit", "approve", "reject", "rollback", "amend"],
+                },
+                "proposal_id": {"type": "string"},
+                "status": {"type": "string"},
+                "date": {"type": "string"},
+                "actor": {"type": "string", "description": "Certifying actor (e.g. 'owner')"},
+                "approver_token": {"type": "string", "description": "Required when MRMEM_APPROVER_TOKEN is configured"},
+                "reason": {"type": "string"},
+                "note": {"type": "string"},
+                "edits": {"type": "object"},
+                "commit": {"type": "boolean"},
+                "auto_approve": {"type": "boolean"},
+                "auto_commit": {"type": "boolean"},
+            },
+            "required": ["action"],
+        },
+    },
+    {
         "name": "miband.run_proactive_intervention",
         "description": (
             "Run the complete closed-loop proactive health intervention pipeline: "
@@ -266,6 +332,7 @@ class MiBandMcpServer:
                         since=since,
                         force=force,
                         dry_run=dry_run,
+                        allow_uncertified_direct=bool(args.get("allow_uncertified_direct", False)),
                         client=self.mrmem_client,
                     )
                 )
@@ -299,6 +366,84 @@ class MiBandMcpServer:
                     statebar_client=self.statebar_client,
                 ),
             }
+        if name == "miband.propose_daily_action_record":
+            return generate_action_record_proposal(
+                self.store,
+                self.config,
+                day_date=str(args.get("date") or "").strip() or None,
+                actor="mcp_algorithm",
+                force_new=bool(args.get("force_new", False)),
+            )
+        if name == "miband.manage_memory_proposal":
+            action = str(args.get("action") or "").strip().lower()
+            if action == "list":
+                return list_action_proposals(
+                    self.store,
+                    status=str(args.get("status") or "").strip() or None,
+                    day_date=str(args.get("date") or "").strip() or None,
+                    limit=int(args.get("limit") or 30),
+                )
+            pid = str(args.get("proposal_id") or "").strip()
+            if action == "get":
+                return get_action_proposal(self.store, pid)
+
+            # Mutating governance actions enforce approver_token when configured
+            expected_tok = str(self.config.mrmem_approver_token or "").strip()
+            if expected_tok:
+                got_tok = str(args.get("approver_token") or "").strip()
+                if not got_tok or not hmac.compare_digest(got_tok, expected_tok):
+                    return {"ok": False, "error": "approver_token_required"}
+
+            actor = str(args.get("actor") or "owner").strip() or "owner"
+            if action == "edit":
+                return edit_action_proposal(
+                    self.store,
+                    pid,
+                    edits=args.get("edits") if isinstance(args.get("edits"), dict) else {},
+                    actor=actor,
+                    reason=str(args.get("reason") or ""),
+                )
+            if action == "approve":
+                return approve_and_commit_proposal(
+                    self.store,
+                    self.config,
+                    pid,
+                    actor=actor,
+                    note=str(args.get("note") or ""),
+                    commit_to_mrmem=bool(args.get("commit", True)),
+                    mrmem_client=self.mrmem_client,
+                    statebar_client=self.statebar_client,
+                )
+            if action == "reject":
+                return reject_action_proposal(
+                    self.store,
+                    pid,
+                    actor=actor,
+                    reason=str(args.get("reason") or ""),
+                )
+            if action == "rollback":
+                return rollback_action_proposal(
+                    self.store,
+                    self.config,
+                    pid,
+                    actor=actor,
+                    reason=str(args.get("reason") or ""),
+                    mrmem_client=self.mrmem_client,
+                )
+            if action == "amend":
+                return amend_action_proposal(
+                    self.store,
+                    self.config,
+                    pid,
+                    edits=args.get("edits") if isinstance(args.get("edits"), dict) else {},
+                    actor=actor,
+                    reason=str(args.get("reason") or ""),
+                    auto_approve=bool(args.get("auto_approve", False)),
+                    auto_commit=bool(args.get("auto_commit", False)),
+                    mrmem_client=self.mrmem_client,
+                    statebar_client=self.statebar_client,
+                )
+            return {"ok": False, "error": f"unsupported governance action: {action}"}
         if name == "miband.run_proactive_intervention":
             res = run_proactive_health_cycle(
                 self.store,

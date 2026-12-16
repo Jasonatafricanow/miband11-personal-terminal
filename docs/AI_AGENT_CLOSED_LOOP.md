@@ -57,7 +57,20 @@ flowchart LR
 | `miband.get_day_behavior_timeline` | 只读 / 幂等 | 返回 7 源融合全天行为时间轴（睡眠、办公、外出、驾车、步行、运动、饮食与饮水） |
 | `miband.sync_health_memory` | 幂等写入 | 将变化的每日穿戴遥测摘要幂等写入 MR-Mem TrueSpan v4.1.1（`health:wearable`）与/或 Statebar-MCP（`/v1/observe`） |
 | `miband.recall_health_memory` | 只读 / 幂等 | 从 MR-Mem 长期记忆与 Statebar 实时状态检索相似历史波动、个人偏好与过往干预效果 |
+| `miband.propose_daily_action_record` | 本地草稿写入 | 由 7 源全天行为算法 + 体征库生成结构化「每日行动记录」草稿（`DRAFT`），**绝不直接写入 MR-Mem** |
+| `miband.manage_memory_proposal` | 鉴权治理写入 | 审阅、修改行动分段、经主人独立 `approver_token` 认定后入库 MR-Mem、拒绝草稿，或对已入库记录执行物理级联回滚（`POST /v1/memory/purge`）与原子修订（`r+1`） |
 | `miband.run_proactive_intervention` | 护栏写入（默认 `dry_run=true`） | 执行完整闭环：异常检测 → 记忆召回 → 护栏裁决 → 推理决策 → 腕端指令入队（`mobile_outbox.json`）→ 干预回执写回 MR-Mem |
+
+### 生产级防记忆污染治理：行动记录准入 + 鉴权认定 + 物理回滚（`memory_governance.py`）
+
+为防止算法误判（如将午睡误判为久坐、将摘表误判为睡眠）直接污染 MR-Mem 长期记忆且无法纠正，系统默认开启 **`MRMEM_REQUIRE_APPROVAL=true`** 硬闸门：
+
+1. **禁止裸写**：直接调用 `sync-memory` / `POST /api/agent/sync-memory` 写入 MR-Mem 会被默认拒绝（`blocked: true, reason: "approval_required"`）。
+2. **先出行动记录草稿（`DRAFT`）**：由 `POST /api/memory/proposals/generate`（或 `miband-sync memory-propose`）融合 7 源行为分段与生理指标生成结构化行动记录草稿并持久化保存 `original_payload_json` 不可变快照与算法置信度告警。
+3. **独立令牌鉴权与主人认定（`EDITED → APPROVED → COMMITTED`）**：配置 `MRMEM_APPROVER_TOKEN` 后，所有修改、认定、回滚与修订请求（包括 `127.0.0.1` 环回与 MCP 调用）均须携带独立审批令牌（常量时间比对），**彻底阻断 Agent 自我审批**；认定后按修订号独立会话 `session_id = miband11-action-<YYYY-MM-DD>-r<rev>`（`source_kind="user_authored"`）写入 MR-Mem。
+4. **独立物理回滚与原子修订（`ROLLED_BACK` / `SUPERSEDED → r+1`）**：
+   - `POST /api/memory/proposals/rollback` 调用 MR-Mem TrueSpan v4.1.1 **`POST /v1/memory/purge`**（`strict_retract_contaminated_sb=true`）精准级联物理清除该条 `session_id`；若上游清除失败则 fail-closed 标记 `ROLLBACK_PENDING` 等待重试，绝不谎称回滚成功。
+   - `POST /api/memory/proposals/amend` 先执行旧版物理清除（失败即中止，绝不让脏旧记忆与新版共存），将旧版标为 `SUPERSEDED`，再创建 `r+1` 修订版重新认定入库。
 
 ### MCP 宿主接入示例
 

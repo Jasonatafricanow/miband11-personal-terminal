@@ -251,6 +251,7 @@ def _make_config(
         mrmem_scope="health:wearable",
         mrmem_compile_profile="work",
         mrmem_push_enabled=True,
+        mrmem_require_approval=False,
         agent_cooldown_min=120,
         agent_max_daily_wrist_alerts=3,
     )
@@ -647,8 +648,10 @@ def test_mcp_server_jsonrpc_and_stdio_roundtrip(tmp_path: Path) -> None:
         assert len(responses) == 5
         assert responses[0]["result"]["protocolVersion"] == MCP_PROTOCOL_VERSION
         tools = responses[1]["result"]["tools"]
-        assert len(tools) == 7
+        assert len(tools) == 9
         assert any(t["name"] == "miband.run_proactive_intervention" for t in tools)
+        assert any(t["name"] == "miband.propose_daily_action_record" for t in tools)
+        assert any(t["name"] == "miband.manage_memory_proposal" for t in tools)
 
         sync_res = responses[2]["result"]["structuredContent"]
         assert sync_res["mrmem"]["pushed_ok"] == 11

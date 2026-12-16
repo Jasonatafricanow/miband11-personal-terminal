@@ -73,6 +73,8 @@ class Config:
     mrmem_scope: str = "health:wearable"
     mrmem_compile_profile: str = "work"
     mrmem_push_enabled: bool = False
+    mrmem_require_approval: bool = True
+    mrmem_approver_token: str = ""
 
     # Proactive Health Intervention Agent (LLM optional, deterministic policy fallback)
     agent_llm_base_url: str = ""
@@ -162,6 +164,8 @@ class Config:
             or "health:wearable",
             mrmem_compile_profile=os.getenv("MRMEM_COMPILE_PROFILE", "work").strip() or "work",
             mrmem_push_enabled=_env_bool("MRMEM_PUSH_ENABLED", False),
+            mrmem_require_approval=_env_bool("MRMEM_REQUIRE_APPROVAL", True),
+            mrmem_approver_token=os.getenv("MRMEM_APPROVER_TOKEN", "").strip(),
             agent_llm_base_url=os.getenv("MIBAND_AGENT_LLM_URL", "").strip().rstrip("/"),
             agent_llm_api_key=os.getenv("MIBAND_AGENT_LLM_API_KEY", "").strip(),
             agent_llm_model=os.getenv("MIBAND_AGENT_LLM_MODEL", "gpt-4o-mini").strip()

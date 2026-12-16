@@ -37,6 +37,16 @@ from .memory_bridge import (
     sync_days_to_mrmem,
     sync_days_to_statebar,
 )
+from .memory_governance import (
+    amend_action_proposal,
+    approve_and_commit_proposal,
+    edit_action_proposal,
+    generate_action_record_proposal,
+    get_action_proposal,
+    list_action_proposals,
+    reject_action_proposal,
+    rollback_action_proposal,
+)
 from .mobile_bridge import (
     append_mobile_timeline_events,
     build_day_activity_timeline,
@@ -86,6 +96,23 @@ def make_console_handler(config: Config, store: HealthRawStore):
             ).strip()
             return bool(got) and hmac.compare_digest(got, expected)
 
+        def _check_memory_approver_auth(self) -> tuple[bool, str]:
+            """Strict owner-certification auth for editing, approving, rolling back, or amending MR-Mem records.
+
+            When `MRMEM_APPROVER_TOKEN` is set, EVERY caller (including loopback) must present it via
+            `X-Approver-Token` or `Authorization: Bearer ...` so automated local jobs cannot self-approve.
+            When unset, strictly loopback-only (fail-closed for non-loopback clients).
+            """
+            expected = (config.mrmem_approver_token or os.environ.get("MIBAND_MEMORY_APPROVER_TOKEN") or "").strip()
+            if expected:
+                got = (self.headers.get("X-Approver-Token") or self._bearer_token()).strip()
+                if not got or not hmac.compare_digest(got, expected):
+                    return False, "approver_token_required"
+                return True, "token_verified"
+            if not self._is_loopback_client():
+                return False, "loopback_or_approver_token_required"
+            return True, "loopback_owner"
+
         def do_GET(self) -> None:
             parsed_url = urllib.parse.urlsplit(self.path)
             path = parsed_url.path
@@ -131,6 +158,25 @@ def make_console_handler(config: Config, store: HealthRawStore):
                         "recentInterventions": load_intervention_ledger(config.data_dir, limit=10),
                     },
                 )
+                return
+
+            if path == "/api/memory/proposals":
+                if not self._check_mobile_auth():
+                    self._send_json(401, {"ok": False, "error": "unauthorized"})
+                    return
+                status_f = (qs.get("status") or [""])[0].strip() or None
+                day_f = (qs.get("date") or [""])[0].strip() or None
+                lim = int((qs.get("limit") or ["30"])[0] or "30")
+                self._send_json(200, list_action_proposals(store, status=status_f, day_date=day_f, limit=lim))
+                return
+
+            if path.startswith("/api/memory/proposals/"):
+                if not self._check_mobile_auth():
+                    self._send_json(401, {"ok": False, "error": "unauthorized"})
+                    return
+                pid = urllib.parse.unquote(path[len("/api/memory/proposals/") :]).strip()
+                res = get_action_proposal(store, pid)
+                self._send_json(200 if res.get("ok") else 404, res)
                 return
 
             if path == "/api/mobile/health/export":
@@ -322,6 +368,79 @@ def make_console_handler(config: Config, store: HealthRawStore):
                             sync_days_to_statebar(store, config, since=since, force=force, dry_run=dry_run)
                         )
                     self._send_json(200, out)
+                    return
+
+                if path == "/api/memory/proposals/generate":
+                    if not self._check_mobile_auth():
+                        self._send_json(401, {"ok": False, "error": "unauthorized"})
+                        return
+                    res = generate_action_record_proposal(
+                        store,
+                        config,
+                        day_date=str(body.get("date") or "").strip() or None,
+                        actor=str(body.get("actor") or "algorithm").strip() or "algorithm",
+                        force_new=bool(body.get("forceNew", False)),
+                    )
+                    self._send_json(200, res)
+                    return
+
+                if path in (
+                    "/api/memory/proposals/edit",
+                    "/api/memory/proposals/approve",
+                    "/api/memory/proposals/reject",
+                    "/api/memory/proposals/rollback",
+                    "/api/memory/proposals/amend",
+                ):
+                    ok_auth, auth_err = self._check_memory_approver_auth()
+                    if not ok_auth:
+                        self._send_json(401, {"ok": False, "error": auth_err})
+                        return
+                    pid = str(body.get("proposalId") or "").strip()
+                    actor = str(body.get("actor") or self.headers.get("X-Approver-Actor") or "owner").strip()
+                    if path == "/api/memory/proposals/edit":
+                        res = edit_action_proposal(
+                            store,
+                            pid,
+                            edits=body.get("edits") if isinstance(body.get("edits"), dict) else {},
+                            actor=actor,
+                            reason=str(body.get("reason") or ""),
+                        )
+                    elif path == "/api/memory/proposals/approve":
+                        res = approve_and_commit_proposal(
+                            store,
+                            config,
+                            pid,
+                            actor=actor,
+                            note=str(body.get("note") or ""),
+                            commit_to_mrmem=bool(body.get("commit", True)),
+                        )
+                    elif path == "/api/memory/proposals/reject":
+                        res = reject_action_proposal(
+                            store,
+                            pid,
+                            actor=actor,
+                            reason=str(body.get("reason") or ""),
+                        )
+                    elif path == "/api/memory/proposals/rollback":
+                        res = rollback_action_proposal(
+                            store,
+                            config,
+                            pid,
+                            actor=actor,
+                            reason=str(body.get("reason") or ""),
+                        )
+                    else:
+                        res = amend_action_proposal(
+                            store,
+                            config,
+                            pid,
+                            edits=body.get("edits") if isinstance(body.get("edits"), dict) else {},
+                            actor=actor,
+                            reason=str(body.get("reason") or ""),
+                            auto_approve=bool(body.get("autoApprove", False)),
+                            auto_commit=bool(body.get("autoCommit", False)),
+                        )
+                    self._send_json(200 if res.get("ok") else 400, res)
                     return
 
                 self._send_json(404, {"ok": False, "error": "not found"})
