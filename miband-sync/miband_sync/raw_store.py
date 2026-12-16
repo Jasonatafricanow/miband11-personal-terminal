@@ -384,22 +384,40 @@ class HealthRawStore:
             hrv_avg, hrv_min, hrv_max, source, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(device_id, start_ts_ms) DO UPDATE SET
-            wakeup_ts_ms   = COALESCE(excluded.wakeup_ts_ms, sleep_sessions.wakeup_ts_ms),
-            into_bed_ts_ms = COALESCE(excluded.into_bed_ts_ms, sleep_sessions.into_bed_ts_ms),
-            wake_date      = excluded.wake_date,
-            is_awake       = excluded.is_awake,
-            total_min      = COALESCE(excluded.total_min, sleep_sessions.total_min),
-            deep_min       = COALESCE(excluded.deep_min, sleep_sessions.deep_min),
-            light_min      = COALESCE(excluded.light_min, sleep_sessions.light_min),
-            rem_min        = COALESCE(excluded.rem_min, sleep_sessions.rem_min),
-            awake_min      = COALESCE(excluded.awake_min, sleep_sessions.awake_min),
+            wakeup_ts_ms   = CASE
+                               WHEN sleep_sessions.source = 'manual_calibrated' AND excluded.source != 'manual_calibrated'
+                               THEN sleep_sessions.wakeup_ts_ms
+                               ELSE COALESCE(excluded.wakeup_ts_ms, sleep_sessions.wakeup_ts_ms)
+                             END,
+            into_bed_ts_ms = COALESCE(sleep_sessions.into_bed_ts_ms, excluded.into_bed_ts_ms),
+            wake_date      = CASE
+                               WHEN sleep_sessions.source = 'manual_calibrated' AND excluded.source != 'manual_calibrated'
+                               THEN sleep_sessions.wake_date
+                               ELSE excluded.wake_date
+                             END,
+            is_awake       = CASE
+                               WHEN sleep_sessions.source = 'manual_calibrated' AND excluded.source != 'manual_calibrated'
+                               THEN sleep_sessions.is_awake
+                               ELSE excluded.is_awake
+                             END,
+            total_min      = CASE
+                               WHEN sleep_sessions.source = 'manual_calibrated' AND excluded.source != 'manual_calibrated'
+                               THEN sleep_sessions.total_min
+                               ELSE COALESCE(excluded.total_min, sleep_sessions.total_min)
+                             END,
+            deep_min       = COALESCE(sleep_sessions.deep_min, excluded.deep_min),
+            light_min      = COALESCE(sleep_sessions.light_min, excluded.light_min),
+            rem_min        = COALESCE(sleep_sessions.rem_min, excluded.rem_min),
+            awake_min      = COALESCE(sleep_sessions.awake_min, excluded.awake_min),
             hrv_avg        = COALESCE(excluded.hrv_avg, sleep_sessions.hrv_avg),
             hrv_min        = COALESCE(excluded.hrv_min, sleep_sessions.hrv_min),
             hrv_max        = COALESCE(excluded.hrv_max, sleep_sessions.hrv_max),
-            source         = excluded.source,
+            source         = CASE
+                               WHEN sleep_sessions.source = 'manual_calibrated' AND excluded.source != 'manual_calibrated'
+                               THEN sleep_sessions.source
+                               ELSE excluded.source
+                             END,
             updated_at     = excluded.updated_at
-        WHERE sleep_sessions.source != 'manual_calibrated'
-           OR excluded.source = 'manual_calibrated'
         """
         with self._connect() as conn:
             conn.executemany(sql, batch)
@@ -413,7 +431,7 @@ class HealthRawStore:
         wakeup_ts_ms: int,
         wake_date: str,
         total_min: int | None = None,
-        clear_stages: bool = True,
+        clear_stages: bool = False,
     ) -> dict[str, Any]:
         """Calibrate a truncated sleep session and protect it from automatic overwrite.
 
