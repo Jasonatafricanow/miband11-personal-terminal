@@ -4,14 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-import urllib.error
-import urllib.request
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
 from .aggregator import DailyHealthRecord, aggregate_day
 from .config import Config
+from .http_utils import post_json
 from .raw_store import HealthRawStore
 
 NUTRITION_TARGET = "nutrition_webhook"
@@ -31,31 +30,7 @@ class PushSummary:
 
 
 def _post_json(url: str, token: str, payload: dict[str, Any], timeout: float = 15.0) -> tuple[int, Any]:
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    headers = {
-        "Content-Type": "application/json; charset=utf-8",
-        "Accept": "application/json",
-    }
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", "replace")
-            try:
-                parsed = json.loads(raw) if raw else {}
-            except json.JSONDecodeError:
-                parsed = {"raw": raw}
-            return int(resp.status), parsed
-    except urllib.error.HTTPError as err:
-        raw = err.read().decode("utf-8", "replace")
-        try:
-            parsed = json.loads(raw) if raw else {"error": str(err)}
-        except json.JSONDecodeError:
-            parsed = {"error": raw or str(err)}
-        return int(err.code), parsed
-    except urllib.error.URLError as err:
-        return 0, {"error": str(err.reason)}
+    return post_json(url, payload, token=token, timeout=timeout)
 
 
 def push_days_to_nutrition(

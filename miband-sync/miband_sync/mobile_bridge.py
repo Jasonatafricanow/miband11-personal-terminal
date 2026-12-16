@@ -1615,8 +1615,8 @@ def build_day_activity_timeline(
             ).fetchone()
             if drow and drow["steps"] is not None:
                 band_steps = max(total_steps, int(drow["steps"]))
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Skipping daily_summaries step lookup for %s: %s", day_str, exc)
 
     today_str = now_local.strftime("%Y-%m-%d")
     water_cnt = 0
@@ -1648,8 +1648,8 @@ def build_day_activity_timeline(
                 water_target = int(ws["target"])
             water_cnt = water_daily_cnt
             water_ml = water_daily_ml
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Skipping hydration enrichment in timeline for %s: %s", day_str, exc)
 
     latest_hr: int | None = None
     latest_spo2: int | None = None
@@ -1667,8 +1667,8 @@ def build_day_activity_timeline(
     if sleep_hrv is None:
         try:
             sleep_hrv = store.get_day_sleep_hrv_avg(config.device_id, day_str)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Skipping sleep HRV lookup in timeline for %s: %s", day_str, exc)
     mob_host = load_mobile_host_state(config.data_dir) or {}
 
     summary = {

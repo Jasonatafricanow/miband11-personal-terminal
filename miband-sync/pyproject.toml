@@ -4,10 +4,9 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "miband-sync"
-version = "1.5.5"
-description = "Local BT Classic SPP health sync, DeskCoach, OTA installer, and WatchFace V2 compiler for Xiaomi Smart Band 11."
+version = "0.1.0"
+description = "Dual-path Mi Band 11 local health data collector (NAS BLE + Gadgetbridge DB fallback) for nutrition-tracker-mcp and Statebar."
 readme = "README.md"
-license = { text = "MIT" }
 requires-python = ">=3.10"
 dependencies = []
 
@@ -27,7 +26,7 @@ miband-sync = "miband_sync.cli:main"
 include = ["miband_sync*"]
 
 [tool.setuptools.package-data]
-miband_sync = ["wf_assets/*.png", "wf_assets/*.zlib"]
+miband_sync = ["wf_assets/*.png", "wf_assets/*.zlib", "web_assets/*.html"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

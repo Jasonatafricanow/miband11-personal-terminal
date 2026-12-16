@@ -285,6 +285,7 @@ import storage from "@system.storage";
 import sensor from "@system.sensor";
 import vibrator from "@system.vibrator";
 import brightness from "@system.brightness";
+import { connectInterconnect, sendInterconnectJson } from "../../../../rpk-shared/interconnect";
 
 const CACHE_KEY = "football_band_v1";
 const PENDING_KEY = "football_pending_tests_v1";
@@ -465,40 +466,20 @@ export default {
 
   initConn() {
     if (this._conn) return;
-    try {
-      this._conn = interconnect.instance();
-      this._conn.getReadyState({
-        success: (res) => {
-          this.connStatus = res && res.status === 1 ? "在线" : "离线";
-          if (res && res.status === 1) {
-            this.flushPendingThenSync();
-          }
-        },
-        fail: () => {
-          this.connStatus = "本地";
+    this._conn = connectInterconnect(interconnect, {
+      onStatus: (st) => {
+        this.connStatus = st;
+      },
+      onReady: () => this.flushPendingThenSync(),
+      onMessage: (msg) => {
+        if (msg && msg.pre && msg.match) {
+          this.data = msg;
+          this.connStatus = "在线";
+          this.saveCache();
+          this.showToast(msg.actionResult || "已同步 NAS");
         }
-      });
-      this._conn.onopen = () => {
-        this.connStatus = "在线";
-        this.flushPendingThenSync();
-      };
-      this._conn.onclose = () => {
-        this.connStatus = "离线";
-      };
-      this._conn.onmessage = (evt) => {
-        try {
-          const msg = typeof evt.data === "string" ? JSON.parse(evt.data) : evt.data;
-          if (msg && msg.pre && msg.match) {
-            this.data = msg;
-            this.connStatus = "在线";
-            this.saveCache();
-            this.showToast(msg.actionResult || "已同步 NAS");
-          }
-        } catch (e) {}
-      };
-    } catch (e) {
-      this.connStatus = "本地";
-    }
+      }
+    });
   },
 
   flushPendingThenSync() {
@@ -508,9 +489,7 @@ export default {
       this.pendingTests = [];
       this.savePending();
       for (let i = 0; i < queue.length; i++) {
-        try {
-          this._conn.send({ data: queue[i] });
-        } catch (e) {}
+        sendInterconnectJson(this._conn, queue[i]);
       }
       setTimeout(() => this.requestSync(), 350);
     } else {
@@ -519,10 +498,7 @@ export default {
   },
 
   requestSync() {
-    if (!this._conn) return;
-    try {
-      this._conn.send({ data: { cmd: "fb_summary" } });
-    } catch (e) {}
+    sendInterconnectJson(this._conn, { cmd: "fb_summary" });
   },
 
   onManualSync() {

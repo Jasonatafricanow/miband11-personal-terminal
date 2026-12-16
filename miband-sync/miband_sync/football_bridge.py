@@ -7,6 +7,7 @@ Shares a single SQLite source of truth (<data_dir>/football.db) alongside read-o
 from __future__ import annotations
 
 import json
+import logging
 import statistics
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,6 +17,8 @@ from .aggregator import aggregate_day
 from .config import Config
 from .football_store import FootballStore, compute_28d_load_trend, scan_football_inbox
 from .raw_store import HealthRawStore
+
+logger = logging.getLogger("miband_sync.football_bridge")
 
 COLD_START_MIN = 5
 
@@ -33,8 +36,8 @@ def get_football_store(config: Config) -> FootballStore:
                     if isinstance(item, dict) and item.get("ts"):
                         fb.save_sprint_test(item, tz=config.tzinfo)
             legacy.rename(config.data_dir / "football_tests.json.migrated")
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Legacy football_tests.json migration skipped: %s", exc)
     return fb
 
 

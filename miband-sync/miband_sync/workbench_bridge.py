@@ -9,15 +9,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import sqlite3
-import urllib.error
-import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from .config import Config
+from .http_utils import http_json_request
+
+logger = logging.getLogger("miband_sync.workbench_bridge")
 
 
 def _trim(text: str, limit: int) -> str:
@@ -51,27 +53,13 @@ def _wb_request(
     timeout: float = 5.0,
 ) -> tuple[int, Any]:
     url = f"{config.workbench_url.rstrip('/')}{path}"
-    headers = {"Accept": "application/json"}
-    if config.workbench_owner_token:
-        headers["Authorization"] = f"Bearer {config.workbench_owner_token}"
-    data = None
-    if payload is not None:
-        headers["Content-Type"] = "application/json; charset=utf-8"
-        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-            return resp.status, json.loads(raw) if raw else {}
-    except urllib.error.HTTPError as exc:
-        raw = exc.read().decode("utf-8", errors="replace")
-        try:
-            parsed = json.loads(raw) if raw else {"error": str(exc)}
-        except json.JSONDecodeError:
-            parsed = {"error": raw or str(exc)}
-        return exc.code, parsed
-    except (urllib.error.URLError, OSError, json.JSONDecodeError) as exc:
-        return 0, {"ok": False, "error": str(exc)}
+    return http_json_request(
+        method,
+        url,
+        payload=payload,
+        token=config.workbench_owner_token,
+        timeout=timeout,
+    )
 
 
 _REQUEST_KIND_CN = {
@@ -156,7 +144,8 @@ def _load_wrist_decisions(config: Config) -> dict[str, dict[str, Any]]:
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else {}
-    except (OSError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning("Failed reading wrist decisions %s: %s", p, exc)
         return {}
 
 
@@ -174,7 +163,8 @@ def _clean_ask_summary(raw_json: str, limit: int = 180) -> tuple[str, str]:
         return "", ""
     try:
         obj = json.loads(raw_json)
-    except (json.JSONDecodeError, TypeError):
+    except (json.JSONDecodeError, TypeError) as exc:
+        logger.debug("Ignoring malformed WorkBench request_json: %s", exc)
         return "", ""
     if not isinstance(obj, dict):
         return "", ""
@@ -202,19 +192,44 @@ def _clean_ask_summary(raw_json: str, limit: int = 180) -> tuple[str, str]:
     return text, rec
 
 
-def _load_needs_me_items(db_path: Path | None, resolved_ids: set[str] | None = None) -> list[dict[str, Any]]:
-    """Read pending approvals + human_action_requests from WorkBench SQLite (read-only) as concise wrist digests."""
+def _list_sqlite_tables(conn: sqlite3.Connection) -> set[str]:
+    rows = conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+    return {str(r[0]) for r in rows}
+
+
+def _load_needs_me_items(
+    db_path: Path | None,
+    resolved_ids: set[str] | None = None,
+    *,
+    warnings_out: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Read pending approvals + human_action_requests from WorkBench SQLite (read-only).
+
+    Explicitly inspects `sqlite_master` and logs/records schema drift warnings instead of
+    silently swallowing `sqlite3.OperationalError`.
+    """
     if not db_path or not db_path.is_file():
         return []
     skip = resolved_ids or set()
     items: list[dict[str, Any]] = []
+
+    def _warn(code: str, msg: str, *args: Any, level: int = logging.WARNING) -> None:
+        logger.log(level, msg, *args)
+        if warnings_out is not None and code not in warnings_out:
+            warnings_out.append(code)
+
     try:
         uri = f"file:{db_path.as_posix()}?mode=ro"
         conn = sqlite3.connect(uri, uri=True, timeout=2.0)
         conn.row_factory = sqlite3.Row
         try:
+            tables = _list_sqlite_tables(conn)
+            has_tasks = "tasks" in tables
+            if not has_tasks:
+                _warn("missing_table:tasks", "WorkBench SQLite missing optional table 'tasks' (%s)", db_path, level=logging.DEBUG)
+
             def _task_meta(tid: str) -> dict[str, Any]:
-                if not tid:
+                if not tid or not has_tasks:
                     return {}
                 try:
                     tr = conn.execute(
@@ -228,100 +243,130 @@ def _load_needs_me_items(db_path: Path | None, resolved_ids: set[str] | None = N
                             "taskPrio": int(tr["priority"] or 2),
                             "taskNext": _trim(str(tr["next_action"] or ""), 40),
                         }
-                except sqlite3.OperationalError:
-                    pass
+                except sqlite3.OperationalError as exc:
+                    _warn(
+                        f"schema_error:tasks:{exc}",
+                        "WorkBench SQLite schema mismatch querying tasks (id=%s): %s",
+                        tid,
+                        exc,
+                    )
                 return {}
 
             # 1. Pending tool/action approvals (highest priority)
-            try:
-                rows = conn.execute(
-                    """
-                    SELECT id, task_id, requested_by, tool_name, request_summary, created_at
-                    FROM approval_requests
-                    WHERE status = 'pending'
-                    ORDER BY created_at DESC
-                    LIMIT 6
-                    """
-                ).fetchall()
-                for r in rows:
-                    rid = str(r["id"] or "")
-                    if rid in skip:
-                        continue
-                    summary = str(r["request_summary"] or r["tool_name"] or "待审批事项").strip()
-                    tid = str(r["task_id"] or "")
-                    tmeta = _task_meta(tid)
-                    short_title = _trim(tmeta.get("taskTitle") or _extract_core_question(summary, 16) or summary, 16)
-                    digest = _extract_core_question(summary, 32)
-                    items.append(
-                        {
-                            "id": rid,
-                            "taskId": tid,
-                            "itemType": "approval",
-                            "kind": "审批",
-                            "urgency": "interrupt",
-                            "title": short_title,
-                            "fullTitle": short_title,
-                            "digest": digest,
-                            "rec": "",
-                            "detail": _trim(f"{digest}（{r['tool_name'] or '操作审批'}）", 120),
-                            "options": _build_wrist_options("审批", "", digest),
-                            "due": "",
-                            **tmeta,
-                        }
+            if "approval_requests" not in tables:
+                _warn(
+                    "missing_table:approval_requests",
+                    "WorkBench SQLite missing table 'approval_requests' (%s)",
+                    db_path,
+                    level=logging.DEBUG,
+                )
+            else:
+                try:
+                    rows = conn.execute(
+                        """
+                        SELECT id, task_id, requested_by, tool_name, request_summary, created_at
+                        FROM approval_requests
+                        WHERE status = 'pending'
+                        ORDER BY created_at DESC
+                        LIMIT 6
+                        """
+                    ).fetchall()
+                    for r in rows:
+                        rid = str(r["id"] or "")
+                        if rid in skip:
+                            continue
+                        summary = str(r["request_summary"] or r["tool_name"] or "待审批事项").strip()
+                        tid = str(r["task_id"] or "")
+                        tmeta = _task_meta(tid)
+                        short_title = _trim(tmeta.get("taskTitle") or _extract_core_question(summary, 16) or summary, 16)
+                        digest = _extract_core_question(summary, 32)
+                        items.append(
+                            {
+                                "id": rid,
+                                "taskId": tid,
+                                "itemType": "approval",
+                                "kind": "审批",
+                                "urgency": "interrupt",
+                                "title": short_title,
+                                "fullTitle": short_title,
+                                "digest": digest,
+                                "rec": "",
+                                "detail": _trim(f"{digest}（{r['tool_name'] or '操作审批'}）", 120),
+                                "options": _build_wrist_options("审批", "", digest),
+                                "due": "",
+                                **tmeta,
+                            }
+                        )
+                except sqlite3.OperationalError as exc:
+                    _warn(
+                        f"schema_error:approval_requests:{exc}",
+                        "WorkBench SQLite schema mismatch querying approval_requests: %s",
+                        exc,
                     )
-            except sqlite3.OperationalError:
-                pass
 
             # 2. Pending / in-progress human action requests
-            try:
-                rows = conn.execute(
-                    """
-                    SELECT id, task_id, request_kind, title, request_json, due_at, urgency, status, created_at
-                    FROM human_action_requests
-                    WHERE status IN ('pending', 'in_progress')
-                    ORDER BY
-                        CASE urgency WHEN 'interrupt' THEN 0 WHEN 'notify' THEN 1 ELSE 2 END,
-                        due_at IS NULL,
-                        due_at ASC,
-                        created_at DESC
-                    LIMIT 8
-                    """
-                ).fetchall()
-                for r in rows:
-                    rid = str(r["id"] or "")
-                    if rid in skip:
-                        continue
-                    rk = str(r["request_kind"] or "").strip().lower()
-                    kind_cn = _REQUEST_KIND_CN.get(rk, "待处理")
-                    raw_title = str(r["title"] or "待我处理事项").strip()
-                    due_raw = str(r["due_at"] or "")
-                    tid = str(r["task_id"] or "")
-                    tmeta = _task_meta(tid)
-                    detail_txt, rec_txt = _clean_ask_summary(str(r["request_json"] or ""), 180)
-                    digest = _extract_core_question(raw_title, 32)
-                    short_title = _trim(tmeta.get("taskTitle") or digest or raw_title, 16)
-                    items.append(
-                        {
-                            "id": rid,
-                            "taskId": tid,
-                            "itemType": "human_action",
-                            "kind": kind_cn,
-                            "urgency": str(r["urgency"] or "notify"),
-                            "title": short_title,
-                            "fullTitle": short_title,
-                            "digest": digest,
-                            "rec": rec_txt,
-                            "detail": detail_txt,
-                            "options": _build_wrist_options(kind_cn, rec_txt, digest),
-                            "due": due_raw[5:16].replace("T", " ") if len(due_raw) >= 16 else due_raw[:10],
-                            **tmeta,
-                        }
+            if "human_action_requests" not in tables:
+                _warn(
+                    "missing_table:human_action_requests",
+                    "WorkBench SQLite missing table 'human_action_requests' (%s)",
+                    db_path,
+                    level=logging.DEBUG,
+                )
+            else:
+                try:
+                    rows = conn.execute(
+                        """
+                        SELECT id, task_id, request_kind, title, request_json, due_at, urgency, status, created_at
+                        FROM human_action_requests
+                        WHERE status IN ('pending', 'in_progress')
+                        ORDER BY
+                            CASE urgency WHEN 'interrupt' THEN 0 WHEN 'notify' THEN 1 ELSE 2 END,
+                            due_at IS NULL,
+                            due_at ASC,
+                            created_at DESC
+                        LIMIT 8
+                        """
+                    ).fetchall()
+                    for r in rows:
+                        rid = str(r["id"] or "")
+                        if rid in skip:
+                            continue
+                        rk = str(r["request_kind"] or "").strip().lower()
+                        kind_cn = _REQUEST_KIND_CN.get(rk, "待处理")
+                        raw_title = str(r["title"] or "待我处理事项").strip()
+                        due_raw = str(r["due_at"] or "")
+                        tid = str(r["task_id"] or "")
+                        tmeta = _task_meta(tid)
+                        detail_txt, rec_txt = _clean_ask_summary(str(r["request_json"] or ""), 180)
+                        digest = _extract_core_question(raw_title, 32)
+                        short_title = _trim(tmeta.get("taskTitle") or digest or raw_title, 16)
+                        items.append(
+                            {
+                                "id": rid,
+                                "taskId": tid,
+                                "itemType": "human_action",
+                                "kind": kind_cn,
+                                "urgency": str(r["urgency"] or "notify"),
+                                "title": short_title,
+                                "fullTitle": short_title,
+                                "digest": digest,
+                                "rec": rec_txt,
+                                "detail": detail_txt,
+                                "options": _build_wrist_options(kind_cn, rec_txt, digest),
+                                "due": due_raw[5:16].replace("T", " ") if len(due_raw) >= 16 else due_raw[:10],
+                                **tmeta,
+                            }
+                        )
+                except sqlite3.OperationalError as exc:
+                    _warn(
+                        f"schema_error:human_action_requests:{exc}",
+                        "WorkBench SQLite schema mismatch querying human_action_requests: %s",
+                        exc,
                     )
-            except sqlite3.OperationalError:
-                pass
         finally:
             conn.close()
-    except sqlite3.Error:
+    except sqlite3.Error as exc:
+        _warn(f"sqlite_error:{exc}", "WorkBench SQLite read failed (%s): %s", db_path, exc)
         return []
     return items[:8]
 

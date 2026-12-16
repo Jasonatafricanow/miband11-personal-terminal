@@ -9,17 +9,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import statistics
-import urllib.error
-import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 from .aggregator import aggregate_day
 from .config import Config
+from .http_utils import get_json, post_json
 from .raw_store import HealthRawStore
+
+logger = logging.getLogger("miband_sync.band_bridge")
 
 WATER_TARGET_DEFAULT = 8
 LONG_SLEEP_MIN_MINUTES = 180
@@ -120,8 +122,8 @@ def sync_water_state_cycle(
                         ev_path.parent.mkdir(parents=True, exist_ok=True)
                         with open(ev_path, "a", encoding="utf-8") as fh:
                             fh.write(json.dumps(ev, ensure_ascii=False, separators=(",", ":")) + "\n")
-                    except OSError:
-                        pass
+                    except OSError as exc:
+                        logger.warning("Failed appending backfilled water event: %s", exc)
             target = old_tgt
 
     now_utc = datetime.now(timezone.utc)
@@ -136,8 +138,8 @@ def sync_water_state_cycle(
     }
     try:
         _atomic_write_json(path, rolled)
-    except OSError:
-        pass
+    except OSError as exc:
+        logger.warning("Failed writing rolled water_state.json: %s", exc)
     return {
         "cycleKey": ck,
         "count": 0,
@@ -219,8 +221,8 @@ def record_water_drink(
             ev_path.parent.mkdir(parents=True, exist_ok=True)
             with open(ev_path, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(ev, ensure_ascii=False, separators=(",", ":")) + "\n")
-        except OSError:
-            pass
+        except OSError as exc:
+            logger.warning("Failed appending water event log: %s", exc)
     return {
         "cycleKey": out["cycleKey"],
         "count": out["count"],
@@ -486,8 +488,8 @@ def resolve_sleep_cycle(
         }
         try:
             _atomic_write_json(_sleep_cycle_state_path(config.data_dir), new_cycle)
-        except OSError:
-            pass
+        except OSError as exc:
+            logger.warning("Failed persisting sleep_cycle_state.json: %s", exc)
         sync_water_state_cycle(config.data_dir, new_cycle["key"], target=WATER_TARGET_DEFAULT, tz=config.tzinfo)
         return new_cycle
 
@@ -516,25 +518,12 @@ def resolve_sleep_cycle(
 
 
 def _get_json(url: str, timeout: float = 4.0) -> Any | None:
-    req = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except (urllib.error.URLError, urllib.error.HTTPError, json.JSONDecodeError, OSError):
-        return None
+    return get_json(url, timeout=timeout)
 
 
 def _post_json(url: str, payload: dict[str, Any], headers: dict[str, str] | None = None, timeout: float = 4.0) -> Any | None:
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    hdrs = {"Content-Type": "application/json; charset=utf-8", "Accept": "application/json"}
-    if headers:
-        hdrs.update(headers)
-    req = urllib.request.Request(url, data=body, headers=hdrs, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except (urllib.error.URLError, urllib.error.HTTPError, json.JSONDecodeError, OSError):
-        return None
+    status, body = post_json(url, payload, headers=headers, timeout=timeout)
+    return body if 200 <= status < 300 else None
 
 
 def _parse_iso_ts(raw: Any) -> datetime | None:
@@ -1585,19 +1574,9 @@ def forward_band_dose_action(
         "source": config.nutrition_source,
         "note": note,
     }
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    headers = {"Content-Type": "application/json; charset=utf-8"}
-    if config.nutrition_webhook_token:
-        headers["Authorization"] = f"Bearer {config.nutrition_webhook_token}"
-    req = urllib.request.Request(f"{base}/api/dose-webhook", data=body, headers=headers, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=10.0) as resp:
-            return int(resp.status), json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as err:
-        raw = err.read().decode("utf-8", "replace")
-        try:
-            return int(err.code), json.loads(raw)
-        except json.JSONDecodeError:
-            return int(err.code), {"ok": False, "error": raw}
-    except urllib.error.URLError as err:
-        return 0, {"ok": False, "error": str(err.reason)}
+    return post_json(
+        f"{base}/api/dose-webhook",
+        payload,
+        token=config.nutrition_webhook_token,
+        timeout=10.0,
+    )

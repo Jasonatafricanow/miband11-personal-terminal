@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hmac
 import json
 import logging
 import shutil
@@ -11,7 +10,7 @@ import time
 import urllib.parse
 from dataclasses import asdict
 from datetime import datetime, timezone
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +18,7 @@ from .aggregator import aggregate_day
 from .band_bridge import build_band_summary, forward_band_dose_action
 from .config import Config
 from .gb_importer import import_gadgetbridge_file, sha256_file
+from .http_utils import JsonHttpHandlerMixin, is_loopback_host
 from .raw_store import HealthRawStore
 from .webhook_pusher import push_days_to_nutrition
 
@@ -123,35 +123,18 @@ class IngestPipeline:
         return results
 
 
-def _is_loopback(host: str) -> bool:
-    return host in {"127.0.0.1", "localhost", "::1"}
-
-
 def make_handler(config: Config, store: HealthRawStore, pipeline: IngestPipeline):
-    class Handler(BaseHTTPRequestHandler):
-        server_version = "miband-sync/0.1"
-        protocol_version = "HTTP/1.1"
+    class Handler(JsonHttpHandlerMixin):
+        server_version = "miband-sync/2.1"
 
         def log_message(self, fmt: str, *args: Any) -> None:
             logger.info("http %s " + fmt, self.address_string(), *args)
 
-        def _send_json(self, code: int, payload: Any) -> None:
-            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
         def _authorized(self) -> bool:
             if not config.ingest_token:
                 # Fail-closed when bound outside loopback
-                return _is_loopback(config.listen_host)
-            auth = self.headers.get("Authorization", "")
-            scheme, _, provided = auth.partition(" ")
-            if scheme.lower() != "bearer" or not provided:
-                return False
-            return hmac.compare_digest(provided.strip(), config.ingest_token)
+                return is_loopback_host(config.listen_host)
+            return self._has_valid_bearer(config.ingest_token)
 
         def do_GET(self) -> None:
             parsed = urllib.parse.urlsplit(self.path)
@@ -211,20 +194,12 @@ def make_handler(config: Config, store: HealthRawStore, pipeline: IngestPipeline
                 return
 
             if parsed.path == "/v1/ingest/db":
-                raw_len = self.headers.get("Content-Length")
-                try:
-                    length = int(raw_len or "0")
-                except ValueError:
-                    self._send_json(400, {"ok": False, "error": "invalid Content-Length"})
+                data, body_err = self._read_raw_body(max_bytes=config.max_upload_bytes)
+                if body_err is not None:
+                    code, msg = body_err
+                    self._send_json(code, {"ok": False, "error": msg})
                     return
-                if length <= 0:
-                    self._send_json(400, {"ok": False, "error": "empty body"})
-                    return
-                if length > config.max_upload_bytes:
-                    self._send_json(413, {"ok": False, "error": "payload exceeds max upload size"})
-                    return
-
-                data = self.rfile.read(length)
+                assert data is not None
                 fname = self.headers.get("X-Filename", "upload.db")
                 ext = ".zip" if fname.lower().endswith(".zip") else ".db"
                 tmp_path = config.inbox_dir / f".upload_{int(time.time() * 1000)}{ext}.tmp"
@@ -255,16 +230,12 @@ def make_handler(config: Config, store: HealthRawStore, pipeline: IngestPipeline
                 return
 
             if parsed.path == "/v1/band-action":
-                raw_len = int(self.headers.get("Content-Length") or "0")
-                if raw_len <= 0 or raw_len > 16384:
-                    self._send_json(400, {"ok": False, "error": "invalid body size"})
+                req_body, body_err = self._read_json_body(max_bytes=16384)
+                if body_err is not None:
+                    code, msg = body_err
+                    self._send_json(code if code == 413 else 400, {"ok": False, "error": msg})
                     return
-                try:
-                    req_body = json.loads(self.rfile.read(raw_len).decode("utf-8"))
-                except json.JSONDecodeError:
-                    self._send_json(400, {"ok": False, "error": "invalid json"})
-                    return
-                action = req_body.get("action")
+                action = req_body.get("action") if isinstance(req_body, dict) else None
                 if action == "log_dose":
                     med = str(req_body.get("medication") or "").strip()
                     if not med:
@@ -287,7 +258,7 @@ def make_handler(config: Config, store: HealthRawStore, pipeline: IngestPipeline
 
 
 def run_server(config: Config, store: HealthRawStore) -> None:
-    if not _is_loopback(config.listen_host) and not config.ingest_token:
+    if not is_loopback_host(config.listen_host) and not config.ingest_token:
         raise RuntimeError(
             "Refusing to bind outside loopback without MIBAND_INGEST_TOKEN (fail-closed)"
         )
