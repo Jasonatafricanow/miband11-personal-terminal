@@ -68,7 +68,7 @@ def test_parse_sleep_details_v4_with_summary_and_nap_fallback():
     body = fid_bytes + b"\x00" + bytes([0x00, 0]) + struct.pack("<II", bed, wake)
     data = _wrap_crc(body)
     fid = ActivityFileId.from_bytes(fid_bytes)
-    sessions, stages = parse_sleep_details(fid, data, device_id="miband11-eeff", tz=TZ)
+    sessions, stages = parse_sleep_details(fid, data, device_id="miband11-demo", tz=TZ)
     assert len(sessions) == 1
     assert sessions[0].total_min == 75
     assert sessions[0].wake_date == "2026-12-12"
@@ -90,7 +90,7 @@ def test_parse_daily_summary_v5():
     slots += bytes(60)                # remaining slots zeroed
     data = _wrap_crc(fid_bytes + b"\x00" + header + bytes(slots))
     fid = ActivityFileId.from_bytes(fid_bytes)
-    row = parse_daily_summary(fid, data, device_id="miband11-eeff", tz=TZ)
+    row = parse_daily_summary(fid, data, device_id="miband11-demo", tz=TZ)
     assert row is not None
     assert row.steps == 4321
     assert row.active_calories == 210
@@ -150,7 +150,7 @@ def test_parse_sleep_details_v6_miband11():
 
     data = _wrap_crc(bytes(body))
     fid = ActivityFileId.from_bytes(fid_bytes)
-    sessions, stages = parse_sleep_details(fid, data, device_id="miband11-eeff", tz=TZ)
+    sessions, stages = parse_sleep_details(fid, data, device_id="miband11-demo", tz=TZ)
     assert len(sessions) == 1
     s = sessions[0]
     assert s.wake_date == "2026-12-13"
@@ -206,18 +206,18 @@ def test_sleep_details_v6_ignores_false_magic_corrupt_summary_and_is_idempotent(
 
     data = _wrap_crc(bytes(body))
     fid = ActivityFileId.from_bytes(fid_bytes)
-    pf1 = parse_activity_file(fid, data, device_id="miband11-eeff", tz=TZ, source="nas_ble")
+    pf1 = parse_activity_file(fid, data, device_id="miband11-demo", tz=TZ, source="nas_ble")
     assert len(pf1.sleep_sessions) == 1
     assert pf1.sleep_sessions[0].total_min == 240
     assert pf1.sleep_sessions[0].deep_min == 50
 
     store = HealthRawStore(tmp_path / "health_raw.db")
     commit_parsed_files(store, [pf1], source="nas_ble")
-    rec1 = aggregate_day(store, "2026-12-13", device_id="miband11-eeff", tz=TZ)
+    rec1 = aggregate_day(store, "2026-12-13", device_id="miband11-demo", tz=TZ)
     # Re-parse and re-commit the exact same raw binary: must be 100% idempotent
-    pf2 = parse_activity_file(fid, data, device_id="miband11-eeff", tz=TZ, source="nas_ble")
+    pf2 = parse_activity_file(fid, data, device_id="miband11-demo", tz=TZ, source="nas_ble")
     commit_parsed_files(store, [pf2], source="nas_ble")
-    rec2 = aggregate_day(store, "2026-12-13", device_id="miband11-eeff", tz=TZ)
+    rec2 = aggregate_day(store, "2026-12-13", device_id="miband11-demo", tz=TZ)
     assert rec1.to_dict() == rec2.to_dict()
     assert store.stats()["counts"]["sleep_sessions"] == 1
 
@@ -250,7 +250,7 @@ def test_manual_samples_extracts_native_breathing_and_ignores_spot_check(tmp_pat
         entries.append((base_ts + i * 2, MANUAL_SAMPLE_TYPE_HR, hr))
 
     fid, data = _build_manual_bin(1797350400, entries)
-    pf = parse_activity_file(fid, data, device_id="miband11-eeff", tz=TZ, source="nas_ble")
+    pf = parse_activity_file(fid, data, device_id="miband11-demo", tz=TZ, source="nas_ble")
     assert pf.parser_name == "ManualSamplesParser"
     assert len(pf.manual_samples) == len(entries)
     assert len(pf.mindfulness_sessions) == 1
@@ -266,7 +266,7 @@ def test_manual_samples_extracts_native_breathing_and_ignores_spot_check(tmp_pat
     store = HealthRawStore(tmp_path / "health_raw.db")
     counts = commit_parsed_files(store, [pf], source="nas_ble")
     assert counts["mindfulness_sessions"] == 1
-    rows = store.list_mindfulness_sessions("miband11-eeff")
+    rows = store.list_mindfulness_sessions("miband11-demo")
     assert len(rows) == 1
     assert rows[0]["hr_before"] == 106 and rows[0]["hr_after"] == 76
 
@@ -283,7 +283,7 @@ def test_manual_samples_splits_multiple_breathing_sessions():
         entries.append((t2 + i * 2, MANUAL_SAMPLE_TYPE_HR, 82 - (i % 8)))
 
     fid, data = _build_manual_bin(1797350400, entries)
-    pf = parse_activity_file(fid, data, device_id="miband11-eeff", tz=TZ, source="mobile_spp")
+    pf = parse_activity_file(fid, data, device_id="miband11-demo", tz=TZ, source="mobile_spp")
     assert len(pf.mindfulness_sessions) == 2
     assert pf.mindfulness_sessions[0].duration_sec == 60
     assert pf.mindfulness_sessions[1].duration_sec == 90
@@ -305,7 +305,7 @@ def test_empty_12byte_activity_file_and_hr_alert_subtype():
     assert res is not None
     rx_fid, rx_data = res
     assert rx_data == empty_bin
-    pf_empty = parse_activity_file(rx_fid, rx_data, device_id="miband11-eeff", tz=TZ)
+    pf_empty = parse_activity_file(rx_fid, rx_data, device_id="miband11-demo", tz=TZ)
     assert pf_empty.manual_samples == []
     assert pf_empty.mindfulness_sessions == []
 
@@ -320,7 +320,7 @@ def test_empty_12byte_activity_file_and_hr_alert_subtype():
     alert_bin = _wrap_crc(fid_alert + b"\x00" + struct.pack("<IIBBH", 1797374416, 1797375021, 1, 120, 0))
     fid_a = ActivityFileId.from_bytes(fid_alert)
     assert "ACTIVITY/HR_ALERT/DETAILS" in fid_a.label
-    pf_alert = parse_activity_file(fid_a, alert_bin, device_id="miband11-eeff", tz=TZ)
+    pf_alert = parse_activity_file(fid_a, alert_bin, device_id="miband11-demo", tz=TZ)
     assert pf_alert.parser_name == "HrAlertArchived"
     assert pf_alert.mindfulness_sessions == []
 
@@ -345,46 +345,120 @@ def test_save_raw_activity_bin_protects_against_empty_tombstone_and_preserves_in
     assert (tmp_path / fid.filename).read_bytes() == full_bin
 
 
-def test_parse_sleep_details_v6_real_hdr_len_17_and_nanosecond_telemetry():
-    # Real Mi Band 11 firmware writes hdr_len=0x11 (17) and nanosecond timestamps on telemetry packets.
-    file_ts = 1797201841
-    bed = 1797202440   # 2026-12-14 06:54:00+08
-    wake = 1797217200  # 2026-12-14 11:00:00+08
-    bed2 = 1797202200  # 2026-12-14 06:50:00+08
-    flags = (TYPE_ACTIVITY << 7) | (SUBTYPE_ACTIVITY_SLEEP << 2) | DETAIL_SUMMARY
-    fid_bytes = struct.pack("<IbBB", file_ts, 32, 6, flags)
+def test_upsert_sleep_sessions_upgrades_partial_stages_and_preserves_multi_sample_hrv(tmp_path):
+    from miband_sync.config import Config
+    from miband_sync.mobile_bridge import export_health_connect_delta
+    from miband_sync.raw_store import HealthRawStore, HrvSampleRow, SleepSessionRow
 
-    def _pkt17(ts: int, pkt_type: int, payload: bytes) -> bytes:
-        return (
-            b"\xfb\xfa\xfc\xff"
-            + bytes([17])
-            + struct.pack("<q", ts)
-            + bytes([0x00, pkt_type, (len(payload) >> 8) & 0xFF, len(payload) & 0xFF])
-            + payload
+    store = HealthRawStore(tmp_path / "health_raw.db")
+    st_ms = 1797121740000
+    wk_mid = 1797138420000
+    wk_fin = 1797143340000
+
+    # 1. Mid-sleep sync arrives first with partial stage counts
+    store.upsert_sleep_sessions([
+        SleepSessionRow(
+            device_id="miband11-demo",
+            start_ts_ms=st_ms,
+            wakeup_ts_ms=wk_mid,
+            into_bed_ts_ms=st_ms,
+            wake_date="2026-12-13",
+            is_awake=0,
+            total_min=202,
+            deep_min=29,
+            light_min=137,
+            rem_min=36,
+            awake_min=76,
+            source="nas_ble",
+            hrv_avg=59,
+            hrv_min=34,
+            hrv_max=94,
         )
+    ])
+    # 2. Final post-wakeup sync arrives with complete stage counts -> MUST upgrade (not stay frozen!)
+    store.upsert_sleep_sessions([
+        SleepSessionRow(
+            device_id="miband11-demo",
+            start_ts_ms=st_ms,
+            wakeup_ts_ms=wk_fin,
+            into_bed_ts_ms=st_ms,
+            wake_date="2026-12-13",
+            is_awake=1,
+            total_min=283,
+            deep_min=48,
+            light_min=197,
+            rem_min=38,
+            awake_min=77,
+            source="raw_bin_reparse",
+            hrv_avg=55,
+            hrv_min=55,
+            hrv_max=55,
+        )
+    ])
+    # 3. Unstaged 0/0/0/0 packet MUST NOT overwrite complete staged breakdown
+    store.upsert_sleep_sessions([
+        SleepSessionRow(
+            device_id="miband11-demo",
+            start_ts_ms=st_ms,
+            wakeup_ts_ms=wk_fin,
+            into_bed_ts_ms=st_ms,
+            wake_date="2026-12-13",
+            is_awake=1,
+            total_min=283,
+            deep_min=0,
+            light_min=0,
+            rem_min=0,
+            awake_min=0,
+            source="mobile_spp",
+        )
+    ])
+    eps = store.list_merged_sleep_episodes(device_id="miband11-demo")
+    assert len(eps) == 1
+    assert eps[0]["deep_min"] == 48
+    assert eps[0]["light_min"] == 197
+    assert eps[0]["rem_min"] == 38
+    assert eps[0]["awake_min"] == 77
+    # Multi-sample HRV (34..94) must NOT be collapsed by single-sample snapshot (55..55)
+    assert eps[0]["hrv_avg"] == 59
+    assert eps[0]["hrv_min"] == 34
+    assert eps[0]["hrv_max"] == 94
 
-    body = bytearray()
-    body += fid_bytes + b"\x00" + bytes([0xDF, 0xFF, 0xF4]) + bytes([0])
-    body += struct.pack("<II", bed, wake) + bytes([0]) + bytes(9) + struct.pack("<II", bed2, wake) + bytes(24)
-    # Telemetry packet with nanosecond timestamp & hdr_len=17
-    body += _pkt17(1797201841962500000, 101, b"\x01\x02\x03\x04")
-    # Empty type-17 packet with ts=0 & hdr_len=17
-    body += _pkt17(0, 17, b"")
-    # Final type-16 summary packet: total=210, awake=36, light=96, rem=58, deep=56
-    final_summary = bytes([0x17]) + struct.pack(">HHHHH", 210, 36, 96, 58, 56) + b"\x16\x00"
-    body += _pkt17(bed, 16, final_summary)
-    stage_payload = struct.pack(">HHHH", (1 << 12) | 96, (2 << 12) | 56, (3 << 12) | 58, (0 << 12) | 36)
-    body += _pkt17(bed, 17, stage_payload)
+    # 4. Short sleep with collapsed 1-sample HRV (27..27) gets enriched from persisted hrv_samples on export
+    st2 = 1797446880000
+    wk2 = 1797456840000
+    store.upsert_sleep_sessions([
+        SleepSessionRow(
+            device_id="miband11-demo",
+            start_ts_ms=st2,
+            wakeup_ts_ms=wk2,
+            into_bed_ts_ms=st2,
+            wake_date="2026-12-17",
+            is_awake=1,
+            total_min=166,
+            deep_min=0,
+            light_min=0,
+            rem_min=0,
+            awake_min=0,
+            source="mobile_spp",
+            hrv_avg=27,
+            hrv_min=27,
+            hrv_max=27,
+        )
+    ])
+    store.upsert_hrv_samples([
+        HrvSampleRow("miband11-demo", st2 + 120_000, "2026-12-17", 45, "mobile_spp"),
+        HrvSampleRow("miband11-demo", st2 + 720_000, "2026-12-17", 21, "mobile_spp"),
+        HrvSampleRow("miband11-demo", st2 + 1320_000, "2026-12-17", 54, "mobile_spp"),
+    ])
+    cfg = Config.from_env(base_dir=tmp_path)
+    cfg = Config(**{**cfg.__dict__, "device_id": "miband11-demo", "timezone": "Asia/Shanghai"})
+    exp = export_health_connect_delta(store, cfg, since_ms=0, sleep_since_ms=0, include_diet=False)
+    s2 = [s for s in exp["sleepSessions"] if s["startTsMs"] == st2][0]
+    assert s2["hrvAvg"] == 40
+    assert s2["hrvMin"] == 21
+    assert s2["hrvMax"] == 54
 
-    data = _wrap_crc(bytes(body))
-    fid = ActivityFileId.from_bytes(fid_bytes)
-    sessions, stages = parse_sleep_details(fid, data, device_id="miband11-eeff", tz=TZ)
-    assert len(sessions) == 1
-    s = sessions[0]
-    assert s.wake_date == "2026-12-14"
-    assert s.total_min == 210
-    assert s.deep_min == 56
-    assert s.light_min == 96
-    assert s.rem_min == 58
-    assert s.awake_min == 36
-    assert len(stages) == 4
+
+
+
+

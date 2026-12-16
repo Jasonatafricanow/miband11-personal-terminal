@@ -434,6 +434,11 @@ def parse_sleep_details_with_hrv(
                 start_ms = bed_time * 1000
                 wake_ms = wakeup_time * 1000 if wakeup_time > 0 else None
                 anchor_ms = wake_ms or start_ms
+                eff_sleep_dur = sleep_dur
+                if (deep_dur + light_dur + rem_dur) == 0 and wake_ms and wake_ms > start_ms:
+                    span_min = int(round((wake_ms - start_ms) / 60_000.0))
+                    if 0 < span_min <= 1440:
+                        eff_sleep_dur = max(sleep_dur, span_min)
                 if start_ms > 0:
                     cand = SleepSessionRow(
                         device_id=device_id,
@@ -442,7 +447,7 @@ def parse_sleep_details_with_hrv(
                         into_bed_ts_ms=into_bed_ts_ms,
                         wake_date=_local_date_str(anchor_ms, tz),
                         is_awake=1 if is_awake == 1 else 0,
-                        total_min=sleep_dur,
+                        total_min=eff_sleep_dur,
                         deep_min=deep_dur,
                         light_min=light_dur,
                         rem_min=rem_dur,
