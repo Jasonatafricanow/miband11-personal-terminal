@@ -1,13 +1,23 @@
-# Mi Band 11 Personal Terminal（小米手环 11 去云端个人终端）
+# Wearable Physiological Telemetry & Out-of-Hospital Digital Twin Pipeline (`miband11-personal-terminal`)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
 [![Version](https://img.shields.io/badge/version-v2.0.0%20(Phone%20Bridge%20Live)-0284c7.svg)](DEV_LOG.md)
 [![Device](https://img.shields.io/badge/device-Mi%20Band%2011%20(4.100.161)-334155.svg)](#验证矩阵单测覆盖-vs-实机验证边界)
 [![Tests](https://img.shields.io/badge/pytest-80%20passed-059669.svg)](#验证矩阵单测覆盖-vs-实机验证边界)
 
-> 彻底摆脱官方「小米运动健康（Mi Fitness）」与第三方 Gadgetbridge 依赖，把 **Xiaomi Smart Band 11（`miwear.watch.q66cn` / 固件 `4.100.161`）** 改造成由**手机无头 SPPv2 桥 + 家庭 NAS 单一业务真相源**协同驱动的 **去云端个人健康、运动、任务与专注护航腕上终端**。
+> **中文简介：** 基于小米手环与边缘 NAS 的**穿戴式体征遥测与院外健康数字孪生管线**——打通 BLE/二进制协议采集、28 天 EWMA 生理负荷建模与 MCP 长期记忆工作台。
 >
-> **当前状态（`v2.0.0` · Stage 2B 手机蓝牙接管上线）**：手机端纯 Kotlin 无头 SPPv2 蓝牙桥已在 Android 15（OriginOS 5）实机稳定接管手环（**Gadgetbridge 已正式退役**），支持全天脱离家门不断联、通知转发、免电脑 RPK/表盘无线 OTA、按需 Connected-GPS 运动轨迹回推、Google Health Connect `schemaVersion: 2`（含睡眠 HRV RMSSD）双写及 7 源全天行为时间轴。
+> **English Tagline:** Edge-native **wearable physiological telemetry & out-of-hospital health digital twin pipeline**—bridging BLE/binary protocol ingestion, 28-day EWMA physiological load modeling, and MCP long-term memory workflows.
+
+## Core Architecture & Capabilities
+
+- **Wearable Protocol & OS Boundary Engineering (穿戴协议解析与底层边界验证):** Verified Xiaomi V2 `SPORTS` binary parsing (`WorkoutSummaryParser`, `WorkoutDetailsParser`, `WorkoutGpsParser`) via Gadgetbridge and mapped Vela `.rpk` background sensor whitelist constraints on Mi Band 11 (`M2616B1`), pairing native BLE Heart Rate Broadcast (`0x180D/0x2A37`) with an offline ESP32-C3 10Hz GNSS pod architecture for high-frequency outdoor telemetry.
+- **Edge Telemetry Daemon & Physiological Load Modeling (边缘遥测守护进程与生理负荷建模):** Deployed `miband-ble-daemon`, SQLite storage (`football.db` / `health_raw.db`), `.gpx` inbox watcher, and a 28-day EWMA physiological readiness & 5-dimension trend engine on NAS (`:8788`), verified by 35/35 passing `pytest` suites.
+- **Out-of-Hospital Digital Twin & MCP Integration (院外数字孪生与 MCP 长期记忆联动):** Feeds structured physiological snapshots and recovery trends into `Nutrition-Tracker-MCP`, `Statebar-mcp`, and `MR-Mem v0.4.4` (`:8882`) / `Mind-Runtime v0.3.3` (`:8881`) for member-isolated family health tracking and zero-leak proactive health reminders.
+
+---
+
+> **当前版本状态（`v2.0.0` · Stage 2B 手机蓝牙接管上线）**：彻底摆脱官方「小米运动健康（Mi Fitness）」与第三方 Gadgetbridge 依赖，手机端纯 Kotlin 无头 SPPv2 蓝牙桥已在 Android 实机稳定接管 **Xiaomi Smart Band 11（`miwear.watch.q66cn` / 固件 `4.100.161`）**，支持全天脱离家门不断联、通知转发、免电脑 RPK/表盘无线 OTA、按需 Connected-GPS 运动轨迹回推、Google Health Connect `schemaVersion: 2`（含睡眠 HRV RMSSD）双写及 7 源全天行为时间轴。
 
 ---
 
