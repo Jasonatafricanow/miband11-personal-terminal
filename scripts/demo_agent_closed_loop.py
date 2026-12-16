@@ -6,14 +6,10 @@ in-process TrueSpan v4.1.1 (MR-Mem) + Statebar-MCP HTTP servers and invoking the
 JSON-RPC 2.0 `MiBandMcpServer` across the full lifecycle:
 
   1. Seed 14 days of baseline wearable data + 1 acute physiological dip day in SQLite
-  2. MCP `miband.sync_health_memory` -> ingest telemetry digests into MR-Mem & Statebar
-  3. MCP `miband.detect_physiological_anomalies` -> EWMA baseline delta & evidence citations
-  4. MCP `miband.recall_health_memory` -> retrieve longitudinal habits from MR-Mem (isolated scope)
-  5. Guardrail Check #1 (SLEEP state) -> proves sleep_guard blocks wrist vibration
-  6. Guardrail Check #2 (AWAKE_SEDENTARY at desk) -> dispatches wrist `desk_alert` to mobile outbox
-     AND writes the intervention receipt back into MR-Mem
-  7. Guardrail Check #3 (re-run 2 min later) -> proves cooldown_guard prevents alert fatigue
-  8. Re-query MR-Mem -> verifies the intervention receipt is now searchable in long-term memory
+  2. MCP `miband.memory` (sync / propose / approve) -> verify admission gate & owner certification
+  3. MCP `miband.query` (view=anomalies) -> EWMA baseline delta & evidence citations
+  4. MCP `miband.intervene` (SLEEP / AWAKE / Cooldown) -> 6-layer safety guardrails & wrist dispatch
+  5. MCP `miband.memory` (action=recall) -> verifies the intervention receipt is searchable in MR-Mem
 
 Usage:
   python scripts/demo_agent_closed_loop.py
@@ -411,20 +407,20 @@ def run_demo() -> dict[str, Any]:
             init = rpc(1, "initialize")
             tools = rpc(2, "tools/list")["tools"]
             # Governance Gate #1: Direct uncertified raw sync to MR-Mem is blocked by default!
-            sync_res = rpc(3, "tools/call", {"name": "miband.sync_health_memory", "arguments": {"target": "all"}})["structuredContent"]
+            sync_res = rpc(3, "tools/call", {"name": "miband.memory", "arguments": {"action": "sync", "target": "all"}})["structuredContent"]
             # Governance Gate #2: Algorithm stages a Daily Action Record (DRAFT) -> owner approves with token -> commits -> rollback/amend
-            draft_res = rpc(31, "tools/call", {"name": "miband.propose_daily_action_record", "arguments": {"date": dip_day}})["structuredContent"]
+            draft_res = rpc(31, "tools/call", {"name": "miband.memory", "arguments": {"action": "propose", "date": dip_day}})["structuredContent"]
             pid = draft_res["proposal"]["proposalId"]
             unauth_approve = rpc(
                 32,
                 "tools/call",
-                {"name": "miband.manage_memory_proposal", "arguments": {"action": "approve", "proposal_id": pid, "actor": "agent"}},
+                {"name": "miband.memory", "arguments": {"action": "approve", "proposal_id": pid, "actor": "agent"}},
             )["structuredContent"]
             certified_res = rpc(
                 33,
                 "tools/call",
                 {
-                    "name": "miband.manage_memory_proposal",
+                    "name": "miband.memory",
                     "arguments": {
                         "action": "approve",
                         "proposal_id": pid,
@@ -438,7 +434,7 @@ def run_demo() -> dict[str, Any]:
             detect_res = rpc(
                 4,
                 "tools/call",
-                {"name": "miband.detect_physiological_anomalies", "arguments": {"date": dip_day}},
+                {"name": "miband.query", "arguments": {"view": "anomalies", "date": dip_day}},
             )["structuredContent"]
 
             # Pass 1: Guardrail verification while sleeping
@@ -446,7 +442,7 @@ def run_demo() -> dict[str, Any]:
                 5,
                 "tools/call",
                 {
-                    "name": "miband.run_proactive_intervention",
+                    "name": "miband.intervene",
                     "arguments": {
                         "date": dip_day,
                         "dry_run": False,
@@ -463,7 +459,7 @@ def run_demo() -> dict[str, Any]:
                 6,
                 "tools/call",
                 {
-                    "name": "miband.run_proactive_intervention",
+                    "name": "miband.intervene",
                     "arguments": {
                         "date": dip_day,
                         "dry_run": False,
@@ -483,7 +479,7 @@ def run_demo() -> dict[str, Any]:
                 7,
                 "tools/call",
                 {
-                    "name": "miband.run_proactive_intervention",
+                    "name": "miband.intervene",
                     "arguments": {
                         "date": dip_day,
                         "dry_run": False,
@@ -500,7 +496,7 @@ def run_demo() -> dict[str, Any]:
             recall_after = rpc(
                 8,
                 "tools/call",
-                {"name": "miband.recall_health_memory", "arguments": {"query": "主动健康干预回执"}},
+                {"name": "miband.memory", "arguments": {"action": "recall", "query": "主动健康干预回执"}},
             )["structuredContent"]
 
             return {
