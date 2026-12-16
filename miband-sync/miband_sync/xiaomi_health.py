@@ -24,6 +24,9 @@ from .raw_store import (
     ActivityMinuteRow,
     DailySummaryRow,
     HealthRawStore,
+    HrvSampleRow,
+    ManualSampleRow,
+    MindfulnessSessionRow,
     SleepSessionRow,
     SleepStageRow,
 )
@@ -170,6 +173,9 @@ class ParsedActivityFile:
     sleep_stages: list[SleepStageRow] = field(default_factory=list)
     daily_summaries: list[DailySummaryRow] = field(default_factory=list)
     activity_minutes: list[ActivityMinuteRow] = field(default_factory=list)
+    hrv_samples: list[HrvSampleRow] = field(default_factory=list)
+    manual_samples: list[ManualSampleRow] = field(default_factory=list)
+    mindfulness_sessions: list[MindfulnessSessionRow] = field(default_factory=list)
     raw_len: int = 0
 
 
@@ -177,15 +183,101 @@ def _local_date_str(ts_ms: int, tz: ZoneInfo) -> str:
     return datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).astimezone(tz).strftime("%Y-%m-%d")
 
 
-def parse_sleep_details(
+def _extract_v6_sleep_hrv(
+    data: bytes,
+    end_limit: int,
+    *,
+    device_id: str,
+    tz: ZoneInfo,
+    source: str,
+    bed_time: int,
+    wakeup_time: int,
+) -> tuple[list[HrvSampleRow], int | None, int | None, int | None]:
+    """Extract native 10-min Sleep HRV (RMSSD, ms) & summary stats from Mi Band 11 SleepDetails v6.
+
+    Verified binary layout of `00_08_01_v6.bin`:
+    - Offset 38..62 (24B v6 extra header):
+        u16[0]  = nightly HRV avg (ms, 0 on naps)
+        u16[2]  = nightly HRV median (ms)
+        u16[3]  = P10 lower bound (ms)
+        u16[4]  = P90 upper bound (ms)
+        u32@50  = last in-sleep HRV sample timestamp (sec)
+        u16@54  = nightly HRV max (ms)
+        u16@56  = nightly HRV min (ms)
+    - Offset 62: inline0 (1-min HR u8[]), header `<HHI` (unit=60, count, ts0) + `count` bytes.
+    - Immediately after inline0, before first `fb fa fc ff` magic:
+        inline1 (10-min HRV u16[]), header `<HHI` (unit=600, count, ts0) + `count * 2` bytes.
+    """
+    hrv_avg: int | None = None
+    hrv_min: int | None = None
+    hrv_max: int | None = None
+    samples: list[HrvSampleRow] = []
+
+    if end_limit < 70:
+        return samples, hrv_avg, hrv_min, hrv_max
+
+    hdr_avg = struct.unpack_from("<H", data, 38)[0]
+    hdr_max, hdr_min = struct.unpack_from("<HH", data, 54)
+    if 1 <= hdr_avg <= 250:
+        hrv_avg = int(hdr_avg)
+    if 1 <= hdr_min <= 250:
+        hrv_min = int(hdr_min)
+    if 1 <= hdr_max <= 250:
+        hrv_max = int(hdr_max)
+
+    magic_off = data.find(b"\xfb\xfa\xfc\xff", 62, end_limit)
+    inline_end = magic_off if magic_off != -1 else end_limit
+
+    pos = 62
+    if pos + 8 <= inline_end:
+        u0, c0, t0 = struct.unpack_from("<HHI", data, pos)
+        if u0 in (60, 1, 10, 30, 300) and c0 <= 2000 and pos + 8 + c0 <= inline_end:
+            pos += 8 + c0
+            if pos + 8 <= inline_end:
+                u1, c1, t1 = struct.unpack_from("<HHI", data, pos)
+                if (
+                    u1 in (600, 300, 60)
+                    and 0 < c1 <= 500
+                    and 1_500_000_000 <= t1 <= 4_102_444_800
+                    and pos + 8 + c1 * 2 <= inline_end
+                ):
+                    raw_vals = struct.unpack_from(f"<{c1}H", data, pos + 8)
+                    in_sleep_vals: list[int] = []
+                    for i, val in enumerate(raw_vals):
+                        if 1 <= val <= 250:
+                            ts_sec = t1 + i * u1
+                            ts_ms = ts_sec * 1000
+                            samples.append(
+                                HrvSampleRow(
+                                    device_id=device_id,
+                                    ts_ms=ts_ms,
+                                    local_date=_local_date_str(ts_ms, tz),
+                                    hrv_ms=int(val),
+                                    source=source,
+                                    metric="rmssd",
+                                )
+                            )
+                            if bed_time <= 0 or wakeup_time <= 0 or (bed_time <= ts_sec <= wakeup_time):
+                                in_sleep_vals.append(int(val))
+                    if in_sleep_vals:
+                        if hrv_avg is None:
+                            hrv_avg = int(round(sum(in_sleep_vals) / len(in_sleep_vals)))
+                        if hrv_min is None:
+                            hrv_min = min(in_sleep_vals)
+                        if hrv_max is None:
+                            hrv_max = max(in_sleep_vals)
+    return samples, hrv_avg, hrv_min, hrv_max
+
+
+def parse_sleep_details_with_hrv(
     file_id: ActivityFileId,
     data: bytes,
     *,
     device_id: str,
     tz: ZoneInfo,
     source: str = "nas_ble",
-) -> tuple[list[SleepSessionRow], list[SleepStageRow]]:
-    """Port of SleepDetailsParser.java (versions 1..6, incl. Mi Band 11 v6). Captures main sleep & daytime naps."""
+) -> tuple[list[SleepSessionRow], list[SleepStageRow], list[HrvSampleRow]]:
+    """Port of SleepDetailsParser.java (v1..v6, incl. Mi Band 11 v6 Sleep HRV RMSSD)."""
     version = file_id.version
     if version in (1, 2, 3, 4):
         header_size = 1
@@ -195,12 +287,12 @@ def parse_sleep_details(
         header_size = 3
     else:
         logger.warning("Unsupported SleepDetails version %d for %s", version, file_id.label)
-        return [], []
+        return [], [], []
 
     end_limit = len(data) - 4  # strip CRC-32
     pos = 8  # 7B fileId + 1B padding
     if pos + header_size + 9 > end_limit:
-        return [], []
+        return [], [], []
 
     header = data[pos : pos + header_size]
     pos += header_size
@@ -227,6 +319,21 @@ def parse_sleep_details(
         if bed_time_2 > 0:
             into_bed_ts_ms = bed_time_2 * 1000
         header_idx += 5
+
+    hrv_samples: list[HrvSampleRow] = []
+    hrv_avg: int | None = None
+    hrv_min: int | None = None
+    hrv_max: int | None = None
+    if version == 6:
+        hrv_samples, hrv_avg, hrv_min, hrv_max = _extract_v6_sleep_hrv(
+            data,
+            end_limit,
+            device_id=device_id,
+            tz=tz,
+            source=source,
+            bed_time=bed_time,
+            wakeup_time=wakeup_time,
+        )
 
     # For v1..v5 skip inline HR/SpO2/snore arrays; v6 adds 24B extra header metadata before
     # inline arrays, so let the fb_fa_fc_ff packet scanner below jump cleanly past them.
@@ -278,16 +385,8 @@ def parse_sleep_details(
             data_len = (data[hdr_pos + 11] << 8) | data[hdr_pos + 12]
             payload_pos = hdr_pos + 13
 
-            # Reject false magic matches inside inline HR/SpO2 arrays.
-            # Real Mi Band 11 SleepDetails v6 packets carry hdr_len=17 (4B magic + 13B header),
-            # while legacy/synthetic packets use hdr_len=4..16; telemetry packets use nanosecond
-            # timestamps (~1e18) and empty type-17 packets may carry ts=0.
-            ts_ok = (
-                (1_000_000_000 <= ts_val <= 4_102_444_800)
-                or (1_000_000_000_000_000_000 <= ts_val <= 4_102_444_800_000_000_000)
-                or (ts_val == 0 and data_len == 0)
-            )
-            if hdr_len > 32 or not ts_ok or payload_pos + data_len > end_limit:
+            # Reject false magic matches inside inline HR/SpO2 arrays
+            if hdr_len > 16 or ts_val < 1_000_000_000 or ts_val > 4_102_444_800 or payload_pos + data_len > end_limit:
                 pos = m_idx + 4
                 continue
 
@@ -329,6 +428,9 @@ def parse_sleep_details(
                         rem_min=rem_dur,
                         awake_min=wake_dur,
                         source=source,
+                        hrv_avg=hrv_avg,
+                        hrv_min=hrv_min,
+                        hrv_max=hrv_max,
                     )
                     prev = summaries_by_start.get(start_ms)
                     cand_staged = 1 if (deep_dur + light_dur + rem_dur) > 0 else 0
@@ -340,7 +442,7 @@ def parse_sleep_details(
                     # Prefer staged summaries over unstaged/zero-stage packets, then larger duration
                     if prev is None or (cand_staged, sleep_dur) >= (prev_staged, prev.total_min or 0):
                         summaries_by_start[start_ms] = cand
-            elif pkt_type == 17 and len(pkt_data) >= 2 and 1_000_000_000 <= ts_val <= 4_102_444_800:
+            elif pkt_type == 17 and len(pkt_data) >= 2:
                 # Sleep stages (BIG ENDIAN uint16 pairs); keep latest non-empty stage packet
                 parsed_stages: list[SleepStageRow] = []
                 cur_ms = ts_val * 1000
@@ -388,10 +490,61 @@ def parse_sleep_details(
                 rem_min=None,
                 awake_min=None,
                 source=source,
+                hrv_avg=hrv_avg,
+                hrv_min=hrv_min,
+                hrv_max=hrv_max,
             )
         )
 
+    return summaries, stages, hrv_samples
+
+
+def parse_sleep_details(
+    file_id: ActivityFileId,
+    data: bytes,
+    *,
+    device_id: str,
+    tz: ZoneInfo,
+    source: str = "nas_ble",
+) -> tuple[list[SleepSessionRow], list[SleepStageRow]]:
+    """Backward-compatible wrapper returning `(summaries, stages)` without HRV list."""
+    summaries, stages, _hrv = parse_sleep_details_with_hrv(
+        file_id, data, device_id=device_id, tz=tz, source=source
+    )
     return summaries, stages
+
+
+def parse_manual_samples(
+    file_id: ActivityFileId,
+    data: bytes,
+    *,
+    device_id: str,
+    source: str = "nas_ble",
+) -> list[ManualSampleRow]:
+    """Port of ManualSamplesParser (`00_06_00_v2`): 6-byte entries `(u32 ts_sec, u8 type, u8 value)`.
+
+    Verified on Mi Band 11:
+    - 0x11 (17): Manual Heart Rate (bpm)
+    - 0x12 (18): Manual SpO2 (%)
+    - 0x13 (19): Manual Stress (1..100)
+    """
+    end_limit = len(data) - 4
+    pos = 8
+    rows: list[ManualSampleRow] = []
+    while pos + 6 <= end_limit:
+        ts_sec, sample_type, value = struct.unpack_from("<IBB", data, pos)
+        pos += 6
+        if 1_500_000_000 <= ts_sec <= 4_102_444_800:
+            rows.append(
+                ManualSampleRow(
+                    device_id=device_id,
+                    ts_ms=ts_sec * 1000,
+                    sample_type=int(sample_type),
+                    value=int(value),
+                    source=source,
+                )
+            )
+    return rows
 
 
 def parse_sleep_stages(
@@ -645,6 +798,8 @@ def parse_daily_details(
                 active_cal = reader.get(2, 6)
 
         if reader.next_group(8):
+            # Band 11 v4 hardware activity/sleep state enum in top 3 bits:
+            # 7=sleep/still/off-wrist, 1=awake sedentary, 2/3=active/walking, 0=transition
             raw_kind = (reader.current_val >> 5) & 0x07
 
         if reader.next_group(16):
@@ -661,6 +816,8 @@ def parse_daily_details(
                 energy = reader.get(0, 8)
 
         if reader.next_group(16):
+            # Band 11 v4 group 6: upper 6 bits = wrist micro-motion intensity (0..63),
+            # lower 10 bits = worn baseline (228 when worn, 0 when off-wrist/charging).
             g6 = reader.current_val
             raw_intensity = (g6 >> 10) & 0x3F
             is_worn = 1 if (g6 & 0x3FF) > 0 else 0
@@ -720,13 +877,18 @@ def parse_activity_file(
 
     if file_id.subtype == SUBTYPE_ACTIVITY_SLEEP:
         out.parser_name = "SleepDetailsParser"
-        out.sleep_sessions, out.sleep_stages = parse_sleep_details(
+        out.sleep_sessions, out.sleep_stages, out.hrv_samples = parse_sleep_details_with_hrv(
             file_id, data, device_id=device_id, tz=tz, source=source
         )
     elif file_id.subtype == SUBTYPE_ACTIVITY_SLEEP_STAGES and file_id.detail_type == DETAIL_DETAILS:
         out.parser_name = "SleepStagesParser"
         out.sleep_sessions, out.sleep_stages = parse_sleep_stages(
             file_id, data, device_id=device_id, tz=tz, source=source
+        )
+    elif file_id.subtype == SUBTYPE_ACTIVITY_MANUAL_SAMPLES:
+        out.parser_name = "ManualSamplesParser"
+        out.manual_samples = parse_manual_samples(
+            file_id, data, device_id=device_id, source=source
         )
     elif file_id.subtype == SUBTYPE_ACTIVITY_DAILY and file_id.detail_type == DETAIL_SUMMARY:
         out.parser_name = "DailySummaryParser"
@@ -751,6 +913,9 @@ def commit_parsed_files(
     stage_rows: list[SleepStageRow] = []
     summary_rows: list[DailySummaryRow] = []
     minute_rows: list[ActivityMinuteRow] = []
+    hrv_rows: list[HrvSampleRow] = []
+    manual_rows: list[ManualSampleRow] = []
+    mindfulness_rows: list[MindfulnessSessionRow] = []
     affected: set[str] = set()
 
     for pf in parsed_files:
@@ -758,6 +923,9 @@ def commit_parsed_files(
         stage_rows.extend(pf.sleep_stages)
         summary_rows.extend(pf.daily_summaries)
         minute_rows.extend(pf.activity_minutes)
+        hrv_rows.extend(pf.hrv_samples)
+        manual_rows.extend(pf.manual_samples)
+        mindfulness_rows.extend(pf.mindfulness_sessions)
 
     for s in sleep_rows:
         affected.add(s.wake_date)
@@ -765,11 +933,16 @@ def commit_parsed_files(
         affected.add(d.day_date)
     for m in minute_rows:
         affected.add(m.local_date)
+    for h in hrv_rows:
+        affected.add(h.local_date)
 
     c_sleep = store.upsert_sleep_sessions(sleep_rows)
     c_stage = store.upsert_sleep_stages(stage_rows)
     c_sum = store.upsert_daily_summaries(summary_rows)
     c_min = store.upsert_activity_minutes(minute_rows)
+    c_hrv = store.upsert_hrv_samples(hrv_rows)
+    c_man = store.upsert_manual_samples(manual_rows)
+    c_mind = store.upsert_mindfulness_sessions(mindfulness_rows)
 
     counts = {
         "files": len(parsed_files),
@@ -777,6 +950,9 @@ def commit_parsed_files(
         "sleep_stages": c_stage,
         "daily_summaries": c_sum,
         "activity_minutes": c_min,
+        "hrv_samples": c_hrv,
+        "manual_samples": c_man,
+        "mindfulness_sessions": c_mind,
         "affected_dates": sorted(affected),
     }
     store.record_ingest_run(
@@ -787,3 +963,34 @@ def commit_parsed_files(
         status="ok",
     )
     return counts
+
+
+def reparse_raw_bin_dir(
+    store: HealthRawStore,
+    raw_dir: Path,
+    *,
+    device_id: str,
+    tz: ZoneInfo,
+    subtypes: set[int] | None = None,
+    source: str = "raw_bin_reparse",
+) -> dict[str, Any]:
+    """Re-parse archived `.bin` files in `raw_dir` (e.g. to backfill Sleep HRV v6 & manual samples)."""
+    parsed: list[ParsedActivityFile] = []
+    if not Path(raw_dir).is_dir():
+        return {"files": 0, "hrv_samples": 0, "manual_samples": 0}
+    for p in sorted(Path(raw_dir).glob("*.bin")):
+        try:
+            data = p.read_bytes()
+            if len(data) < 13:
+                continue
+            fid = ActivityFileId.from_bytes(data[:7])
+            if not fid.is_valid:
+                continue
+            if subtypes is not None and fid.subtype not in subtypes:
+                continue
+            parsed.append(parse_activity_file(fid, data, device_id=device_id, tz=tz, source=source))
+        except Exception as exc:
+            logger.warning("Skip reparse %s: %s", p.name, exc)
+    if not parsed:
+        return {"files": 0, "hrv_samples": 0, "manual_samples": 0}
+    return commit_parsed_files(store, parsed, source=source)

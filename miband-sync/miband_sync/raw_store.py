@@ -31,6 +31,9 @@ CREATE TABLE IF NOT EXISTS sleep_sessions (
     light_min           INTEGER,
     rem_min             INTEGER,
     awake_min           INTEGER,
+    hrv_avg             INTEGER,
+    hrv_min             INTEGER,
+    hrv_max             INTEGER,
     source              TEXT NOT NULL,
     updated_at          TEXT NOT NULL,
     PRIMARY KEY (device_id, start_ts_ms)
@@ -106,6 +109,34 @@ CREATE TABLE IF NOT EXISTS manual_samples (
     PRIMARY KEY (device_id, ts_ms, sample_type)
 );
 
+CREATE TABLE IF NOT EXISTS hrv_samples (
+    device_id           TEXT NOT NULL,
+    ts_ms               INTEGER NOT NULL,
+    local_date          TEXT NOT NULL,
+    hrv_ms              INTEGER NOT NULL,
+    metric              TEXT NOT NULL DEFAULT 'rmssd',
+    source              TEXT NOT NULL,
+    updated_at          TEXT NOT NULL,
+    PRIMARY KEY (device_id, ts_ms)
+);
+CREATE INDEX IF NOT EXISTS idx_hrv_samples_date
+    ON hrv_samples (local_date, ts_ms);
+
+CREATE TABLE IF NOT EXISTS mindfulness_sessions (
+    device_id           TEXT NOT NULL,
+    start_ts_ms         INTEGER NOT NULL,
+    end_ts_ms           INTEGER NOT NULL,
+    session_type        TEXT NOT NULL DEFAULT 'breathing',
+    duration_sec        INTEGER NOT NULL,
+    hr_before           INTEGER,
+    hr_after            INTEGER,
+    source              TEXT NOT NULL,
+    updated_at          TEXT NOT NULL,
+    PRIMARY KEY (device_id, start_ts_ms)
+);
+CREATE INDEX IF NOT EXISTS idx_mindfulness_start
+    ON mindfulness_sessions (start_ts_ms);
+
 CREATE TABLE IF NOT EXISTS ingest_runs (
     id                  INTEGER PRIMARY KEY AUTOINCREMENT,
     received_at         TEXT NOT NULL,
@@ -150,6 +181,9 @@ class SleepSessionRow:
     rem_min: int | None
     awake_min: int | None
     source: str
+    hrv_avg: int | None = None
+    hrv_min: int | None = None
+    hrv_max: int | None = None
 
 
 @dataclass(frozen=True)
@@ -212,6 +246,28 @@ class ManualSampleRow:
     source: str
 
 
+@dataclass(frozen=True)
+class HrvSampleRow:
+    device_id: str
+    ts_ms: int
+    local_date: str
+    hrv_ms: int
+    source: str
+    metric: str = "rmssd"
+
+
+@dataclass(frozen=True)
+class MindfulnessSessionRow:
+    device_id: str
+    start_ts_ms: int
+    end_ts_ms: int
+    duration_sec: int
+    source: str
+    session_type: str = "breathing"
+    hr_before: int | None = None
+    hr_after: int | None = None
+
+
 class HealthRawStore:
     def __init__(self, db_path: Path | str):
         self.db_path = Path(db_path)
@@ -229,6 +285,10 @@ class HealthRawStore:
             cols = {r[1] for r in conn.execute("PRAGMA table_info(activity_minutes)").fetchall()}
             if "is_worn" not in cols:
                 conn.execute("ALTER TABLE activity_minutes ADD COLUMN is_worn INTEGER")
+            sl_cols = {r[1] for r in conn.execute("PRAGMA table_info(sleep_sessions)").fetchall()}
+            for cname in ("hrv_avg", "hrv_min", "hrv_max"):
+                if cname not in sl_cols:
+                    conn.execute(f"ALTER TABLE sleep_sessions ADD COLUMN {cname} INTEGER")
 
     def upsert_sleep_sessions(self, rows: Iterable[SleepSessionRow]) -> int:
         now = utc_now_iso()
@@ -245,6 +305,9 @@ class HealthRawStore:
                 r.light_min,
                 r.rem_min,
                 r.awake_min,
+                r.hrv_avg,
+                r.hrv_min,
+                r.hrv_max,
                 r.source,
                 now,
             )
@@ -255,8 +318,9 @@ class HealthRawStore:
         sql = """
         INSERT INTO sleep_sessions (
             device_id, start_ts_ms, wakeup_ts_ms, into_bed_ts_ms, wake_date,
-            is_awake, total_min, deep_min, light_min, rem_min, awake_min, source, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            is_awake, total_min, deep_min, light_min, rem_min, awake_min,
+            hrv_avg, hrv_min, hrv_max, source, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(device_id, start_ts_ms) DO UPDATE SET
             wakeup_ts_ms   = COALESCE(excluded.wakeup_ts_ms, sleep_sessions.wakeup_ts_ms),
             into_bed_ts_ms = COALESCE(excluded.into_bed_ts_ms, sleep_sessions.into_bed_ts_ms),
@@ -267,6 +331,9 @@ class HealthRawStore:
             light_min      = COALESCE(excluded.light_min, sleep_sessions.light_min),
             rem_min        = COALESCE(excluded.rem_min, sleep_sessions.rem_min),
             awake_min      = COALESCE(excluded.awake_min, sleep_sessions.awake_min),
+            hrv_avg        = COALESCE(excluded.hrv_avg, sleep_sessions.hrv_avg),
+            hrv_min        = COALESCE(excluded.hrv_min, sleep_sessions.hrv_min),
+            hrv_max        = COALESCE(excluded.hrv_max, sleep_sessions.hrv_max),
             source         = excluded.source,
             updated_at     = excluded.updated_at
         """
@@ -424,6 +491,126 @@ class HealthRawStore:
         with self._connect() as conn:
             conn.executemany(sql, batch)
         return len(batch)
+
+    def upsert_hrv_samples(self, rows: Iterable[HrvSampleRow]) -> int:
+        now = utc_now_iso()
+        batch = [
+            (r.device_id, r.ts_ms, r.local_date, int(r.hrv_ms), r.metric, r.source, now)
+            for r in rows
+            if 1 <= int(r.hrv_ms) <= 250
+        ]
+        if not batch:
+            return 0
+        sql = """
+        INSERT INTO hrv_samples (device_id, ts_ms, local_date, hrv_ms, metric, source, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(device_id, ts_ms) DO UPDATE SET
+            local_date = excluded.local_date,
+            hrv_ms     = excluded.hrv_ms,
+            metric     = excluded.metric,
+            source     = excluded.source,
+            updated_at = excluded.updated_at
+        """
+        with self._connect() as conn:
+            conn.executemany(sql, batch)
+        return len(batch)
+
+    def upsert_mindfulness_sessions(self, rows: Iterable[MindfulnessSessionRow]) -> int:
+        now = utc_now_iso()
+        batch = [
+            (
+                r.device_id,
+                r.start_ts_ms,
+                r.end_ts_ms,
+                r.session_type,
+                max(1, int(r.duration_sec)),
+                r.hr_before,
+                r.hr_after,
+                r.source,
+                now,
+            )
+            for r in rows
+            if r.end_ts_ms > r.start_ts_ms
+        ]
+        if not batch:
+            return 0
+        sql = """
+        INSERT INTO mindfulness_sessions (
+            device_id, start_ts_ms, end_ts_ms, session_type, duration_sec,
+            hr_before, hr_after, source, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(device_id, start_ts_ms) DO UPDATE SET
+            end_ts_ms    = MAX(mindfulness_sessions.end_ts_ms, excluded.end_ts_ms),
+            session_type = excluded.session_type,
+            duration_sec = MAX(mindfulness_sessions.duration_sec, excluded.duration_sec),
+            hr_before    = COALESCE(excluded.hr_before, mindfulness_sessions.hr_before),
+            hr_after     = COALESCE(excluded.hr_after, mindfulness_sessions.hr_after),
+            source       = excluded.source,
+            updated_at   = excluded.updated_at
+        """
+        with self._connect() as conn:
+            conn.executemany(sql, batch)
+        return len(batch)
+
+    def list_hrv_samples(
+        self,
+        device_id: str,
+        *,
+        since_ms: int = 0,
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT ts_ms, local_date, hrv_ms, metric, source
+                FROM hrv_samples
+                WHERE device_id = ? AND ts_ms > ?
+                ORDER BY ts_ms ASC
+                LIMIT ?
+                """,
+                (device_id, int(since_ms), int(limit)),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def list_mindfulness_sessions(
+        self,
+        device_id: str,
+        *,
+        since_ms: int = 0,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT start_ts_ms, end_ts_ms, session_type, duration_sec, hr_before, hr_after, source
+                FROM mindfulness_sessions
+                WHERE device_id = ? AND end_ts_ms > ?
+                ORDER BY start_ts_ms ASC
+                LIMIT ?
+                """,
+                (device_id, int(since_ms), int(limit)),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def list_manual_samples(
+        self,
+        device_id: str,
+        *,
+        since_ms: int = 0,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT ts_ms, sample_type, value, source
+                FROM manual_samples
+                WHERE device_id = ? AND ts_ms > ?
+                ORDER BY ts_ms ASC
+                LIMIT ?
+                """,
+                (device_id, int(since_ms), int(limit)),
+            ).fetchall()
+            return [dict(r) for r in rows]
 
     def record_ingest_run(
         self,
@@ -639,6 +826,8 @@ class HealthRawStore:
                 "activity_minutes",
                 "daily_summaries",
                 "manual_samples",
+                "hrv_samples",
+                "mindfulness_sessions",
                 "ingest_runs",
                 "webhook_pushes",
             ):
@@ -667,7 +856,9 @@ class HealthRawStore:
             if device_id:
                 rows = conn.execute(
                     """
-                    SELECT start_ts_ms, wakeup_ts_ms, total_min, deep_min, light_min, rem_min, wake_date
+                    SELECT start_ts_ms, wakeup_ts_ms, into_bed_ts_ms, total_min,
+                           deep_min, light_min, rem_min, awake_min,
+                           hrv_avg, hrv_min, hrv_max, wake_date
                     FROM sleep_sessions
                     WHERE device_id = ?
                       AND (is_awake = 0 OR COALESCE(total_min, 0) > 0)
@@ -680,7 +871,9 @@ class HealthRawStore:
             else:
                 rows = conn.execute(
                     """
-                    SELECT start_ts_ms, wakeup_ts_ms, total_min, deep_min, light_min, rem_min, wake_date
+                    SELECT start_ts_ms, wakeup_ts_ms, into_bed_ts_ms, total_min,
+                           deep_min, light_min, rem_min, awake_min,
+                           hrv_avg, hrv_min, hrv_max, wake_date
                     FROM sleep_sessions
                     WHERE (is_awake = 0 OR COALESCE(total_min, 0) > 0)
                       AND wakeup_ts_ms IS NOT NULL
@@ -707,6 +900,10 @@ class HealthRawStore:
             dm = int(r.get("deep_min") or 0)
             lm = int(r.get("light_min") or 0)
             rm = int(r.get("rem_min") or 0)
+            am = int(r.get("awake_min") or 0)
+            h_avg = r.get("hrv_avg")
+            h_min = r.get("hrv_min")
+            h_max = r.get("hrv_max")
             if merged and st <= merged[-1]["wakeup_ts_ms"] + gap_ms:
                 prev = merged[-1]
                 # Deduplicate overlapping summary/stage rows instead of double-counting minutes
@@ -716,22 +913,35 @@ class HealthRawStore:
                     prev["deep_min"] = max(prev["deep_min"], dm)
                     prev["light_min"] = max(prev["light_min"], lm)
                     prev["rem_min"] = max(prev["rem_min"], rm)
+                    prev["awake_min"] = max(prev["awake_min"], am)
                 else:
                     prev["wakeup_ts_ms"] = max(prev["wakeup_ts_ms"], wk)
                     prev["total_min"] += tm
                     prev["deep_min"] += dm
                     prev["light_min"] += lm
                     prev["rem_min"] += rm
+                    prev["awake_min"] += am
+                if prev.get("hrv_avg") is None and h_avg is not None:
+                    prev["hrv_avg"] = int(h_avg)
+                if h_min is not None:
+                    prev["hrv_min"] = min(prev["hrv_min"], int(h_min)) if prev.get("hrv_min") is not None else int(h_min)
+                if h_max is not None:
+                    prev["hrv_max"] = max(prev["hrv_max"], int(h_max)) if prev.get("hrv_max") is not None else int(h_max)
                 prev["wake_date"] = r.get("wake_date") or prev["wake_date"]
             else:
                 merged.append(
                     {
                         "start_ts_ms": st,
                         "wakeup_ts_ms": wk,
+                        "into_bed_ts_ms": int(r["into_bed_ts_ms"]) if r.get("into_bed_ts_ms") is not None else st,
                         "total_min": tm,
                         "deep_min": dm,
                         "light_min": lm,
                         "rem_min": rm,
+                        "awake_min": am,
+                        "hrv_avg": int(h_avg) if h_avg is not None else None,
+                        "hrv_min": int(h_min) if h_min is not None else None,
+                        "hrv_max": int(h_max) if h_max is not None else None,
                         "wake_date": r.get("wake_date") or "",
                     }
                 )

@@ -205,3 +205,131 @@ def test_day_activity_timeline_fuses_sleep_outing_pc_and_walk(tmp_path: Path) ->
     assert outing["start"] == "08:28" and outing["end"] == "08:52"
     assert "早餐店" in outing["title"]
     assert outing["steps"] == 65
+
+
+def test_v6_sleep_hrv_manual_samples_and_schema_v2_alignment(tmp_path: Path, monkeypatch: Any) -> None:
+    import zlib
+    from zoneinfo import ZoneInfo
+    from miband_sync.desk_coach import FocusSessionStore
+    from miband_sync.raw_store import MindfulnessSessionRow
+    from miband_sync.xiaomi_health import (
+        ActivityFileId,
+        commit_parsed_files,
+        parse_activity_file,
+    )
+
+    cfg = _cfg(tmp_path)
+    store = HealthRawStore(cfg.raw_db_path)
+    tz = ZoneInfo("Asia/Shanghai")
+
+    # 1. Build realistic Mi Band 11 SleepDetails v6 binary with 24B v6 HRV header + inline0 (HR) + inline1 (10-min HRV)
+    bed_sec = int(datetime.fromisoformat("2026-12-15T06:30:00+08:00").timestamp())
+    wake_sec = int(datetime.fromisoformat("2026-12-15T09:50:00+08:00").timestamp())
+    # file_id: ts, tz_qtr=32, version=6, flags=(0<<7)|(0x08<<2)|1 = 0x21
+    fid_sl_raw = struct.pack("<IbBB", bed_sec, 32, 6, 0x21)
+    v6_hdr = bytes.fromhex("dffff4") + bytes([1]) + struct.pack("<II", bed_sec, wake_sec)
+    v6_hdr += bytes([0]) + b"\x00" * 9 + struct.pack("<II", bed_sec, wake_sec)
+    # 24B v6 extra header at offset 38..62: avg=55, med=52, p10=37, p90=70, ts50=wake_sec, max=88, min=34
+    v6_hdr += struct.pack("<6HI4H", 55, 0, 52, 37, 70, 0, wake_sec, 88, 34, 0, 0)
+    assert len(fid_sl_raw) + 1 + len(v6_hdr) == 62
+    # inline0 (HR): unit=60, cnt=3, ts0=bed_sec
+    inline0 = struct.pack("<HHI", 60, 3, bed_sec) + bytes([60, 58, 62])
+    # inline1 (10-min HRV RMSSD in ms): unit=600, cnt=4, ts0=bed_sec+600 -> [88, 0, 52, 34]
+    inline1 = struct.pack("<HHI", 600, 4, bed_sec + 600) + struct.pack("<4H", 88, 0, 52, 34)
+    # Minimal type-16 summary packet with magic fbfafcff
+    pkt16_payload = bytes([0]) + struct.pack(">HHHHH", 200, 10, 110, 20, 70) + bytes([0, 0])
+    pkt16 = b"\xfb\xfa\xfc\xff" + bytes([13]) + struct.pack("<q", wake_sec) + bytes([0, 16, 0, len(pkt16_payload)]) + pkt16_payload
+    body_sl = fid_sl_raw + b"\x00" + v6_hdr + inline0 + inline1 + pkt16
+    raw_sl = body_sl + struct.pack("<I", zlib.crc32(body_sl) & 0xFFFFFFFF)
+
+    pf_sl = parse_activity_file(ActivityFileId.from_bytes(fid_sl_raw), raw_sl, device_id=cfg.device_id, tz=tz)
+    assert len(pf_sl.sleep_sessions) == 1
+    assert pf_sl.sleep_sessions[0].hrv_avg == 55
+    assert pf_sl.sleep_sessions[0].hrv_min == 34
+    assert pf_sl.sleep_sessions[0].hrv_max == 88
+    assert [h.hrv_ms for h in pf_sl.hrv_samples] == [88, 52, 34]
+
+    # 2. Build ManualSamples (00_06_00_v2) with SpO2=97 (0x12) and HR=74 (0x11)
+    man_ts = int(datetime.fromisoformat("2026-12-16T09:10:00+08:00").timestamp())
+    fid_man_raw = struct.pack("<IbBB", man_ts, 32, 2, (0x06 << 2))
+    body_man = fid_man_raw + b"\x00" + struct.pack("<IBB", man_ts, 0x12, 97) + struct.pack("<IBB", man_ts + 5, 0x11, 74)
+    raw_man = body_man + struct.pack("<I", zlib.crc32(body_man) & 0xFFFFFFFF)
+    pf_man = parse_activity_file(ActivityFileId.from_bytes(fid_man_raw), raw_man, device_id=cfg.device_id, tz=tz)
+    assert len(pf_man.manual_samples) == 2
+
+    counts = commit_parsed_files(store, [pf_sl, pf_man], source="nas_ble")
+    assert counts["hrv_samples"] == 3
+    assert counts["manual_samples"] == 2
+
+    # 3. Populate 15-min bucket split test: 5 minutes inside 09:00..09:04, then query since 09:02
+    b0_ms = int(datetime.fromisoformat("2026-12-16T09:00:00+08:00").timestamp() * 1000)
+    store.upsert_activity_minutes(
+        [
+            ActivityMinuteRow(cfg.device_id, b0_ms + i * 60_000, "2026-12-16", 100, 70 + i, None, 35, 7000, 4, None, 2, 2, "nas_ble", is_worn=1)
+            for i in range(5)
+        ]
+    )
+    # Daily summary reports 680 steps vs 500 minute steps -> reconcile delta = 180
+    store.upsert_daily_summaries(
+        [DailySummaryRow(cfg.device_id, "2026-12-16", b0_ms + 300_000, 680, 61, 72, 58, 95, 98, 96, 99, 36, 28, 48, 1850, 210, 4, None, None, "nas_ble")]
+    )
+    # Record 1 kettlebell workout + 1 official breathing mindfulness session + 2 water drinks (then 1 undo)
+    FocusSessionStore(cfg.data_dir).record_kettlebell_done(
+        reps=40, weight_kg=16, duration_sec=120, now_ts=b0_ms / 1000.0 + 600, local_day="2026-12-16"
+    )
+    store.upsert_mindfulness_sessions(
+        [MindfulnessSessionRow(cfg.device_id, b0_ms + 1200_000, b0_ms + 1320_000, 120, "band_breathing", "breathing", 74, 65)]
+    )
+    band_bridge.record_water_drink(cfg.data_dir, "sleep:1", delta=1, tz=tz)
+    band_bridge.record_water_drink(cfg.data_dir, "sleep:1", delta=1, tz=tz)
+    band_bridge.record_water_drink(cfg.data_dir, "sleep:1", delta=-1, tz=tz)
+
+    # Mock Nutrition-Tracker-MCP snapshot + household
+    def _fake_get(url: str, timeout: float = 4.0) -> Any:
+        if url.endswith("/api/snapshot"):
+            return {
+                "date": "2026-12-16",
+                "profile": {"height_cm": 168, "bmr": 1644, "weight_kg": 73.85, "ewma_weight_kg": 73.85, "updated_at": "2026-12-15T08:00:00Z"},
+                "today": {"intake_kcal": 480, "scale_weight_kg": 73.6, "weight_measured_at": "2026-12-16T01:00:00Z"},
+                "meals": [
+                    {"id": "m_001", "date": "2026-12-16", "slot": "早餐", "name": "牛肉面", "weight_g": 350, "p": 24, "c": 68, "f": 12, "created_at": "2026-12-16T00:42:00Z", "kcal": None}
+                ],
+                "history": [],
+            }
+        if url.endswith("/api/household"):
+            return {"members": [{"memberId": "jason", "latest": {"weightTrendKg": 73.85}}]}
+        return {}
+
+    monkeypatch.setattr(band_bridge, "_get_json", _fake_get)
+    monkeypatch.setattr(band_bridge, "_post_json", lambda url, payload, headers=None, timeout=4.0: {})
+
+    # Query starting mid-bucket (since 09:02) -> activityMinutes returns 09:03,09:04,
+    # BUT heartRateBuckets returns ALL 5 samples (09:00..09:04) so nothing is truncated!
+    exp = export_health_connect_delta(
+        store,
+        replace(cfg, nutrition_webhook_url="http://127.0.0.1:3456/api/health-webhook"),
+        since_ms=b0_ms + 2 * 60_000,
+        sleep_since_ms=0,
+        hrv_since_ms=0,
+        limit=10,
+        include_diet=True,
+    )
+    assert exp["schemaVersion"] == 2
+    assert len(exp["activityMinutes"]) == 2
+    assert len(exp["heartRateBuckets"]) == 1
+    assert len(exp["heartRateBuckets"][0]["samples"]) == 5
+    assert [h["hrvMs"] for h in exp["hrvSamples"]] == [88, 52, 34]
+    assert exp["sleepSessions"][0]["hrvAvg"] == 55
+    assert exp["dailySummaries"][0]["bandSteps"] == 680
+    assert exp["dailySummaries"][0]["minuteStepsSum"] == 500
+    assert exp["dailySummaries"][0]["stepsReconcileDelta"] == 180
+    assert any(m["kind"] == "spo2" and m["value"] == 97 for m in exp["manualSamples"])
+    assert len(exp["hydrationDaily"]) == 1 and exp["hydrationDaily"][0]["volumeMl"] == 250
+    assert len(exp["nutritionMeals"]) == 1
+    assert exp["nutritionMeals"][0]["recordId"] == "miband11:meal:m_001"
+    assert exp["nutritionMeals"][0]["proteinG"] == 24.0
+    assert exp["bodyProfile"]["heightCm"] == 168.0
+    assert exp["bodyProfile"]["bmr"] == 1644
+    assert exp["bodyProfile"]["weightKg"] == 73.6
+    assert len(exp["workouts"]) == 1 and exp["workouts"][0]["exerciseType"] == "strength_training"
+    assert len(exp["mindfulnessSessions"]) == 1 and exp["mindfulnessSessions"][0]["sessionType"] == "breathing"

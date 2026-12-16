@@ -41,6 +41,10 @@ def _water_state_path(data_dir: Path) -> Path:
     return Path(data_dir) / "water_state.json"
 
 
+def _water_events_path(data_dir: Path) -> Path:
+    return Path(data_dir) / "water_events.jsonl"
+
+
 def _sleep_cycle_state_path(data_dir: Path) -> Path:
     return Path(data_dir) / "sleep_cycle_state.json"
 
@@ -49,11 +53,20 @@ def load_water_state(data_dir: Path, cycle_key: str, *, target: int = WATER_TARG
     """Load persistent water count for the active sleep-linked cycle (auto-resets on new cycle)."""
     path = _water_state_path(data_dir)
     count = 0
+    updated_at_ms = 0
     if path.is_file():
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict) and str(raw.get("cycleKey") or "") == str(cycle_key):
+            if isinstance(raw, dict) and (not cycle_key or str(raw.get("cycleKey") or "") == str(cycle_key)):
                 count = max(0, int(raw.get("count") or 0))
+                if raw.get("updatedAtMs"):
+                    updated_at_ms = int(raw["updatedAtMs"])
+                elif raw.get("updatedAt"):
+                    dt = _parse_iso_ts(raw.get("updatedAt"))
+                    if dt is not None:
+                        updated_at_ms = int(dt.timestamp() * 1000)
+                if not cycle_key and raw.get("cycleKey"):
+                    cycle_key = str(raw["cycleKey"])
         except Exception:
             count = 0
     return {
@@ -61,6 +74,7 @@ def load_water_state(data_dir: Path, cycle_key: str, *, target: int = WATER_TARG
         "count": count,
         "target": int(target),
         "remaining": int(target) - count,
+        "updatedAtMs": updated_at_ms,
     }
 
 
@@ -71,6 +85,7 @@ def record_water_drink(
     delta: int = 1,
     abs_count: int | None = None,
     target: int = WATER_TARGET_DEFAULT,
+    tz: Any | None = None,
 ) -> dict[str, Any]:
     """Increment or idempotently raise water intake for the active cycle (remaining may go negative)."""
     cur = load_water_state(data_dir, cycle_key, target=target)
@@ -79,20 +94,147 @@ def record_water_drink(
     else:
         inc = int(delta)
         new_count = max(0, cur["count"] + inc)
+    actual_delta = new_count - cur["count"]
+    now_utc = datetime.now(timezone.utc)
+    now_ms = int(now_utc.timestamp() * 1000)
+    local_dt = now_utc.astimezone(tz) if tz is not None else now_utc
     out = {
         "cycleKey": str(cycle_key),
         "count": new_count,
         "target": int(target),
         "remaining": int(target) - new_count,
-        "updatedAt": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+        "updatedAt": now_utc.replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+        "updatedAtMs": now_ms,
     }
     _atomic_write_json(_water_state_path(data_dir), out)
+    if actual_delta != 0:
+        ev = {
+            "tsMs": now_ms,
+            "date": local_dt.strftime("%Y-%m-%d"),
+            "delta": actual_delta,
+            "volumeMl": actual_delta * 250,
+            "cycleKey": str(cycle_key),
+            "countAfter": new_count,
+        }
+        try:
+            ev_path = _water_events_path(data_dir)
+            ev_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(ev_path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(ev, ensure_ascii=False, separators=(",", ":")) + "\n")
+        except OSError:
+            pass
     return {
         "cycleKey": out["cycleKey"],
         "count": out["count"],
         "target": out["target"],
         "remaining": out["remaining"],
+        "updatedAtMs": now_ms,
     }
+
+
+def load_water_events(data_dir: Path, *, since_ms: int = 0, limit: int = 200) -> list[dict[str, Any]]:
+    path = _water_events_path(data_dir)
+    if not path.is_file():
+        return []
+    rows: list[dict[str, Any]] = []
+    for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+            ts = int(obj.get("tsMs") or 0)
+            if ts > since_ms:
+                rows.append(obj)
+        except Exception:
+            continue
+    rows.sort(key=lambda x: int(x.get("tsMs") or 0))
+    return rows[-limit:] if len(rows) > limit else rows
+
+
+def load_water_daily_summary(
+    data_dir: Path,
+    *,
+    tz: Any,
+    water_state: dict[str, Any] | None = None,
+    days: int = 7,
+) -> list[dict[str, Any]]:
+    """Build natural-day clamped hydration totals for Health Connect (avoids 25h cross-midnight stretching)."""
+    now_utc = datetime.now(timezone.utc)
+    now_local = now_utc.astimezone(tz)
+    cutoff_date = (now_local.date() - timedelta(days=max(1, days) - 1)).strftime("%Y-%m-%d")
+    by_day: dict[str, dict[str, Any]] = {}
+
+    for ev in load_water_events(data_dir, since_ms=0, limit=1000):
+        ts = int(ev.get("tsMs") or 0)
+        if ts <= 0:
+            continue
+        d_str = datetime.fromtimestamp(ts / 1000.0, tz=timezone.utc).astimezone(tz).strftime("%Y-%m-%d")
+        if d_str < cutoff_date:
+            continue
+        slot = by_day.setdefault(
+            d_str,
+            {"dayDate": d_str, "count": 0, "volumeMl": 0, "firstTsMs": ts, "updatedAtMs": ts},
+        )
+        slot["count"] = max(0, slot["count"] + int(ev.get("delta") or 0))
+        slot["volumeMl"] = max(0, slot["count"] * 250)
+        slot["firstTsMs"] = min(slot["firstTsMs"], ts)
+        slot["updatedAtMs"] = max(slot["updatedAtMs"], ts)
+
+    # Fallback: if today (or updatedAt date) has water clicks recorded before water_events.jsonl existed,
+    # inspect raw water_state.json directly so biological-cycle key shifts never drop today's hydration.
+    raw_ws: dict[str, Any] | None = None
+    ws_path = _water_state_path(data_dir)
+    if ws_path.is_file():
+        try:
+            parsed_ws = json.loads(ws_path.read_text(encoding="utf-8"))
+            if isinstance(parsed_ws, dict):
+                raw_ws = parsed_ws
+        except Exception:
+            raw_ws = None
+    cand_ws = raw_ws if (raw_ws and int(raw_ws.get("count") or 0) > 0) else (
+        water_state if isinstance(water_state, dict) else None
+    )
+    if cand_ws and int(cand_ws.get("count") or 0) > 0:
+        upd_ms = int(cand_ws.get("updatedAtMs") or 0)
+        if upd_ms <= 0 and cand_ws.get("updatedAt"):
+            udt = _parse_iso_ts(cand_ws.get("updatedAt"))
+            if udt is not None:
+                upd_ms = int(udt.timestamp() * 1000)
+        if upd_ms <= 0:
+            upd_ms = int(now_utc.timestamp() * 1000)
+        ws_day = datetime.fromtimestamp(upd_ms / 1000.0, tz=timezone.utc).astimezone(tz).strftime("%Y-%m-%d")
+        if ws_day >= cutoff_date and ws_day not in by_day:
+            cnt = max(0, int(cand_ws.get("count") or 0))
+            day_start_ms = int(datetime.strptime(ws_day, "%Y-%m-%d").replace(tzinfo=tz).timestamp() * 1000)
+            by_day[ws_day] = {
+                "dayDate": ws_day,
+                "count": cnt,
+                "volumeMl": cnt * 250,
+                "firstTsMs": day_start_ms,
+                "updatedAtMs": max(upd_ms, day_start_ms + 60_000),
+            }
+
+    out: list[dict[str, Any]] = []
+    for d_str in sorted(by_day.keys()):
+        it = by_day[d_str]
+        day_start = datetime.strptime(d_str, "%Y-%m-%d").replace(tzinfo=tz)
+        day_start_ms = int(day_start.timestamp() * 1000)
+        day_end_cap = min(int((day_start + timedelta(days=1)).timestamp() * 1000) - 1000, int(now_utc.timestamp() * 1000))
+        end_ms = max(day_start_ms + 60_000, min(day_end_cap, max(it["updatedAtMs"], day_start_ms + 60_000)))
+        start_ms = max(day_start_ms, min(it["firstTsMs"], end_ms - 60_000))
+        out.append(
+            {
+                "recordId": f"miband11:water:day:{d_str}",
+                "dayDate": d_str,
+                "count": it["count"],
+                "volumeMl": it["volumeMl"],
+                "startTsMs": start_ms,
+                "endTsMs": end_ms,
+                "updatedAtMs": it["updatedAtMs"],
+            }
+        )
+    return out
 
 
 def _load_saved_sleep_cycle(data_dir: Path) -> dict[str, Any] | None:
@@ -1199,6 +1341,124 @@ def compact_summary_for_rpk(summary: dict[str, Any], *, max_bytes: int = 1750) -
         while len(out["diet"].get("meals") or []) > 4 and _wire_len(out) > max_bytes:
             out["diet"]["meals"].pop()
     return out
+
+
+def fetch_health_connect_nutrition_bundle(
+    config: Config,
+    *,
+    days: int = 7,
+    nutrition_base_url: str | None = None,
+) -> dict[str, Any]:
+    """Fetch 7-day nutrition meals (with stable mealId, macros, timestamps) and body profile for Health Connect."""
+    base = (nutrition_base_url or _nutrition_base_url(config)).rstrip("/")
+    if not base:
+        return {"meals": [], "bodyProfile": None}
+
+    snap = _get_json(f"{base}/api/snapshot", timeout=4.0) or {}
+    hh = _get_json(f"{base}/api/household", timeout=4.0) or {}
+    if not snap and not hh:
+        return {"meals": [], "bodyProfile": None}
+
+    owner_member: dict[str, Any] = {}
+    for m in hh.get("members") or []:
+        if m.get("memberId") == config.nutrition_member_id:
+            owner_member = m
+            break
+    latest_hh = owner_member.get("latest") or {}
+    profile = snap.get("profile") or {}
+    today_row = snap.get("today") or {}
+    today_str = str(snap.get("date") or datetime.now(config.tzinfo).strftime("%Y-%m-%d"))
+
+    # 1. Body Profile (Height, BMR, Weight, plus optional BP/Temp/Glucose)
+    def _num(v: Any) -> float | None:
+        if v is None:
+            return None
+        try:
+            f = float(v)
+            return f if f > 0 else None
+        except (TypeError, ValueError):
+            return None
+
+    scale_w = _num(today_row.get("scale_weight_kg")) or _num(latest_hh.get("weightKg"))
+    ewma_w = _num(latest_hh.get("weightTrendKg")) or _num(profile.get("ewma_weight_kg")) or _num(profile.get("weight_kg"))
+    w_measured_dt = _parse_iso_ts(today_row.get("weight_measured_at"))
+    prof_upd_dt = _parse_iso_ts(profile.get("updated_at"))
+    body_profile = {
+        "heightCm": _num(profile.get("height_cm")),
+        "bmr": int(round(float(profile["bmr"]))) if _num(profile.get("bmr")) is not None else None,
+        "weightKg": round(scale_w if scale_w is not None else ewma_w, 2) if (scale_w or ewma_w) else None,
+        "weightIsActual": scale_w is not None,
+        "ewmaWeightKg": round(ewma_w, 2) if ewma_w is not None else None,
+        "weightDate": str(latest_hh.get("weightDate") or (today_str if scale_w is not None else "")),
+        "weightMeasuredAtMs": int(w_measured_dt.timestamp() * 1000) if w_measured_dt is not None else (
+            int(prof_upd_dt.timestamp() * 1000) if prof_upd_dt is not None else 0
+        ),
+        "profileUpdatedAtMs": int(prof_upd_dt.timestamp() * 1000) if prof_upd_dt is not None else 0,
+        "bloodPressure": latest_hh.get("bloodPressure"),
+        "temperatureC": _num(latest_hh.get("temperatureC")),
+        "glucoseMgDl": _num(latest_hh.get("glucoseMgDl")),
+    }
+
+    # 2. Recent Meals (today + up to `days - 1` active prior days)
+    raw_meals_by_id: dict[str, dict[str, Any]] = {}
+
+    def _add_raw_meals(items: list[dict[str, Any]], fallback_date: str) -> None:
+        for idx, m in enumerate(items):
+            if not isinstance(m, dict):
+                continue
+            mkcal = _meal_kcal(m)
+            if not mkcal or mkcal <= 0:
+                continue
+            mid = str(m.get("id") or "").strip()
+            d_str = str(m.get("date") or fallback_date or today_str)
+            cdt = _parse_iso_ts(m.get("created_at"))
+            c_ms = int(cdt.timestamp() * 1000) if cdt is not None else 0
+            if not mid:
+                h = hashlib.sha256(f"{d_str}:{m.get('slot')}:{m.get('name')}:{c_ms}:{idx}".encode("utf-8")).hexdigest()[:12]
+                mid = f"anon_{h}"
+            rev = int(m.get("revision") or 0)
+            raw_meals_by_id[mid] = {
+                "recordId": f"miband11:meal:{mid}",
+                "mealId": mid,
+                "date": d_str,
+                "slot": str(m.get("slot") or ""),
+                "name": str(m.get("name") or "")[:64],
+                "kcal": mkcal,
+                "proteinG": round(float(m["p"]), 1) if m.get("p") is not None else None,
+                "carbsG": round(float(m["c"]), 1) if m.get("c") is not None else None,
+                "fatG": round(float(m["f"]), 1) if m.get("f") is not None else None,
+                "weightG": int(round(float(m["weight_g"]))) if _num(m.get("weight_g")) is not None else None,
+                "createdAtMs": c_ms,
+                "revision": rev,
+            }
+
+    _add_raw_meals(list(snap.get("meals") or []), today_str)
+
+    # Fetch recent historical days that have logged calories
+    hist = snap.get("history") or []
+    prior_dates: list[str] = []
+    for row in reversed(hist):
+        if not isinstance(row, dict):
+            continue
+        d_str = str(row.get("date") or "").strip()
+        if not d_str or d_str == today_str:
+            continue
+        if (row.get("intake_kcal") or 0) > 0:
+            prior_dates.append(d_str)
+            if len(prior_dates) >= max(0, days - 1):
+                break
+    if prior_dates:
+        sess = _get_json(f"{base}/api/session", timeout=3.0) or {}
+        csrf = str(sess.get("csrfToken") or "")
+        if csrf:
+            hdrs = {"X-Nutrition-CSRF": csrf, "Origin": base}
+            for d_str in prior_dates:
+                resp = _fetch_meal_history_for_date(base, config.nutrition_member_id, d_str, headers=hdrs)
+                if resp and resp.get("meals"):
+                    _add_raw_meals(list(resp["meals"]), d_str)
+
+    meals_out = sorted(raw_meals_by_id.values(), key=lambda x: (x["date"], x["createdAtMs"], x["mealId"]))
+    return {"meals": meals_out, "bodyProfile": body_profile}
 
 
 def forward_band_dose_action(

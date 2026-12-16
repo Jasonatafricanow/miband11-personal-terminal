@@ -21,7 +21,14 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from .band_bridge import build_band_summary, compact_summary_for_rpk, load_water_state
+from .band_bridge import (
+    build_band_summary,
+    compact_summary_for_rpk,
+    fetch_health_connect_nutrition_bundle,
+    load_water_daily_summary,
+    load_water_events,
+    load_water_state,
+)
 from .config import Config
 from .daemon import (
     AutoPushCoordinator,
@@ -33,6 +40,7 @@ from .daemon import (
     handle_rpk_command,
 )
 from .desk_coach import DeskCoach, FocusSessionStore, load_pc_presence, load_pc_presence_window
+from .football_store import FootballStore
 from .raw_store import HealthRawStore
 from .webhook_pusher import push_days_to_nutrition
 from .workbench_bridge import build_workbench_summary
@@ -79,23 +87,104 @@ def load_mobile_host_state(data_dir: Path, *, max_age_sec: int = 300) -> dict[st
     return out
 
 
+def _load_workouts_for_export(data_dir: Path, *, since_ms: int = 0) -> list[dict[str, Any]]:
+    """Collect structured workouts (Kettlebell from focus_state.json + Football from football.db)."""
+    out: list[dict[str, Any]] = []
+
+    # 1. Kettlebell strength sessions from focus_state.json
+    focus_raw = _read_json(Path(data_dir) / "focus_state.json")
+    for item in focus_raw.get("kbHistory") or []:
+        if not isinstance(item, dict):
+            continue
+        end_ts = float(item.get("ts") or 0.0)
+        dur_sec = max(15, int(item.get("durationSec") or 120))
+        if end_ts <= 1_700_000_000:
+            continue
+        end_ms = int(round(end_ts * 1000))
+        start_ms = max(0, end_ms - dur_sec * 1000)
+        if end_ms <= since_ms:
+            continue
+        reps = int(item.get("reps") or 0)
+        w_kg = int(item.get("weightKg") or 16)
+        vol = int(item.get("volumeKg") or (reps * w_kg))
+        out.append(
+            {
+                "recordId": f"miband11:kb:{start_ms}",
+                "exerciseType": "strength_training",
+                "title": f"壶铃力量训练 ({w_kg}kg)",
+                "notes": f"{reps}次 · {w_kg}kg · 总容量 {vol}kg",
+                "startTsMs": start_ms,
+                "endTsMs": end_ms,
+                "durationSec": dur_sec,
+                "distanceM": None,
+                "avgHr": None,
+                "maxSpeedKmh": None,
+                "source": "band_focus_kb",
+            }
+        )
+
+    # 2. Football matches from football.db (if present)
+    fb_db = Path(data_dir) / "football.db"
+    if fb_db.is_file():
+        try:
+            fb = FootballStore(fb_db)
+            for m in fb.list_matches(limit=30):
+                st_ms = int(m.get("start_ts_ms") or 0)
+                en_ms = int(m.get("end_ts_ms") or 0)
+                if st_ms <= 0 or en_ms <= st_ms or en_ms <= since_ms:
+                    continue
+                sid = str(m.get("session_id") or st_ms)
+                dist_km = m.get("dist_km")
+                dist_m = int(round(float(dist_km) * 1000)) if dist_km is not None and float(dist_km) > 0 else None
+                out.append(
+                    {
+                        "recordId": f"miband11:football:{sid}",
+                        "exerciseType": "soccer",
+                        "title": str(m.get("title") or "足球比赛"),
+                        "notes": str(m.get("summary") or "")[:160],
+                        "startTsMs": st_ms,
+                        "endTsMs": en_ms,
+                        "durationSec": max(60, (en_ms - st_ms) // 1000),
+                        "distanceM": dist_m,
+                        "avgHr": int(m["avg_hr"]) if m.get("avg_hr") else None,
+                        "maxSpeedKmh": round(float(m["max_spd_kmh"]), 1) if m.get("max_spd_kmh") else None,
+                        "source": str(m.get("source") or "football_store"),
+                    }
+                )
+        except Exception as exc:
+            logger.debug("Skipping football workouts export: %s", exc)
+
+    out.sort(key=lambda x: x["startTsMs"])
+    return out
+
+
 def export_health_connect_delta(
     store: HealthRawStore,
     config: Config,
     *,
     since_ms: int = 0,
     sleep_since_ms: int | None = None,
+    hrv_since_ms: int | None = None,
     limit: int = 1440,
     include_diet: bool = True,
 ) -> dict[str, Any]:
     """Export cursor-paginated, Health-Connect-ready records from NAS `health_raw.db`.
 
-    Every record carries a deterministic `recordId` suitable for Health Connect
-    `Metadata.clientRecordId` so repeated/overlapping syncs are 100% idempotent.
+    Schema v2 (100% backward-compatible superset of v1):
+    - Complete 15-min `heartRateBuckets` (prevents mid-bucket truncation across incremental pages)
+    - Deduplicated `sleepSessions` via `list_merged_sleep_episodes()` + Sleep HRV summary
+    - Native Mi Band 11 10-min Sleep HRV RMSSD (`hrvSamples`)
+    - Band-authoritative step reconciliation (`bandSteps`, `minuteStepsSum`, `stepsReconcileDelta`)
+    - 7-day `nutritionMeals` with stable `mealId` + P/C/F macros + exact `createdAtMs`
+    - `bodyProfile` (height, BMR, weight, optional BP/Temp/Glucose)
+    - Natural-day clamped `hydrationDaily` + timestamped `hydrationEvents`
+    - `manualSamples` (manual SpO2/HR/Stress), `workouts` (Kettlebell/Soccer), `mindfulnessSessions`
     """
     lim = max(1, min(2880, int(limit)))
     min_ts = max(0, int(since_ms))
     sl_since = max(0, int(sleep_since_ms)) if sleep_since_ms is not None else max(0, min_ts - 24 * 3600 * 1000)
+    h_since = max(0, int(hrv_since_ms)) if hrv_since_ms is not None else max(0, min_ts - 48 * 3600 * 1000)
+    hr_bucket_ms = 15 * 60_000
 
     with store._connect() as conn:
         act_rows = conn.execute(
@@ -114,10 +203,14 @@ def export_health_connect_delta(
         act_rows = act_rows[:lim]
         activity_out: list[dict[str, Any]] = []
         next_since_ms = min_ts
+        touched_hr_buckets: set[int] = set()
         for r in act_rows:
             ts = int(r["ts_ms"])
             if ts > next_since_ms:
                 next_since_ms = ts
+            hr_v = int(r["heart_rate"]) if r["heart_rate"] is not None else None
+            if hr_v is not None and 1 <= hr_v <= 300:
+                touched_hr_buckets.add((ts // hr_bucket_ms) * hr_bucket_ms)
             activity_out.append(
                 {
                     "recordId": f"miband11:min:{ts}",
@@ -125,7 +218,7 @@ def export_health_connect_delta(
                     "endTsMs": ts + 60_000,
                     "localDate": r["local_date"],
                     "steps": int(r["steps"] or 0),
-                    "hr": int(r["heart_rate"]) if r["heart_rate"] is not None else None,
+                    "hr": hr_v,
                     "spo2": int(r["spo2"]) if r["spo2"] is not None else None,
                     "stress": int(r["stress"]) if r["stress"] is not None else None,
                     "distanceCm": int(r["distance_cm"] or 0),
@@ -136,26 +229,56 @@ def export_health_connect_delta(
                 }
             )
 
-        sleep_rows = conn.execute(
-            """
-            SELECT start_ts_ms, wakeup_ts_ms, into_bed_ts_ms, wake_date,
-                   total_min, deep_min, light_min, rem_min, awake_min
-            FROM sleep_sessions
-            WHERE device_id = ?
-              AND (is_awake = 0 OR COALESCE(total_min, 0) > 0)
-              AND wakeup_ts_ms IS NOT NULL
-              AND wakeup_ts_ms > ?
-            ORDER BY start_ts_ms ASC
-            LIMIT 40
-            """,
-            (config.device_id, sl_since),
-        ).fetchall()
+        # Build complete 15-min heart rate buckets covering every bucket touched by this page
+        hr_buckets_out: list[dict[str, Any]] = []
+        if touched_hr_buckets:
+            b_lo = min(touched_hr_buckets)
+            b_hi = max(touched_hr_buckets) + hr_bucket_ms
+            hr_rows = conn.execute(
+                """
+                SELECT ts_ms, heart_rate
+                FROM activity_minutes
+                WHERE device_id = ? AND ts_ms >= ? AND ts_ms < ?
+                  AND heart_rate IS NOT NULL AND heart_rate BETWEEN 1 AND 300
+                ORDER BY ts_ms ASC
+                """,
+                (config.device_id, b_lo, b_hi),
+            ).fetchall()
+            grouped_hr: dict[int, list[dict[str, int]]] = {}
+            for hr_r in hr_rows:
+                t_ms = int(hr_r["ts_ms"])
+                b_start = (t_ms // hr_bucket_ms) * hr_bucket_ms
+                if b_start in touched_hr_buckets:
+                    grouped_hr.setdefault(b_start, []).append({"tsMs": t_ms, "bpm": int(hr_r["heart_rate"])})
+            for b_start in sorted(grouped_hr.keys()):
+                samps = grouped_hr[b_start]
+                if not samps:
+                    continue
+                first_t = samps[0]["tsMs"]
+                last_t = samps[-1]["tsMs"]
+                end_t = (last_t + 1000) if last_t > first_t else (first_t + 60_000)
+                hr_buckets_out.append(
+                    {
+                        "recordId": f"miband11:hr:{b_start}",
+                        "bucketStartMs": b_start,
+                        "startTsMs": first_t,
+                        "endTsMs": end_t,
+                        "version": last_t,
+                        "samples": samps,
+                    }
+                )
 
+        # Deduplicated sleep episodes (using shared merge/dedupe logic) + sleep stages + Sleep HRV summary
+        merged_eps = store.list_merged_sleep_episodes(
+            device_id=config.device_id, limit_rows=80, merge_gap_min=15
+        )
         sleeps_out: list[dict[str, Any]] = []
         next_sleep_since_ms = sl_since
-        for s in sleep_rows:
-            st = int(s["start_ts_ms"])
-            wk = int(s["wakeup_ts_ms"])
+        for ep in merged_eps:
+            st = int(ep["start_ts_ms"])
+            wk = int(ep["wakeup_ts_ms"])
+            if wk <= sl_since:
+                continue
             if wk > next_sleep_since_ms:
                 next_sleep_since_ms = wk
             st_rows = conn.execute(
@@ -172,20 +295,26 @@ def export_health_connect_delta(
                     "recordId": f"miband11:sleep:{st}",
                     "startTsMs": st,
                     "wakeupTsMs": wk,
-                    "intoBedTsMs": int(s["into_bed_ts_ms"]) if s["into_bed_ts_ms"] is not None else st,
-                    "wakeDate": s["wake_date"],
-                    "totalMin": int(s["total_min"] or 0),
-                    "deepMin": int(s["deep_min"]) if s["deep_min"] is not None else None,
-                    "lightMin": int(s["light_min"]) if s["light_min"] is not None else None,
-                    "remMin": int(s["rem_min"]) if s["rem_min"] is not None else None,
-                    "awakeMin": int(s["awake_min"]) if s["awake_min"] is not None else None,
+                    "intoBedTsMs": int(ep.get("into_bed_ts_ms") or st),
+                    "wakeDate": str(ep.get("wake_date") or ""),
+                    "totalMin": int(ep.get("total_min") or 0),
+                    "deepMin": int(ep["deep_min"]) if ep.get("deep_min") else None,
+                    "lightMin": int(ep["light_min"]) if ep.get("light_min") else None,
+                    "remMin": int(ep["rem_min"]) if ep.get("rem_min") else None,
+                    "awakeMin": int(ep["awake_min"]) if ep.get("awake_min") else None,
+                    "hrvAvg": int(ep["hrv_avg"]) if ep.get("hrv_avg") is not None else None,
+                    "hrvMin": int(ep["hrv_min"]) if ep.get("hrv_min") is not None else None,
+                    "hrvMax": int(ep["hrv_max"]) if ep.get("hrv_max") is not None else None,
                     "stages": [
                         {"tsMs": int(x["ts_ms"]), "stageCode": int(x["stage_code"]), "stageName": str(x["stage_name"])}
                         for x in st_rows
                     ],
                 }
             )
+        if len(sleeps_out) > 40:
+            sleeps_out = sleeps_out[-40:]
 
+        # Daily summaries + minute-sum step reconciliation (Band-authoritative steps!)
         daily_rows = conn.execute(
             """
             SELECT day_date, ts_ms, steps, hr_resting, hr_avg, hr_min, hr_max,
@@ -198,26 +327,114 @@ def export_health_connect_delta(
             (config.device_id,),
         ).fetchall()
 
-        daily_out = [
+        day_dates = [str(r["day_date"]) for r in daily_rows]
+        min_sums_by_day: dict[str, tuple[int, int, int]] = {}
+        if day_dates:
+            placeholders = ",".join("?" for _ in day_dates)
+            agg_rows = conn.execute(
+                f"""
+                SELECT local_date,
+                       SUM(COALESCE(steps, 0)) AS steps_sum,
+                       SUM(COALESCE(active_calories, 0)) AS active_kcal_sum,
+                       MAX(ts_ms) AS max_ts_ms
+                FROM activity_minutes
+                WHERE device_id = ? AND local_date IN ({placeholders})
+                GROUP BY local_date
+                """,
+                (config.device_id, *day_dates),
+            ).fetchall()
+            for ar in agg_rows:
+                min_sums_by_day[str(ar["local_date"])] = (
+                    int(ar["steps_sum"] or 0),
+                    int(ar["active_kcal_sum"] or 0),
+                    int(ar["max_ts_ms"] or 0),
+                )
+
+        daily_out = []
+        for r in daily_rows:
+            dd = str(r["day_date"])
+            sum_steps = int(r["steps"] or 0)
+            min_steps, min_kcal, max_min_ts = min_sums_by_day.get(dd, (0, 0, 0))
+            band_steps = max(sum_steps, min_steps)
+            reconcile_delta = max(0, band_steps - min_steps)
+            daily_out.append(
+                {
+                    "recordId": f"miband11:daily:{dd}",
+                    "dayDate": dd,
+                    "tsMs": max(int(r["ts_ms"]), max_min_ts),
+                    "steps": sum_steps,
+                    "minuteStepsSum": min_steps,
+                    "bandSteps": band_steps,
+                    "stepsReconcileDelta": reconcile_delta,
+                    "stepsReconcileId": f"miband11:steps-reconcile:{dd}",
+                    "hrResting": int(r["hr_resting"]) if r["hr_resting"] is not None else None,
+                    "hrAvg": int(r["hr_avg"]) if r["hr_avg"] is not None else None,
+                    "hrMin": int(r["hr_min"]) if r["hr_min"] is not None else None,
+                    "hrMax": int(r["hr_max"]) if r["hr_max"] is not None else None,
+                    "spo2Avg": int(r["spo2_avg"]) if r["spo2_avg"] is not None else None,
+                    "stressAvg": int(r["stress_avg"]) if r["stress_avg"] is not None else None,
+                    "calories": int(r["calories"]) if r["calories"] is not None else None,
+                    "activeCalories": int(r["active_calories"]) if r["active_calories"] is not None else None,
+                    "minuteActiveKcalSum": min_kcal,
+                    "standing": int(r["standing"]) if r["standing"] is not None else None,
+                }
+            )
+
+    # Native Sleep HRV RMSSD samples (10-min intervals from SleepDetails v6)
+    raw_hrv = store.list_hrv_samples(config.device_id, since_ms=h_since, limit=500)
+    next_hrv_since_ms = h_since
+    hrv_out: list[dict[str, Any]] = []
+    for hr_s in raw_hrv:
+        t_ms = int(hr_s["ts_ms"])
+        if t_ms > next_hrv_since_ms:
+            next_hrv_since_ms = t_ms
+        hrv_out.append(
             {
-                "recordId": f"miband11:daily:{r['day_date']}",
-                "dayDate": r["day_date"],
-                "tsMs": int(r["ts_ms"]),
-                "steps": int(r["steps"] or 0),
-                "hrResting": int(r["hr_resting"]) if r["hr_resting"] is not None else None,
-                "hrAvg": int(r["hr_avg"]) if r["hr_avg"] is not None else None,
-                "hrMin": int(r["hr_min"]) if r["hr_min"] is not None else None,
-                "hrMax": int(r["hr_max"]) if r["hr_max"] is not None else None,
-                "spo2Avg": int(r["spo2_avg"]) if r["spo2_avg"] is not None else None,
-                "stressAvg": int(r["stress_avg"]) if r["stress_avg"] is not None else None,
-                "calories": int(r["calories"]) if r["calories"] is not None else None,
-                "activeCalories": int(r["active_calories"]) if r["active_calories"] is not None else None,
-                "standing": int(r["standing"]) if r["standing"] is not None else None,
+                "recordId": f"miband11:hrv:{t_ms}",
+                "tsMs": t_ms,
+                "localDate": str(hr_s["local_date"]),
+                "hrvMs": int(hr_s["hrv_ms"]),
+                "metric": str(hr_s.get("metric") or "rmssd"),
             }
-            for r in daily_rows
-        ]
+        )
+
+    # Manual spot checks (SpO2=18, HR=17, Stress=19)
+    sample_kind_map = {17: "hr", 18: "spo2", 19: "stress"}
+    manual_rows = store.list_manual_samples(
+        config.device_id, since_ms=max(0, min_ts - 48 * 3600 * 1000), limit=200
+    )
+    manual_out = [
+        {
+            "recordId": f"miband11:manual:{int(m['sample_type'])}:{int(m['ts_ms'])}",
+            "tsMs": int(m["ts_ms"]),
+            "sampleType": int(m["sample_type"]),
+            "kind": sample_kind_map.get(int(m["sample_type"]), f"type_{int(m['sample_type'])}"),
+            "value": int(m["value"]) if m["value"] is not None else None,
+        }
+        for m in manual_rows
+    ]
+
+    # Official Band Mindfulness / Breathing sessions
+    mind_rows = store.list_mindfulness_sessions(
+        config.device_id, since_ms=max(0, min_ts - 7 * 86400 * 1000), limit=100
+    )
+    mindfulness_out = [
+        {
+            "recordId": f"miband11:mindfulness:{int(m['start_ts_ms'])}",
+            "startTsMs": int(m["start_ts_ms"]),
+            "endTsMs": int(m["end_ts_ms"]),
+            "durationSec": int(m["duration_sec"]),
+            "sessionType": str(m.get("session_type") or "breathing"),
+            "hrBefore": int(m["hr_before"]) if m.get("hr_before") is not None else None,
+            "hrAfter": int(m["hr_after"]) if m.get("hr_after") is not None else None,
+            "source": str(m.get("source") or "band_breathing"),
+        }
+        for m in mind_rows
+    ]
 
     summary = build_band_summary(store, config) if include_diet else None
+    nut_bundle = fetch_health_connect_nutrition_bundle(config, days=7) if include_diet else {"meals": [], "bodyProfile": None}
+
     wat = (summary.get("water") if summary else None) or load_water_state(config.data_dir, "")
     cyc_key = str(((summary or {}).get("cycle") or {}).get("key") or wat.get("cycleKey") or "")
     hydration_out = {
@@ -227,22 +444,36 @@ def export_health_connect_delta(
         "target": int(wat.get("target") or 8),
         "remaining": int(wat.get("remaining") if wat.get("remaining") is not None else 8),
         "volumeMl": max(0, int(wat.get("count") or 0) * 250),
+        "updatedAtMs": int(wat.get("updatedAtMs") or 0),
     }
+    hydration_daily = load_water_daily_summary(config.data_dir, tz=config.tzinfo, water_state=wat, days=7)
+    hydration_events = load_water_events(config.data_dir, since_ms=max(0, min_ts - 7 * 86400 * 1000), limit=200)
+    workouts_out = _load_workouts_for_export(config.data_dir, since_ms=max(0, min_ts - 7 * 86400 * 1000))
 
     bstate = store.classify_band_activity_state(config.device_id)
     coach = DeskCoach(config.data_dir)
     out: dict[str, Any] = {
         "ok": True,
-        "schemaVersion": 1,
+        "schemaVersion": 2,
         "deviceId": config.device_id,
         "serverTimeMs": int(time.time() * 1000),
         "nextSinceMs": next_since_ms,
         "nextSleepSinceMs": next_sleep_since_ms,
+        "nextHrvSinceMs": next_hrv_since_ms,
         "hasMore": has_more,
         "activityMinutes": activity_out,
+        "heartRateBuckets": hr_buckets_out,
         "sleepSessions": sleeps_out,
+        "hrvSamples": hrv_out,
         "dailySummaries": daily_out,
+        "manualSamples": manual_out,
         "hydration": hydration_out,
+        "hydrationDaily": hydration_daily,
+        "hydrationEvents": hydration_events,
+        "nutritionMeals": nut_bundle.get("meals") or [],
+        "bodyProfile": nut_bundle.get("bodyProfile"),
+        "workouts": workouts_out,
+        "mindfulnessSessions": mindfulness_out,
         "bandState": bstate,
         "seatedMin": coach.current_seated_minutes(band_state=bstate),
         "mobileHost": load_mobile_host_state(config.data_dir),
