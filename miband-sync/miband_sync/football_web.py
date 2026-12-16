@@ -13,6 +13,14 @@ from .config import Config
 from .desk_coach import DeskCoach, load_pc_presence, save_pc_presence
 from .football_bridge import build_football_dashboard_data, get_football_store
 from .football_store import analyze_gpx_bytes, build_quick_match_from_band_hr, generate_demo_gpx_bytes
+from .mobile_bridge import (
+    append_mobile_timeline_events,
+    build_day_activity_timeline,
+    export_health_connect_delta,
+    ingest_mobile_raw_bins,
+    proxy_mobile_rpk_command,
+    record_mobile_heartbeat_and_poll_outbox,
+)
 from .raw_store import HealthRawStore
 
 logger = logging.getLogger("miband_sync.football_web")
@@ -1089,8 +1097,31 @@ def make_football_handler(config: Config, store: HealthRawStore):
         def _send_json(self, code: int, obj: Any) -> None:
             self._send_bytes(code, json.dumps(obj, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
 
+        def _check_mobile_auth(self) -> bool:
+            """Allow trusted loopback (HomeHub nas-gateway:8780) or valid Bearer/X-Presence-Token."""
+            client_ip = (self.client_address[0] if self.client_address else "").strip()
+            if client_ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+                return True
+            expected = (
+                os.environ.get("MIBAND_MOBILE_TOKEN")
+                or os.environ.get("MIBAND_PRESENCE_TOKEN")
+                or ""
+            ).strip()
+            if not expected:
+                return True
+            auth = (self.headers.get("Authorization") or "").strip()
+            bearer = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+            got = (
+                self.headers.get("X-Presence-Token")
+                or self.headers.get("X-API-Token")
+                or bearer
+            ).strip()
+            return got == expected
+
         def do_GET(self) -> None:
-            path = urllib.parse.urlsplit(self.path).path
+            parsed_url = urllib.parse.urlsplit(self.path)
+            path = parsed_url.path
+            qs = urllib.parse.parse_qs(parsed_url.query)
             if path in ("/", "/football", "/index.html"):
                 self._send_bytes(200, HTML_PAGE.encode("utf-8"), "text/html; charset=utf-8")
                 return
@@ -1113,6 +1144,34 @@ def make_football_handler(config: Config, store: HealthRawStore):
                         "coachState": coach.snapshot(),
                     },
                 )
+                return
+            if path == "/api/mobile/health/export":
+                if not self._check_mobile_auth():
+                    self._send_json(401, {"ok": False, "error": "unauthorized"})
+                    return
+                since_ms = int((qs.get("since_ms") or ["0"])[0] or "0")
+                sl_raw = (qs.get("sleep_since_ms") or [""])[0]
+                sleep_since_ms = int(sl_raw) if sl_raw.strip().isdigit() else None
+                limit = int((qs.get("limit") or ["1440"])[0] or "1440")
+                inc_diet = (qs.get("include_diet") or ["1"])[0] not in ("0", "false", "False")
+                self._send_json(
+                    200,
+                    export_health_connect_delta(
+                        store,
+                        config,
+                        since_ms=since_ms,
+                        sleep_since_ms=sleep_since_ms,
+                        limit=limit,
+                        include_diet=inc_diet,
+                    ),
+                )
+                return
+            if path == "/api/mobile/timeline/day":
+                if not self._check_mobile_auth():
+                    self._send_json(401, {"ok": False, "error": "unauthorized"})
+                    return
+                day_str = (qs.get("date") or [""])[0].strip()
+                self._send_json(200, build_day_activity_timeline(store, config, date_str=day_str))
                 return
             self._send_json(404, {"ok": False, "error": "not found"})
 
@@ -1192,6 +1251,42 @@ def make_football_handler(config: Config, store: HealthRawStore):
                 if path == "/api/delete-test":
                     ok = fb.delete_sprint_test(int(body["id"]))
                     self._send_json(200, {"ok": ok})
+                    return
+
+                if path == "/api/mobile/band/raw-bin":
+                    if not self._check_mobile_auth():
+                        self._send_json(401, {"ok": False, "error": "unauthorized"})
+                        return
+                    files = body.get("files") if isinstance(body.get("files"), list) else [body]
+                    self._send_json(200, ingest_mobile_raw_bins(store, config, files))
+                    return
+
+                if path == "/api/mobile/band/rpk":
+                    if not self._check_mobile_auth():
+                        self._send_json(401, {"ok": False, "error": "unauthorized"})
+                        return
+                    res = proxy_mobile_rpk_command(
+                        store,
+                        config,
+                        package_id=str(body.get("packageId") or ""),
+                        payload=body.get("payload") if body.get("payload") is not None else {},
+                    )
+                    self._send_json(200, res)
+                    return
+
+                if path == "/api/mobile/band/heartbeat":
+                    if not self._check_mobile_auth():
+                        self._send_json(401, {"ok": False, "error": "unauthorized"})
+                        return
+                    self._send_json(200, record_mobile_heartbeat_and_poll_outbox(store, config, body))
+                    return
+
+                if path == "/api/mobile/timeline/events":
+                    if not self._check_mobile_auth():
+                        self._send_json(401, {"ok": False, "error": "unauthorized"})
+                        return
+                    evs = body.get("events") if isinstance(body.get("events"), list) else [body]
+                    self._send_json(200, append_mobile_timeline_events(config, evs))
                     return
 
                 self._send_json(404, {"ok": False, "error": "not found"})
