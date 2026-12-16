@@ -81,6 +81,19 @@ def _supports_ota_commands(app_version: str) -> bool:
     return len(vt) >= 3 and vt >= (1, 4, 4)
 
 
+def enqueue_mobile_outbox_command(data_dir: Path, command: dict[str, Any]) -> dict[str, Any]:
+    """Atomically append a NAS-originated command into `mobile_outbox.json` for phone SPPv2 delivery."""
+    path = Path(data_dir) / MOBILE_OUTBOX_FILE
+    existing = _read_json(path)
+    items = existing.get("commands") if isinstance(existing.get("commands"), list) else []
+    cmd = dict(command)
+    cmd.setdefault("queuedAt", round(time.time(), 1))
+    items.append(cmd)
+    items = items[-25:]
+    _atomic_write_json(path, {"commands": items})
+    return {"ok": True, "queued": cmd, "pendingCount": len(items)}
+
+
 def pop_mobile_outbox_commands(data_dir: Path, *, app_version: str = "") -> list[dict[str, Any]]:
     """Atomically pop queued commands from `mobile_outbox.json` supported by `app_version`."""
     path = Path(data_dir) / MOBILE_OUTBOX_FILE

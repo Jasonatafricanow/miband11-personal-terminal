@@ -66,6 +66,24 @@ class Config:
     workbench_owner_token: str = ""
     workbench_db_path: Path | None = None
 
+    # MR-Mem TrueSpan v4.1.1 long-term memory integration (isolated health scope)
+    mrmem_url: str = "http://127.0.0.1:8882"
+    mrmem_token: str = ""
+    mrmem_user_id: str = "health:owner"
+    mrmem_scope: str = "health:wearable"
+    mrmem_compile_profile: str = "work"
+    mrmem_push_enabled: bool = False
+
+    # Proactive Health Intervention Agent (LLM optional, deterministic policy fallback)
+    agent_llm_base_url: str = ""
+    agent_llm_api_key: str = ""
+    agent_llm_model: str = "gpt-4o-mini"
+    agent_webhook_url: str = ""
+    agent_webhook_token: str = ""
+    agent_cooldown_min: int = 120
+    agent_max_daily_wrist_alerts: int = 4
+    agent_auto_dispatch: bool = False
+
     @property
     def tzinfo(self) -> ZoneInfo:
         return ZoneInfo(self.timezone)
@@ -132,4 +150,25 @@ class Config:
             ble_mac_suffix=os.getenv("MIBAND_BLE_MAC_SUFFIX", "EE:FF").strip().upper(),
             ble_authkey_file=authkey_file,
             ble_authkey_hex=os.getenv("MIBAND_BLE_AUTHKEY", "").strip(),
+            mrmem_url=os.getenv("MRMEM_URL", "http://127.0.0.1:8882").strip().rstrip("/")
+            or "http://127.0.0.1:8882",
+            mrmem_token=(
+                os.getenv("MRMEM_API_TOKEN", "").strip()
+                or os.getenv("MR_MEM_API_TOKEN", "").strip()
+            ),
+            mrmem_user_id=os.getenv("MRMEM_HEALTH_USER_ID", "health:owner").strip()
+            or "health:owner",
+            mrmem_scope=os.getenv("MRMEM_HEALTH_SCOPE", "health:wearable").strip()
+            or "health:wearable",
+            mrmem_compile_profile=os.getenv("MRMEM_COMPILE_PROFILE", "work").strip() or "work",
+            mrmem_push_enabled=_env_bool("MRMEM_PUSH_ENABLED", False),
+            agent_llm_base_url=os.getenv("MIBAND_AGENT_LLM_URL", "").strip().rstrip("/"),
+            agent_llm_api_key=os.getenv("MIBAND_AGENT_LLM_API_KEY", "").strip(),
+            agent_llm_model=os.getenv("MIBAND_AGENT_LLM_MODEL", "gpt-4o-mini").strip()
+            or "gpt-4o-mini",
+            agent_webhook_url=os.getenv("MIBAND_AGENT_WEBHOOK_URL", "").strip(),
+            agent_webhook_token=os.getenv("MIBAND_AGENT_WEBHOOK_TOKEN", "").strip(),
+            agent_cooldown_min=_env_int("MIBAND_AGENT_COOLDOWN_MIN", 120),
+            agent_max_daily_wrist_alerts=_env_int("MIBAND_AGENT_MAX_DAILY_ALERTS", 4),
+            agent_auto_dispatch=_env_bool("MIBAND_AGENT_AUTO_DISPATCH", False),
         )
