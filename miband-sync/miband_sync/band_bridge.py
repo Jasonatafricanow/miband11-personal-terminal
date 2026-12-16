@@ -857,52 +857,173 @@ def build_band_summary(
             }
         )
 
-    # 4. Sleep & Vitals (睡眠)
+    # 4. Sleep & Vitals (睡眠: 主睡眠 + 距上次睡眠时长 + 主睡眠后/间零星小睡明细)
     dates = store.list_all_dates(device_id=config.device_id)
     latest_raw = (
         aggregate_day(store, dates[-1], device_id=config.device_id, tz=config.tzinfo)
         if dates
         else None
     )
+    # Distinct sleep segments (merge only brief <=15m awakenings so distinct naps/re-sleeps stay visible)
+    distinct_eps = store.list_merged_sleep_episodes(
+        device_id=config.device_id, limit_rows=80, merge_gap_min=15
+    )
+    distinct_eps = [e for e in distinct_eps if int(e.get("total_min") or 0) >= 15]
+
+    # Identify main sleeps (matching sleep-cycle adaptive threshold or >=180m) so we can show:
+    # (a) lastSleepEndTs / lastSleepAgo from the chronologically LATEST sleep (main OR nap), and
+    # (b) extraSleeps occurring AFTER the latest main sleep (or BETWEEN previous & latest main sleep).
+    dyn_min = int(cycle.get("dynamicMin") or 180)
+    main_candidates: list[dict[str, Any]] = []
+    seen_main_days: set[str] = set()
+    for e in distinct_eps:
+        wk_dt = datetime.fromtimestamp(int(e["wakeup_ts_ms"]) / 1000.0, tz=config.tzinfo)
+        ld = wk_dt.strftime("%Y-%m-%d")
+        tm = int(e.get("total_min") or 0)
+        has_stage = (int(e.get("deep_min") or 0) + int(e.get("rem_min") or 0)) > 0
+        if tm >= dyn_min and (ld not in seen_main_days or (has_stage and tm >= 240)):
+            if ld not in seen_main_days:
+                seen_main_days.add(ld)
+                main_candidates.append(e)
+    if not main_candidates and distinct_eps:
+        # Fallback: longest recent sleep in last 48h
+        cutoff_ms = int((now_local.timestamp() - 48 * 3600) * 1000)
+        rec = [e for e in distinct_eps if int(e["wakeup_ts_ms"]) >= cutoff_ms] or distinct_eps[-3:]
+        main_candidates = [max(rec, key=lambda e: int(e.get("total_min") or 0))]
+
+    main_ep = main_candidates[-1] if main_candidates else None
+    prev_main_ep = main_candidates[-2] if len(main_candidates) >= 2 else None
+    latest_ep = distinct_eps[-1] if distinct_eps else None
+
+    extra_scope = "since_main"
+    extra_raw: list[dict[str, Any]] = []
+    if main_ep is not None:
+        after_main = [e for e in distinct_eps if int(e["start_ts_ms"]) > int(main_ep["wakeup_ts_ms"])]
+        if after_main:
+            extra_scope = "since_main"
+            extra_raw = after_main
+        elif prev_main_ep is not None:
+            between = [
+                e
+                for e in distinct_eps
+                if int(e["start_ts_ms"]) > int(prev_main_ep["wakeup_ts_ms"])
+                and int(e["wakeup_ts_ms"]) < int(main_ep["start_ts_ms"])
+            ]
+            if between:
+                extra_scope = "between_mains"
+                extra_raw = between
+
+    extra_sleeps: list[dict[str, Any]] = []
+    for e in extra_raw[-5:]:
+        st_dt = datetime.fromtimestamp(int(e["start_ts_ms"]) / 1000.0, tz=config.tzinfo)
+        wk_dt = datetime.fromtimestamp(int(e["wakeup_ts_ms"]) / 1000.0, tz=config.tzinfo)
+        extra_sleeps.append(
+            {
+                "s": st_dt.strftime("%H:%M"),
+                "e": wk_dt.strftime("%H:%M"),
+                "m": int(e.get("total_min") or 0),
+                "d": st_dt.strftime("%m-%d"),
+            }
+        )
+
+    last_sleep_end_ts = 0
+    last_sleep_ago = ""
+    if latest_ep is not None:
+        wk_sec = int(int(latest_ep["wakeup_ts_ms"]) // 1000)
+        last_sleep_end_ts = wk_sec
+        delta_s = max(0, int(now_local.timestamp()) - wk_sec)
+        if delta_s < 3600:
+            last_sleep_ago = f"{max(1, delta_s // 60)}分钟前"
+        elif delta_s < 48 * 3600:
+            hrs10 = round(delta_s / 360.0) / 10.0
+            last_sleep_ago = f"{hrs10:.1f}小时前" if hrs10 < 10 and (hrs10 % 1) != 0 else f"{int(round(hrs10))}小时前"
+        else:
+            last_sleep_ago = f"{delta_s // 86400}天前"
+
+    # If latest calendar date has no sleep yet (e.g. awake past midnight), anchor sleep stats to latest main_ep!
+    sleep_raw = latest_raw
+    if (not sleep_raw or sleep_raw.sleep_hours is None) and main_ep is not None:
+        m_date = str(main_ep.get("wake_date") or "") or datetime.fromtimestamp(
+            int(main_ep["wakeup_ts_ms"]) / 1000.0, tz=config.tzinfo
+        ).strftime("%Y-%m-%d")
+        if m_date:
+            sleep_raw = aggregate_day(store, m_date, device_id=config.device_id, tz=config.tzinfo)
+
     latest_hh = owner_member.get("latest") or {}
+    main_hours = round(int(main_ep["total_min"]) / 60.0, 1) if main_ep is not None else None
+    main_deep_pct = (
+        round(int(main_ep["deep_min"]) * 100.0 / int(main_ep["total_min"]), 1)
+        if (main_ep is not None and int(main_ep.get("total_min") or 0) > 0 and int(main_ep.get("deep_min") or 0) > 0)
+        else None
+    )
     sleep_hours = (
-        latest_raw.sleep_hours
-        if (latest_raw and latest_raw.sleep_hours is not None)
-        else latest_hh.get("sleepHours")
+        main_hours
+        if main_hours is not None
+        else (
+            sleep_raw.sleep_hours
+            if (sleep_raw and sleep_raw.sleep_hours is not None)
+            else latest_hh.get("sleepHours")
+        )
     )
     deep_pct = (
-        latest_raw.deep_sleep_pct
-        if (latest_raw and latest_raw.deep_sleep_pct is not None)
-        else latest_hh.get("deepSleepPct")
+        main_deep_pct
+        if main_deep_pct is not None
+        else (
+            sleep_raw.deep_sleep_pct
+            if (sleep_raw and sleep_raw.deep_sleep_pct is not None)
+            else latest_hh.get("deepSleepPct")
+        )
     )
     rhr_bpm = (
         latest_raw.rhr_bpm
         if (latest_raw and latest_raw.rhr_bpm is not None)
-        else latest_hh.get("restingHeartRate")
+        else (
+            sleep_raw.rhr_bpm
+            if (sleep_raw and sleep_raw.rhr_bpm is not None)
+            else latest_hh.get("restingHeartRate")
+        )
     )
     sleep_date = (
-        latest_raw.day_date
-        if (latest_raw and latest_raw.sleep_hours is not None)
-        else latest_hh.get("sleepDate")
+        str(main_ep.get("wake_date") or "")
+        if (main_ep is not None and main_ep.get("wake_date"))
+        else (
+            sleep_raw.day_date
+            if (sleep_raw and sleep_raw.sleep_hours is not None)
+            else latest_hh.get("sleepDate")
+        )
     )
-    eps = latest_raw.sleep_episodes if (latest_raw and latest_raw.sleep_episodes) else []
-    main_eps = [e for e in eps if e.get("kind") == "main"]
-    ep = max(main_eps or eps, key=lambda e: int(e.get("totalMin") or 0)) if eps else {}
+    main_start = (
+        datetime.fromtimestamp(int(main_ep["start_ts_ms"]) / 1000.0, tz=config.tzinfo).strftime("%H:%M")
+        if main_ep is not None
+        else None
+    )
+    main_wake = (
+        datetime.fromtimestamp(int(main_ep["wakeup_ts_ms"]) / 1000.0, tz=config.tzinfo).strftime("%H:%M")
+        if main_ep is not None
+        else None
+    )
+    eps = sleep_raw.sleep_episodes if (sleep_raw and sleep_raw.sleep_episodes) else []
+    main_eps_agg = [e for e in eps if e.get("kind") == "main"]
+    ep = max(main_eps_agg or eps, key=lambda e: int(e.get("totalMin") or 0)) if eps else {}
     stress_info = store.get_latest_stress(config.device_id)
     sleep = {
         "date": sleep_date,
         "hours": sleep_hours,
         "deepPct": deep_pct,
-        "lightH": latest_raw.light_hours if latest_raw else None,
-        "remH": latest_raw.rem_hours if latest_raw else None,
+        "lightH": round(int(main_ep["light_min"]) / 60.0, 1) if (main_ep and int(main_ep.get("light_min") or 0) > 0) else (sleep_raw.light_hours if sleep_raw else None),
+        "remH": round(int(main_ep["rem_min"]) / 60.0, 1) if (main_ep and int(main_ep.get("rem_min") or 0) > 0) else (sleep_raw.rem_hours if sleep_raw else None),
         "rhr": rhr_bpm,
-        "spo2": latest_raw.spo2_avg if latest_raw else None,
+        "spo2": latest_raw.spo2_avg if (latest_raw and latest_raw.spo2_avg is not None) else (sleep_raw.spo2_avg if sleep_raw else None),
         "stress": stress_info.get("value"),
         "stressAvg": stress_info.get("avg"),
         "stressLevel": stress_info.get("level") or "none",
         "stressHint": stress_info.get("watchHint") or "",
-        "start": str(ep.get("startAt") or "")[11:16] or None,
-        "wake": str(ep.get("wakeupAt") or "")[11:16] or None,
+        "start": main_start or (str(ep.get("startAt") or "")[11:16] or None),
+        "wake": main_wake or (str(ep.get("wakeupAt") or "")[11:16] or None),
+        "lastSleepEndTs": last_sleep_end_ts,
+        "lastSleepAgo": last_sleep_ago,
+        "extraSleepsScope": extra_scope,
+        "extraSleeps": extra_sleeps,
         "weightKg": latest_hh.get("weightTrendKg") or (snap.get("profile") or {}).get("ewma_weight_kg"),
     }
 
@@ -1026,7 +1147,7 @@ def compact_summary_for_rpk(summary: dict[str, Any], *, max_bytes: int = 1750) -
 
     sl = summary.get("sleep")
     if isinstance(sl, dict):
-        out["sleep"] = {
+        sl_out = {
             k: sl.get(k)
             for k in (
                 "date",
@@ -1040,11 +1161,27 @@ def compact_summary_for_rpk(summary: dict[str, Any], *, max_bytes: int = 1750) -
                 "stressLevel",
                 "stressHint",
                 "start",
-                "end",
+                "wake",
+                "lastSleepEndTs",
+                "lastSleepAgo",
+                "extraSleepsScope",
                 "weightKg",
             )
             if sl.get(k) is not None and sl.get(k) != ""
         }
+        es_list = [
+            {
+                "s": str(e.get("s") or "")[:5],
+                "e": str(e.get("e") or "")[:5],
+                "m": int(e.get("m") or 0),
+                "d": str(e.get("d") or "")[:5],
+            }
+            for e in (sl.get("extraSleeps") or [])[:5]
+            if isinstance(e, dict) and e.get("s") and e.get("e")
+        ]
+        if es_list:
+            sl_out["extraSleeps"] = es_list
+        out["sleep"] = sl_out
 
     def _wire_len(obj: dict[str, Any]) -> int:
         return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
@@ -1056,6 +1193,8 @@ def compact_summary_for_rpk(summary: dict[str, Any], *, max_bytes: int = 1750) -
         out["recipes"]["menus"] = []
     if _wire_len(out) > max_bytes and isinstance(out.get("recipes"), dict):
         out["recipes"]["cookbook"] = out["recipes"]["cookbook"][:4]
+    if _wire_len(out) > max_bytes and isinstance(out.get("sleep"), dict) and out["sleep"].get("extraSleeps"):
+        out["sleep"]["extraSleeps"] = out["sleep"]["extraSleeps"][:3]
     if _wire_len(out) > max_bytes and isinstance(out.get("diet"), dict):
         while len(out["diet"].get("meals") or []) > 4 and _wire_len(out) > max_bytes:
             out["diet"]["meals"].pop()

@@ -222,6 +222,12 @@ function writeWatchfaceBridge(onDone) {
       "supp_total=" + supps.length,
       "supp_todo=" + todo.slice(0, 4).join(" / "),
       "sleep_h=" + (s.hours !== null && s.hours !== undefined ? s.hours : "--"),
+      "sleep_start=" + cleanField(s.start || ""),
+      "sleep_wake=" + cleanField(s.wake || ""),
+      "last_sleep_end_ts=" + String(Number(s.lastSleepEndTs) || 0),
+      "last_sleep_ago=" + cleanField(s.lastSleepAgo || ""),
+      "extra_sleep_scope=" + cleanField(s.extraSleepsScope || "since_main"),
+      "extra_sleep_count=" + String(Math.min((s.extraSleeps || []).length, 5)),
       "deep_pct=" + (s.deepPct !== null && s.deepPct !== undefined ? s.deepPct : "--"),
       "rhr=" + (s.rhr !== null && s.rhr !== undefined ? s.rhr : "--"),
       "stress=" + (s.stress !== null && s.stress !== undefined ? s.stress : "--"),
@@ -274,6 +280,22 @@ function writeWatchfaceBridge(onDone) {
           String(Number(ballM) || 0) +
           "|" +
           String(Number(walkM) || 0)
+      );
+    }
+    const extraSleeps = (s.extraSleeps || []).slice(0, 5);
+    for (let i = 0; i < extraSleeps.length; i++) {
+      const es = extraSleeps[i] || {};
+      lines.push(
+        "es" +
+          (i + 1) +
+          "=" +
+          cleanField(es.s || "") +
+          "|" +
+          cleanField(es.e || "") +
+          "|" +
+          String(Number(es.m) || 0) +
+          "|" +
+          cleanField(es.d || "")
       );
     }
     file.writeText({
