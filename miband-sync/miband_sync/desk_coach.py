@@ -258,6 +258,23 @@ class DeskCoach:
                 self._save_state()
             return None
 
+        # 1b. Sleep/Rest Silence Guard: if PC is NOT actively used, never alert when the wrist
+        # shows sleep-kind ticks (>=10%) or near-zero micro-motion (<8%) — prevents buzzing during
+        # light/REM sleep or naps even if HR temporarily blips above resting threshold!
+        slp_ratio = band_state.get("sleep_kind_ratio")
+        mot_ratio = band_state.get("motion_ratio")
+        if not pc_working:
+            likely_sleeping_or_resting = (
+                (slp_ratio is not None and float(slp_ratio) >= 0.10)
+                or (mot_ratio is not None and float(mot_ratio) < 0.08)
+            )
+            if likely_sleeping_or_resting:
+                if self._state.get("sedentaryStartTs") is not None or int(self._state.get("consecutiveAlerts") or 0) > 0:
+                    self._state["sedentaryStartTs"] = None
+                    self._state["consecutiveAlerts"] = 0
+                    self._save_state()
+                return None
+
         # 2. Must have awake-sedentary proof from either wrist or active PC
         band_awake_sed = bstate == "AWAKE_SEDENTARY"
         if not band_awake_sed and not pc_working:

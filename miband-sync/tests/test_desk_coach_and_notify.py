@@ -475,3 +475,49 @@ def test_fetch_activity_files_paginates_past_10_file_band_cap(tmp_path: Path) ->
         assert f.raw in acked
     # Newest live (<20m) chunk MUST stay un-acked so live minutes continue appending safely!
     assert live_fid.raw not in acked
+
+
+def test_desk_coach_stays_silent_during_light_rem_sleep_with_kind1_and_hr70(tmp_path: Path) -> None:
+    """Regression test reproducing 2026-12-16 11:30..16:26 sleep: kind=1/7 alternating, inten=0, hr=62..71, rhr=73."""
+    store = HealthRawStore(tmp_path / "health_raw.db")
+    base_ms = 1_797_392_400_000  # 11:40 CST
+    store.upsert_daily_summaries(
+        [
+            DailySummaryRow(
+                "dev1", "2026-12-16", base_ms, 1998, 73, 76, 58, 108, 98, 96, 99, 36, 25, 50, 217, 213, 4, None, 10, "nas_ble"
+            )
+        ]
+    )
+    # 90 minutes of light/REM sleep: alternating kind=1 & kind=7, zero steps, zero kcal, inten=0, HR 62..71
+    rows = []
+    for i in range(90):
+        kind = 7 if i % 3 == 0 else 1
+        hr = 63 + (i % 9)  # 63..71 bpm (avg ~67, peaking at 71 during REM)
+        rows.append(
+            ActivityMinuteRow("dev1", base_ms + i * 60_000, "2026-12-16", 0, hr, None, None, 0, 0, None, 0, kind, "nas_ble", is_worn=1)
+        )
+    store.upsert_activity_minutes(rows)
+
+    st = store.classify_band_activity_state("dev1", now_ms=base_ms + 90 * 60_000)
+    assert st["state"] == "SLEEP"
+
+    # Even if an extreme REM blip temporarily hits HR=74 with 0 motion and pc_working=False, DeskCoach MUST stay silent!
+    coach = DeskCoach(tmp_path, sedentary_min=55, flow_max_min=70, cooldown_min=45)
+    assert (
+        coach.evaluate(
+            {"state": "AWAKE_SEDENTARY", "sedentary_minutes": 180, "sleep_kind_ratio": 0.25, "motion_ratio": 0.0},
+            now_ts=(base_ms + 90 * 60_000) / 1000.0,
+            pc_presence={"active": False, "locked": True, "idleSec": 1800},
+            local_day="2026-12-16",
+        )
+        is None
+    )
+    assert (
+        coach.evaluate(
+            {"state": "AWAKE_SEDENTARY", "sedentary_minutes": 180, "sleep_kind_ratio": 0.0, "motion_ratio": 0.02},
+            now_ts=(base_ms + 95 * 60_000) / 1000.0,
+            pc_presence=None,
+            local_day="2026-12-16",
+        )
+        is None
+    )
