@@ -13,15 +13,14 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import urllib.error
 import urllib.parse
-import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
 from .aggregator import DailyHealthRecord, aggregate_day
 from .config import Config
+from .http_utils import http_json_request as _http_json
 from .raw_store import HealthRawStore
 
 logger = logging.getLogger("miband_sync.memory_bridge")
@@ -40,43 +39,6 @@ class MemorySyncSummary:
     pushed_failed: int
     dry_run: bool
     details: list[dict[str, Any]]
-
-
-def _http_json(
-    method: str,
-    url: str,
-    *,
-    token: str = "",
-    payload: dict[str, Any] | None = None,
-    timeout: float = 12.0,
-) -> tuple[int, Any]:
-    headers = {"Accept": "application/json"}
-    data: bytes | None = None
-    if payload is not None:
-        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        headers["Content-Type"] = "application/json; charset=utf-8"
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", "replace")
-            try:
-                parsed = json.loads(raw) if raw else {}
-            except json.JSONDecodeError:
-                parsed = {"raw": raw}
-            return int(resp.status), parsed
-    except urllib.error.HTTPError as exc:
-        raw = exc.read().decode("utf-8", "replace")
-        try:
-            parsed = json.loads(raw) if raw else {"error": str(exc)}
-        except json.JSONDecodeError:
-            parsed = {"error": raw or str(exc)}
-        return int(exc.code), parsed
-    except urllib.error.URLError as exc:
-        return 0, {"error": str(exc.reason)}
-    except Exception as exc:
-        return 0, {"error": str(exc)}
 
 
 class MrMemClient:
@@ -447,8 +409,8 @@ def build_daily_memory_episode(
             hrv_max = max(hrv_rows)
             if hrv_avg is None:
                 hrv_avg = int(round(sum(hrv_rows) / len(hrv_rows)))
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Skipping per-day HRV min/max enrichment for %s: %s", day_date, exc)
 
     metrics: dict[str, Any] = {}
     parts: list[str] = []

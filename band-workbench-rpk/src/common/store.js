@@ -2,6 +2,12 @@ import interconnect from "@system.interconnect";
 import storage from "@system.storage";
 import file from "@system.file";
 import app from "@system.app";
+import {
+  cleanBridgeField,
+  connectInterconnect,
+  createAutoCloseGuard,
+  sendInterconnectJson
+} from "../../../rpk-shared/interconnect";
 
 const CACHE_KEY = "workbench_band_v2";
 const SNOOZE_KEY = "workbench_snoozed_nm_v1";
@@ -113,7 +119,7 @@ export function getSelectedNeedsMe() {
 }
 
 function cleanWb(v) {
-  return String(v === null || v === undefined ? "" : v).replace(/[\r\n|]+/g, " ").trim();
+  return cleanBridgeField(v);
 }
 
 function writeWatchfaceBridge(onDone) {
@@ -331,60 +337,28 @@ export function flushThenSync() {
 
 function ensureConn() {
   if (S.conn) return S.conn;
-  try {
-    S.conn = interconnect.instance();
-    S.conn.getReadyState({
-      success: (res) => {
-        S.connStatus = res && res.status === 1 ? "在线" : "离线";
-        notify();
-        if (res && res.status === 1) {
-          flushThenSync();
+  S.conn = connectInterconnect(interconnect, {
+    onStatus: (st) => {
+      S.connStatus = st;
+      notify();
+    },
+    onReady: () => flushThenSync(),
+    onMessage: (msg) => {
+      if (msg && msg.counts && msg.items) {
+        const shouldClose = msg.autoClose === true;
+        S.state = msg;
+        S.connStatus = "在线";
+        const finishAutoClose = createAutoCloseGuard(app, S, shouldClose, 150);
+        saveCache(finishAutoClose);
+        notify(shouldClose ? "静默同步完成" : (msg.actionResult || "已同步"));
+        if (shouldClose && !S.closing) {
+          setTimeout(finishAutoClose, 350);
         }
-      },
-      fail: () => {
-        S.connStatus = "本地";
-        notify();
+      } else if (msg && msg.actionResult) {
+        notify(msg.actionResult);
       }
-    });
-    S.conn.onopen = () => {
-      S.connStatus = "在线";
-      notify();
-      flushThenSync();
-    };
-    S.conn.onclose = () => {
-      S.connStatus = "离线";
-      notify();
-    };
-    S.conn.onmessage = (evt) => {
-      try {
-        const msg = typeof evt.data === "string" ? JSON.parse(evt.data) : evt.data;
-        if (msg && msg.counts && msg.items) {
-          const shouldClose = msg.autoClose === true;
-          S.state = msg;
-          S.connStatus = "在线";
-          const finishAutoClose = () => {
-            if (!shouldClose || S.closing) return;
-            S.closing = true;
-            setTimeout(() => {
-              try {
-                app.terminate();
-              } catch (e) {}
-            }, 150);
-          };
-          saveCache(finishAutoClose);
-          notify(shouldClose ? "静默同步完成" : (msg.actionResult || "已同步"));
-          if (shouldClose && !S.closing) {
-            setTimeout(finishAutoClose, 350);
-          }
-        } else if (msg && msg.actionResult) {
-          notify(msg.actionResult);
-        }
-      } catch (e) {}
-    };
-  } catch (e) {
-    S.connStatus = "本地";
-    notify();
-  }
+    }
+  });
   return S.conn;
 }
 
@@ -442,57 +416,39 @@ export function requestSync(force) {
     return;
   }
   S.lastSyncReqAt = now;
-  try {
-    c.send({
-      data: { cmd: "wb_today" },
-      success: () => notify("同步中..."),
-      fail: () => notify("主机离线")
-    });
-  } catch (e) {
-    notify("发送失败");
-  }
+  sendInterconnectJson(c, { cmd: "wb_today" }, {
+    onSuccess: () => notify("同步中..."),
+    onFail: () => notify("主机离线"),
+    onError: () => notify("发送失败")
+  });
 }
 
 export function sendWbAction(action, taskId) {
   const c = ensureConn();
-  if (!c) {
-    notify("未连主机");
-    return;
-  }
-  try {
-    c.send({
-      data: {
-        cmd: "wb_action",
-        action: action,
-        taskId: taskId || ""
-      },
-      success: () => notify("提交中..."),
-      fail: () => notify("主机离线")
-    });
-  } catch (e) {
-    notify("发送失败");
-  }
+  sendInterconnectJson(c, {
+    cmd: "wb_action",
+    action: action,
+    taskId: taskId || ""
+  }, {
+    onOffline: () => notify("未连主机"),
+    onSuccess: () => notify("提交中..."),
+    onFail: () => notify("主机离线"),
+    onError: () => notify("发送失败")
+  });
 }
 
 export function sendWbDecision(requestId, itemType, decision, label) {
   const c = ensureConn();
-  if (!c) {
-    notify("未连主机");
-    return;
-  }
-  try {
-    c.send({
-      data: {
-        cmd: "wb_decision",
-        requestId: requestId || "",
-        itemType: itemType || "human_action",
-        decision: decision || "approve_rec",
-        label: label || ""
-      },
-      success: () => notify("拍板提交中..."),
-      fail: () => notify("主机离线")
-    });
-  } catch (e) {
-    notify("发送失败");
-  }
+  sendInterconnectJson(c, {
+    cmd: "wb_decision",
+    requestId: requestId || "",
+    itemType: itemType || "human_action",
+    decision: decision || "approve_rec",
+    label: label || ""
+  }, {
+    onOffline: () => notify("未连主机"),
+    onSuccess: () => notify("拍板提交中..."),
+    onFail: () => notify("主机离线"),
+    onError: () => notify("发送失败")
+  });
 }

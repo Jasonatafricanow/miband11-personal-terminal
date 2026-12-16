@@ -23,7 +23,6 @@ from .daemon import (
     maybe_auto_push_once,
 )
 from .desk_coach import DeskCoach, FocusSessionStore, load_pc_presence
-from .football_web import run_football_web
 from .gb_importer import import_gadgetbridge_file
 from .intervention_agent import run_proactive_health_cycle
 from .mcp_server import MiBandMcpServer
@@ -31,6 +30,7 @@ from .memory_bridge import sync_days_to_mrmem, sync_days_to_statebar
 from .miwear_ble import load_auth_key, redact_auth_key
 from .raw_store import HealthRawStore
 from .server import IngestPipeline, run_server
+from .web_console import run_web_console
 from .webhook_pusher import push_days_to_nutrition
 from .watchface_builder import build_dashboard_watchface
 from .workbench_bridge import build_workbench_summary
@@ -71,9 +71,13 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("scan-inbox", help="Run one-shot scan of inbox directory (SMB / Feiniu Sync)")
     sub.add_parser("serve", help="Run HTTP ingest/query server + inbox folder watcher")
 
-    p_fbw = sub.add_parser("football-web", help="Run Porcelain Light Football Readiness LAN web console")
-    p_fbw.add_argument("--host", default="0.0.0.0", help="Listen host (default 0.0.0.0 for LAN phone access)")
-    p_fbw.add_argument("--port", type=int, default=8788, help="Listen port (default 8788)")
+    p_wc = sub.add_parser(
+        "web-console",
+        aliases=["football-web"],
+        help="Run unified Readiness, Mobile Bridge & AI Health Agent HTTP console (:8788)",
+    )
+    p_wc.add_argument("--host", default="0.0.0.0", help="Listen host (default 0.0.0.0 for LAN phone access)")
+    p_wc.add_argument("--port", type=int, default=8788, help="Listen port (default 8788)")
 
     p_ble = sub.add_parser("ble-probe", help="Phase 2: safe read-only BLE scan & GATT inspector on NAS hci0")
     p_ble.add_argument("--adapter", default="", help="BlueZ adapter (default from MIBAND_BLE_ADAPTER / hci0)")
@@ -268,8 +272,8 @@ def main(argv: list[str] | None = None) -> int:
         run_server(config, store)
         return 0
 
-    if args.cmd == "football-web":
-        run_football_web(config, store, host=args.host, port=args.port)
+    if args.cmd in ("web-console", "football-web"):
+        run_web_console(config, store, host=args.host, port=args.port)
         return 0
 
     if args.cmd == "ble-probe":

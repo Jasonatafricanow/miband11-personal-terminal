@@ -19,8 +19,6 @@ import json
 import logging
 import os
 import time
-import urllib.error
-import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -29,6 +27,7 @@ from .aggregator import aggregate_day
 from .config import Config
 from .desk_coach import DeskCoach, load_pc_presence
 from .football_bridge import build_football_dashboard_data
+from .http_utils import post_json
 from .memory_bridge import MrMemClient, StatebarClient, writeback_intervention_episode
 from .mobile_bridge import _is_phone_away_from_home, enqueue_mobile_outbox_command, load_mobile_host_state
 from .raw_store import HealthRawStore
@@ -604,20 +603,9 @@ def _call_openai_compatible_llm(
             {"role": "user", "content": user_prompt},
         ],
     }
-    headers = {
-        "Content-Type": "application/json; charset=utf-8",
-        "Accept": "application/json",
-    }
-    if config.agent_llm_api_key:
-        headers["Authorization"] = f"Bearer {config.agent_llm_api_key}"
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8", "replace"))
+    status, data = post_json(url, payload, token=config.agent_llm_api_key, timeout=timeout)
+    if not (200 <= status < 300):
+        raise RuntimeError(f"LLM HTTP {status}: {data}")
     content = (
         (((data.get("choices") or [{}])[0]).get("message") or {}).get("content")
         if isinstance(data, dict)
@@ -920,13 +908,10 @@ def run_proactive_health_cycle(
                 if webhook_fn is not None:
                     wh_status, wh_body = webhook_fn(config.agent_webhook_url, config.agent_webhook_token, wh_payload)
                 else:
-                    from .memory_bridge import _http_json
-
-                    wh_status, wh_body = _http_json(
-                        "POST",
+                    wh_status, wh_body = post_json(
                         config.agent_webhook_url,
+                        wh_payload,
                         token=config.agent_webhook_token,
-                        payload=wh_payload,
                         timeout=10.0,
                     )
                 dispatch["webhookSent"] = 200 <= int(wh_status) < 300

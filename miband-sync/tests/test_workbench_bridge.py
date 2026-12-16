@@ -235,3 +235,37 @@ def test_workbench_loads_needs_me_items_from_sqlite(tmp_path: Path) -> None:
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_workbench_logs_schema_drift_instead_of_silent_pass(tmp_path: Path, caplog: Any) -> None:
+    """Ensure missing tables and column drift emit explicit warnings rather than silent pass."""
+    from miband_sync.workbench_bridge import _load_needs_me_items
+
+    # 1. Partial schema: approval_requests missing expected columns -> WARNING logged + diagnostic recorded
+    db_path = tmp_path / "drifted.sqlite"
+    conn = sqlite3.connect(db_path)
+    conn.execute("CREATE TABLE approval_requests (id TEXT, status TEXT)")
+    conn.commit()
+    conn.close()
+
+    warnings: list[str] = []
+    with caplog.at_level("WARNING", logger="miband_sync.workbench_bridge"):
+        items = _load_needs_me_items(db_path, warnings_out=warnings)
+
+    assert items == []
+    assert any(w.startswith("schema_error:approval_requests:") for w in warnings)
+    assert "missing_table:human_action_requests" in warnings
+    assert any("schema mismatch querying approval_requests" in rec.message for rec in caplog.records)
+
+
+def test_web_console_external_html_and_football_facade() -> None:
+    """Verify HTML template is externalized and football_web remains a compatible facade."""
+    from miband_sync import football_web, web_console
+
+    html = web_console.load_console_html()
+    assert "<!doctype html>" in html.lower()
+    assert len(html) > 20_000
+    assert football_web.HTML_PAGE == html
+    assert football_web.make_football_handler is web_console.make_console_handler
+    assert football_web.run_football_web is web_console.run_web_console
+

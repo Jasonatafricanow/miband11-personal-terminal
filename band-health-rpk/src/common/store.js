@@ -2,6 +2,12 @@ import interconnect from "@system.interconnect";
 import storage from "@system.storage";
 import file from "@system.file";
 import app from "@system.app";
+import {
+  cleanBridgeField,
+  connectInterconnect,
+  createAutoCloseGuard,
+  sendInterconnectJson
+} from "../../../rpk-shared/interconnect";
 
 const CACHE_KEY = "health_band_summary_v2";
 const PENDING_CURSOR_KEY = "wf_pending_dose_cursor_v1";
@@ -113,7 +119,7 @@ export function getConnStatus() {
 }
 
 function cleanField(val) {
-  return String(val === null || val === undefined ? "" : val).replace(/[\r\n|]+/g, " ").trim();
+  return cleanBridgeField(val);
 }
 
 function calcExMin(kcal, weightKg) {
@@ -451,61 +457,29 @@ export function saveCache(onBridgeDone) {
 
 function ensureConn() {
   if (HS.conn) return HS.conn;
-  try {
-    HS.conn = interconnect.instance();
-    HS.conn.getReadyState({
-      success: (res) => {
-        HS.connStatus = res && res.status === 1 ? "在线" : "离线";
-        notify();
-        if (res && res.status === 1) {
-          flushThenSync();
+  HS.conn = connectInterconnect(interconnect, {
+    onStatus: (st) => {
+      HS.connStatus = st;
+      notify();
+    },
+    onReady: () => flushThenSync(),
+    onMessage: (msg) => {
+      if (msg && msg.diet && msg.sleep) {
+        const shouldClose = msg.autoClose === true;
+        hydrateDietExercise(msg);
+        HS.state = msg;
+        HS.connStatus = "在线";
+        const finishAutoClose = createAutoCloseGuard(app, HS, shouldClose, 150);
+        saveCache(finishAutoClose);
+        notify(shouldClose ? "静默同步完成" : "已同步");
+        if (shouldClose && !HS.closing) {
+          setTimeout(finishAutoClose, 350);
         }
-      },
-      fail: () => {
-        HS.connStatus = "本地";
-        notify();
+      } else if (msg && msg.actionResult) {
+        notify(msg.actionResult);
       }
-    });
-    HS.conn.onopen = () => {
-      HS.connStatus = "在线";
-      notify();
-      flushThenSync();
-    };
-    HS.conn.onclose = () => {
-      HS.connStatus = "离线";
-      notify();
-    };
-    HS.conn.onmessage = (evt) => {
-      try {
-        const msg = typeof evt.data === "string" ? JSON.parse(evt.data) : evt.data;
-        if (msg && msg.diet && msg.sleep) {
-          const shouldClose = msg.autoClose === true;
-          hydrateDietExercise(msg);
-          HS.state = msg;
-          HS.connStatus = "在线";
-          const finishAutoClose = () => {
-            if (!shouldClose || HS.closing) return;
-            HS.closing = true;
-            setTimeout(() => {
-              try {
-                app.terminate();
-              } catch (e) {}
-            }, 150);
-          };
-          saveCache(finishAutoClose);
-          notify(shouldClose ? "静默同步完成" : "已同步");
-          if (shouldClose && !HS.closing) {
-            setTimeout(finishAutoClose, 350);
-          }
-        } else if (msg && msg.actionResult) {
-          notify(msg.actionResult);
-        }
-      } catch (e) {}
-    };
-  } catch (e) {
-    HS.connStatus = "本地";
-    notify();
-  }
+    }
+  });
   return HS.conn;
 }
 
@@ -543,15 +517,11 @@ export function requestSync(force) {
     return;
   }
   HS.lastSyncReqAt = now;
-  try {
-    c.send({
-      data: { cmd: "get_summary" },
-      success: () => notify("同步中..."),
-      fail: () => notify("主机离线")
-    });
-  } catch (e) {
-    notify("发送失败");
-  }
+  sendInterconnectJson(c, { cmd: "get_summary" }, {
+    onSuccess: () => notify("同步中..."),
+    onFail: () => notify("主机离线"),
+    onError: () => notify("发送失败")
+  });
 }
 
 export function toggleSupplement(idx) {

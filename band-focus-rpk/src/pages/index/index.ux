@@ -203,8 +203,11 @@ import storage from "@system.storage";
 import sensor from "@system.sensor";
 import vibrator from "@system.vibrator";
 import brightness from "@system.brightness";
+import app from "@system.app";
+import { connectInterconnect, sendInterconnectJson } from "../../../../rpk-shared/interconnect";
 
 const LOCAL_KEY = "focus_pomodoro_v2";
+const IDLE_AUTO_EXIT_MS = 120000; // Auto-exit to watchface if idle for 2 min without starting a session
 // Calibrated from dual real-device Band 11 (4.100.161) probes:
 // Vela exposes 3-axis accelerometer (~20Hz @ "ui"), static gravity baseline g0 ~= 9.27 m/s^2,
 // gyro callback = 0, stepCounter = failCode 203. All high-rate buffers live outside `private`
@@ -212,6 +215,9 @@ const LOCAL_KEY = "focus_pomodoro_v2";
 const DEFAULT_G0 = 9.30;
 let _brk = null;
 let _kb = null;
+let _idleTimer = null;
+let _idleDeadlineMs = 0;
+let _expiredWakeTimer = null;
 const BREAK_STEPS = [
   { title: "站立扩胸呼吸", desc: "吸气4秒 · 停4秒 · 慢呼6秒" },
   { title: "肩颈画圈放松", desc: "双肩向后绕环，左右轻转颈部" },
@@ -228,7 +234,7 @@ function fmtMMSS(sec) {
 
 export default {
   private: {
-    tab: "focus",
+    tab: "break",
     conn: null,
     connStatus: "离线",
     toast: "",
@@ -294,17 +300,88 @@ export default {
   onInit() {
     this.loadLocal();
     this.initConn();
+    this.scheduleIdleAutoExit(IDLE_AUTO_EXIT_MS);
   },
 
   onShow() {
     this.loadLocal();
-    this.syncFocusState();
     this.refreshFocusDisplay();
+    if (!this.isSessionBusy() && _idleDeadlineMs > 0 && Date.now() >= _idleDeadlineMs) {
+      // Vela may pause JS timers while screen is off: exit back to watchface unless a fresh
+      // pendingAlert arrives from NAS within 800ms.
+      this.armExpiredWakeExit(800);
+    } else if (!this.isSessionBusy()) {
+      const rem = _idleDeadlineMs > Date.now() ? Math.max(1000, _idleDeadlineMs - Date.now()) : IDLE_AUTO_EXIT_MS;
+      this.scheduleIdleAutoExit(rem);
+    }
+    this.syncFocusState();
   },
 
   onDestroy() {
+    this.cancelIdleAutoExit();
     this.stopFocusTicker();
     this.stopAllImu();
+  },
+
+  isSessionBusy() {
+    return this.breakPhase === "running" || this.kbPhase === "running" || this.focusRunning;
+  },
+
+  cancelIdleAutoExit() {
+    if (_idleTimer) {
+      clearTimeout(_idleTimer);
+      _idleTimer = null;
+    }
+    if (_expiredWakeTimer) {
+      clearTimeout(_expiredWakeTimer);
+      _expiredWakeTimer = null;
+    }
+    _idleDeadlineMs = 0;
+  },
+
+  armExpiredWakeExit(graceMs) {
+    if (_expiredWakeTimer) {
+      clearTimeout(_expiredWakeTimer);
+      _expiredWakeTimer = null;
+    }
+    _expiredWakeTimer = setTimeout(() => {
+      _expiredWakeTimer = null;
+      if (!this.isSessionBusy() && _idleDeadlineMs > 0 && Date.now() >= _idleDeadlineMs) {
+        this.exitToWatchface();
+      }
+    }, graceMs || 800);
+  },
+
+  scheduleIdleAutoExit(delayMs) {
+    if (_idleTimer) {
+      clearTimeout(_idleTimer);
+      _idleTimer = null;
+    }
+    if (_expiredWakeTimer) {
+      clearTimeout(_expiredWakeTimer);
+      _expiredWakeTimer = null;
+    }
+    if (this.isSessionBusy()) {
+      _idleDeadlineMs = 0;
+      return;
+    }
+    const ms = Math.max(1000, Number(delayMs) || IDLE_AUTO_EXIT_MS);
+    _idleDeadlineMs = Date.now() + ms;
+    _idleTimer = setTimeout(() => {
+      _idleTimer = null;
+      if (!this.isSessionBusy() && _idleDeadlineMs > 0 && Date.now() >= _idleDeadlineMs - 500) {
+        this.exitToWatchface();
+      }
+    }, ms);
+  },
+
+  exitToWatchface() {
+    this.cancelIdleAutoExit();
+    this.stopFocusTicker();
+    this.stopAllImu();
+    try {
+      app.terminate();
+    } catch (e) {}
   },
 
   showToast(msg) {
@@ -383,6 +460,8 @@ export default {
             if (p.focusEndTsMs && p.focusEndTsMs > Date.now()) {
               this.focusEndTsMs = p.focusEndTsMs;
               this.focusRunning = true;
+              this.tab = "focus";
+              this.cancelIdleAutoExit();
               this.ensureFocusTicker();
             } else {
               this.focusEndTsMs = 0;
@@ -397,88 +476,72 @@ export default {
 
   initConn() {
     if (this.conn) return;
-    try {
-      this.conn = interconnect.instance();
-      this.conn.getReadyState({
-        success: (res) => {
-          this.connStatus = res && res.status === 1 ? "在线" : "离线";
-          if (res && res.status === 1) this.syncFocusState();
-        },
-        fail: () => {
-          this.connStatus = "本地";
-        }
-      });
-      this.conn.onopen = () => {
-        this.connStatus = "在线";
-        this.syncFocusState();
-      };
-      this.conn.onclose = () => {
-        this.connStatus = "离线";
-      };
-      this.conn.onmessage = (evt) => {
-        try {
-          const msg = typeof evt.data === "string" ? JSON.parse(evt.data) : evt.data;
-          if (msg && msg.kind === "focus_state") {
-            this.connStatus = "在线";
-            this.nowId = msg.nowId || "";
-            this.nowTitle = msg.nowTitle || "";
-            this.seatedMin = Number(msg.seatedMin) || 0;
-            this.waterRem = msg.waterRem !== undefined ? Number(msg.waterRem) : this.waterRem;
-            this.todayPomodoros = Number(msg.todayPomodoros) || 0;
-            this.todayBreaks = Number(msg.todayBreaks) || 0;
-            this.todayKbSets = Number(msg.todayKbSets) || 0;
-            this.todayKbReps = Number(msg.todayKbReps) || 0;
-            this.todayKbVolKg = Number(msg.todayKbVolKg) || 0;
-            if (msg.kbWeightKg) this.kbWeightKg = Number(msg.kbWeightKg) || this.kbWeightKg;
-            this.stressVal = msg.stressVal ? Number(msg.stressVal) : 0;
-            this.stressLevel = msg.stressLevel || "none";
-            this.stressHint = msg.stressHint || "";
-            this.stressRecMin = Number(msg.stressRecMin) || 0;
-            if (!this.focusRunning && !this.userPickedDur && this.stressLevel === "warn" && this.stressRecMin === 15 && this.presetMin > 15) {
-              this.presetMin = 15;
-            }
-            if (this.stressLevel !== "high") {
-              this.stressWarnedOnce = false;
-            }
-            if (msg.lastFocusScore && msg.lastFocusScore.score !== undefined) {
-              const sc = msg.lastFocusScore;
-              this.lastScoreText = "上次 " + sc.score + "分(" + (sc.grade || "A") + ") · " + (sc.relLabel || "");
-              this.lastScoreSub = sc.summary || "";
-            }
-            if (msg.active && msg.active.endTsMs && msg.active.endTsMs > Date.now()) {
-              this.focusEndTsMs = msg.active.endTsMs;
-              this.focusRunning = true;
-              this.ensureFocusTicker();
-            } else if (this.focusRunning && this.focusEndTsMs <= Date.now()) {
-              this.focusRunning = false;
-              this.focusEndTsMs = 0;
-            }
-            if (msg.pendingAlert && msg.pendingAlert.title) {
-              const pa = msg.pendingAlert;
-              this.alertTitle = pa.title || "";
-              this.alertBody = pa.body || "";
-              if (pa.tab && this.breakPhase !== "running" && this.kbPhase !== "running") {
-                this.tab = pa.tab;
-              }
-              this.buzz("short");
-              this.showToast(pa.title);
-            }
-            this.saveLocal();
-            this.refreshFocusDisplay();
-            if (msg.actionResult) this.showToast(msg.actionResult);
+    this.conn = connectInterconnect(interconnect, {
+      onStatus: (st) => {
+        this.connStatus = st;
+      },
+      onReady: () => this.syncFocusState(),
+      onMessage: (msg) => {
+        if (msg && msg.kind === "focus_state") {
+          this.connStatus = "在线";
+          this.nowId = msg.nowId || "";
+          this.nowTitle = msg.nowTitle || "";
+          this.seatedMin = Number(msg.seatedMin) || 0;
+          this.waterRem = msg.waterRem !== undefined ? Number(msg.waterRem) : this.waterRem;
+          this.todayPomodoros = Number(msg.todayPomodoros) || 0;
+          this.todayBreaks = Number(msg.todayBreaks) || 0;
+          this.todayKbSets = Number(msg.todayKbSets) || 0;
+          this.todayKbReps = Number(msg.todayKbReps) || 0;
+          this.todayKbVolKg = Number(msg.todayKbVolKg) || 0;
+          if (msg.kbWeightKg) this.kbWeightKg = Number(msg.kbWeightKg) || this.kbWeightKg;
+          this.stressVal = msg.stressVal ? Number(msg.stressVal) : 0;
+          this.stressLevel = msg.stressLevel || "none";
+          this.stressHint = msg.stressHint || "";
+          this.stressRecMin = Number(msg.stressRecMin) || 0;
+          if (!this.focusRunning && !this.userPickedDur && this.stressLevel === "warn" && this.stressRecMin === 15 && this.presetMin > 15) {
+            this.presetMin = 15;
           }
-        } catch (e) {}
-      };
-    } catch (e) {
-      this.connStatus = "本地";
-    }
+          if (this.stressLevel !== "high") {
+            this.stressWarnedOnce = false;
+          }
+          if (msg.lastFocusScore && msg.lastFocusScore.score !== undefined) {
+            const sc = msg.lastFocusScore;
+            this.lastScoreText = "上次 " + sc.score + "分(" + (sc.grade || "A") + ") · " + (sc.relLabel || "");
+            this.lastScoreSub = sc.summary || "";
+          }
+          if (msg.active && msg.active.endTsMs && msg.active.endTsMs > Date.now()) {
+            this.focusEndTsMs = msg.active.endTsMs;
+            this.focusRunning = true;
+            this.cancelIdleAutoExit();
+            this.ensureFocusTicker();
+          } else if (this.focusRunning && this.focusEndTsMs <= Date.now()) {
+            this.focusRunning = false;
+            this.focusEndTsMs = 0;
+          }
+          if (msg.pendingAlert && msg.pendingAlert.title) {
+            const pa = msg.pendingAlert;
+            this.alertTitle = pa.title || "";
+            this.alertBody = pa.body || "";
+            if (pa.tab && this.breakPhase !== "running" && this.kbPhase !== "running") {
+              this.tab = pa.tab;
+            }
+            this.scheduleIdleAutoExit(IDLE_AUTO_EXIT_MS);
+            this.buzz("short");
+            this.showToast(pa.title);
+          } else if (_expiredWakeTimer && !this.isSessionBusy() && _idleDeadlineMs > 0 && Date.now() >= _idleDeadlineMs) {
+            this.exitToWatchface();
+            return;
+          }
+          this.saveLocal();
+          this.refreshFocusDisplay();
+          if (msg.actionResult) this.showToast(msg.actionResult);
+        }
+      }
+    });
   },
 
   sendCmd(data) {
-    if (!this.conn) return;
-    try {
-      this.conn.send({ data: data });
-    } catch (e) {}
+    sendInterconnectJson(this.conn, data);
   },
 
   syncFocusState() {
@@ -491,6 +554,7 @@ export default {
       return;
     }
     this.tab = t;
+    this.scheduleIdleAutoExit(IDLE_AUTO_EXIT_MS);
   },
 
   // ---- Tab 1: Pomodoro ----
@@ -500,6 +564,7 @@ export default {
     this.presetMin = m;
     this.focusTimeStr = fmtMMSS(m * 60);
     this.saveLocal();
+    this.scheduleIdleAutoExit(IDLE_AUTO_EXIT_MS);
   },
 
   refreshFocusDisplay() {
@@ -515,6 +580,7 @@ export default {
         setTimeout(() => this.buzz(450), 650);
         this.showToast("专注完成 · 正在拉取评分");
         setTimeout(() => this.syncFocusState(), 1200);
+        this.scheduleIdleAutoExit(IDLE_AUTO_EXIT_MS);
       } else {
         this.focusTimeStr = fmtMMSS(rem);
       }
@@ -548,6 +614,7 @@ export default {
     const mins = this.presetMin || 25;
     this.focusEndTsMs = Date.now() + mins * 60 * 1000;
     this.focusRunning = true;
+    this.cancelIdleAutoExit();
     this.saveLocal();
     this.ensureFocusTicker();
     this.refreshFocusDisplay();
@@ -569,6 +636,7 @@ export default {
     this.refreshFocusDisplay();
     this.sendCmd({ cmd: "focus_stop" });
     this.showToast("正在结算专注分...");
+    this.scheduleIdleAutoExit(IDLE_AUTO_EXIT_MS);
   },
 
   // ---- Shared 3-Axis Calibrated Sensor Lifecycle ----
@@ -594,6 +662,7 @@ export default {
   //   - Walk/Cup:   mean - g0 < 2.5 & std >= 1.75 & 320..950ms cadence peaks (regularity-gated)
   // Step 3 walking audit STRICTLY isolates Step 3's own steps (zero bleed from Step 2 arm circles).
   startBreak() {
+    this.cancelIdleAutoExit();
     this.stopAllImu();
     this.alertTitle = "";
     this.alertBody = "";
@@ -836,6 +905,7 @@ export default {
     this.stopAllImu();
     this.breakPhase = "idle";
     this.showToast("已取消拉伸");
+    this.scheduleIdleAutoExit(IDLE_AUTO_EXIT_MS);
   },
 
   finishBreak() {
@@ -886,6 +956,7 @@ export default {
       stepAudit: this.stepAuditLine,
       drankWater: false
     });
+    this.scheduleIdleAutoExit(IDLE_AUTO_EXIT_MS);
   },
 
   logBreakWater() {
@@ -895,10 +966,12 @@ export default {
     this.sendCmd({ cmd: "log_water", delta: 1 });
     this.buzz(150);
     this.showToast("✓ 喝水 +1（将同步表盘）");
+    this.scheduleIdleAutoExit(IDLE_AUTO_EXIT_MS);
   },
 
   resetBreak() {
     this.breakPhase = "idle";
+    this.scheduleIdleAutoExit(IDLE_AUTO_EXIT_MS);
   },
 
   // ---- Tab 3: Daily 2-Min Kettlebell Quick Strength (Calibrated Non-Reactive 3-Axis 20Hz Rep Counter) ----
@@ -906,9 +979,11 @@ export default {
     if (this.kbPhase === "running") return;
     this.kbWeightKg = w;
     this.saveLocal();
+    this.scheduleIdleAutoExit(IDLE_AUTO_EXIT_MS);
   },
 
   startKb() {
+    this.cancelIdleAutoExit();
     this.stopAllImu();
     this.kbPhase = "running";
     this.kbRemSec = 120;
@@ -1004,10 +1079,12 @@ export default {
       peakG: Number(peakG.toFixed(2)),
       paceRpm: paceVal
     });
+    this.scheduleIdleAutoExit(IDLE_AUTO_EXIT_MS);
   },
 
   resetKb() {
     this.kbPhase = "idle";
+    this.scheduleIdleAutoExit(IDLE_AUTO_EXIT_MS);
   }
 };
 </script>
