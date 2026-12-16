@@ -27,6 +27,12 @@ from .gb_importer import import_gadgetbridge_file
 from .intervention_agent import run_proactive_health_cycle
 from .mcp_server import MiBandMcpServer
 from .memory_bridge import sync_days_to_mrmem, sync_days_to_statebar
+from .memory_governance import (
+    approve_and_commit_proposal,
+    generate_action_record_proposal,
+    list_action_proposals,
+    rollback_action_proposal,
+)
 from .miwear_ble import load_auth_key, redact_auth_key
 from .raw_store import HealthRawStore
 from .server import IngestPipeline, run_server
@@ -207,6 +213,26 @@ def main(argv: list[str] | None = None) -> int:
     p_smem.add_argument("--since", default=None, help="Only consider dates >= YYYY-MM-DD")
     p_smem.add_argument("--force", action="store_true", help="Re-send even if payload hash unchanged")
     p_smem.add_argument("--dry-run", action="store_true", help="Preview episodes without HTTP POST")
+
+    p_mprop = sub.add_parser("memory-propose", help="Generate a reviewable Daily Action Record draft (DRAFT; never writes MR-Mem)")
+    p_mprop.add_argument("--date", default="", help="Optional YYYY-MM-DD date (default: today)")
+    p_mprop.add_argument("--force", action="store_true", help="Create a new revision even if source hash unchanged")
+
+    p_mlist = sub.add_parser("memory-list", help="List staged/certified/committed/rolled-back Daily Action Record proposals")
+    p_mlist.add_argument("--status", default="", help="Filter by status (DRAFT|EDITED|APPROVED|COMMITTED|ROLLED_BACK|SUPERSEDED)")
+    p_mlist.add_argument("--date", default="", help="Filter by YYYY-MM-DD")
+    p_mlist.add_argument("--limit", type=int, default=20, help="Max rows")
+
+    p_mapp = sub.add_parser("memory-approve", help="Certify an Action Record proposal and optionally commit to MR-Mem")
+    p_mapp.add_argument("proposal_id", help="Proposal ID (e.g. mp-20261216-r1-xxxxxx)")
+    p_mapp.add_argument("--actor", default="owner", help="Certifying actor name")
+    p_mapp.add_argument("--note", default="", help="Approval note")
+    p_mapp.add_argument("--no-commit", action="store_true", help="Only mark APPROVED without POSTing to MR-Mem yet")
+
+    p_mrb = sub.add_parser("memory-rollback", help="Roll back a proposal and physically purge its MR-Mem session if committed")
+    p_mrb.add_argument("proposal_id", help="Proposal ID to roll back")
+    p_mrb.add_argument("--reason", required=True, help="Mandatory audit reason for rollback")
+    p_mrb.add_argument("--actor", default="owner", help="Operator name")
 
     p_agent = sub.add_parser("run-health-agent", help="Run proactive health intervention closed-loop (EWMA -> MR-Mem -> Guardrail -> Band)")
     p_agent.add_argument("--date", default="", help="Optional YYYY-MM-DD anchor date")
@@ -991,6 +1017,50 @@ def main(argv: list[str] | None = None) -> int:
             failed += sb_res.pushed_failed
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0 if failed == 0 else 1
+
+    if args.cmd == "memory-propose":
+        res = generate_action_record_proposal(
+            store,
+            config,
+            day_date=args.date.strip() or None,
+            actor="cli_algorithm",
+            force_new=bool(args.force),
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "memory-list":
+        res = list_action_proposals(
+            store,
+            status=args.status.strip() or None,
+            day_date=args.date.strip() or None,
+            limit=args.limit,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "memory-approve":
+        res = approve_and_commit_proposal(
+            store,
+            config,
+            args.proposal_id,
+            actor=args.actor,
+            note=args.note,
+            commit_to_mrmem=not bool(args.no_commit),
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "memory-rollback":
+        res = rollback_action_proposal(
+            store,
+            config,
+            args.proposal_id,
+            actor=args.actor,
+            reason=args.reason,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
 
     if args.cmd == "run-health-agent":
         res = run_proactive_health_cycle(

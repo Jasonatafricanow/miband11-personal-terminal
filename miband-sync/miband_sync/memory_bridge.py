@@ -121,6 +121,43 @@ class MrMemClient:
             "requestId": request_id,
             "userId": payload["user_id"],
             "scope": payload["scope"],
+            "sessionId": session_id,
+            "windowId": str(body.get("window_id") or "") if isinstance(body, dict) else "",
+            "response": body,
+        }
+
+    def purge_session(
+        self,
+        *,
+        session_id: str,
+        user_id: str | None = None,
+        scope: str | None = None,
+        strict_retract_contaminated_sb: bool = True,
+    ) -> dict[str, Any]:
+        """Physically cascade-delete & zero a single committed session via `POST /v1/memory/purge`."""
+        sid = str(session_id or "").strip()
+        if not sid:
+            return {"ok": False, "status": 400, "error": "session_id is required for purge"}
+        payload: dict[str, Any] = {
+            "user_id": (user_id or self.user_id).strip(),
+            "scope": (scope or self.scope).strip(),
+            "session_id": sid,
+            "strict_retract_contaminated_sb": bool(strict_retract_contaminated_sb),
+        }
+        status, body = _http_json(
+            "POST",
+            f"{self.base_url}/v1/memory/purge",
+            token=self.token,
+            payload=payload,
+            timeout=self.timeout,
+        )
+        ok = 200 <= status < 300 and isinstance(body, dict) and not body.get("error")
+        return {
+            "ok": ok,
+            "status": status,
+            "userId": payload["user_id"],
+            "scope": payload["scope"],
+            "sessionId": sid,
             "response": body,
         }
 
@@ -484,11 +521,37 @@ def sync_days_to_mrmem(
     since: str | None = None,
     force: bool = False,
     dry_run: bool = False,
+    allow_uncertified_direct: bool = False,
     now_dt: datetime | None = None,
     client: MrMemClient | None = None,
 ) -> MemorySyncSummary:
-    """Idempotently ingest daily physiological telemetry digests into MR-Mem TrueSpan v4.1.1."""
+    """Idempotently ingest daily physiological telemetry digests into MR-Mem TrueSpan v4.1.1.
+
+    By default (`config.mrmem_require_approval=True`), raw uncertified direct writes are blocked
+    so production writes must go through the Action Record Proposal -> Auth Approval -> Commit
+    governance pipeline (`memory_governance.py`).
+    """
     target_dates = dates if dates is not None else store.list_all_dates(device_id=config.device_id, since=since)
+    if config.mrmem_require_approval and not dry_run and not allow_uncertified_direct:
+        return MemorySyncSummary(
+            target=MRMEM_TARGET,
+            considered_days=len(target_dates),
+            skipped_unchanged=0,
+            skipped_empty=0,
+            pushed_ok=0,
+            pushed_failed=0,
+            dry_run=False,
+            details=[
+                {
+                    "blocked": True,
+                    "reason": "approval_required",
+                    "message": (
+                        "MRMEM_REQUIRE_APPROVAL is enabled: generate a daily Action Record proposal "
+                        "and explicitly approve it before committing to MR-Mem."
+                    ),
+                }
+            ],
+        )
     pending: list[tuple[dict[str, Any], str]] = []
     skipped_unchanged = 0
     skipped_empty = 0

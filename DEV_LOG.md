@@ -360,6 +360,10 @@
    - **前后端解耦 + 统一 HTTP 底座**：抽离 `miband_sync/http_utils.py` 统一收拢 6 处重复 `urllib.request` 客户端（`workbench_bridge` / `band_bridge` / `webhook_pusher` / `memory_bridge` / `intervention_agent`）与双 HTTP 服务端（`web_console.py` / `server.py`）的 `JsonHttpHandlerMixin` 响应、包体限制与常量时间 Bearer 鉴权样板；将原 `football_web.py` 中 1,051 行内联 HTML 完整拆至 `miband_sync/web_assets/readiness_console.html`（已配置 `pyproject.toml` 打包），主服务正名为 `web_console.py` + `miband-sync web-console`，`football_web.py` 保留为 24 行向后兼容门面。
    - **消除桥接层静默吞异常**：移除 `workbench_bridge.py` 中全部 3 处 `except sqlite3.OperationalError: pass`，改为启动前检查 `sqlite_master` 表集合 + 区分可选表缺失与列漂移显式打 `WARNING` 并输出诊断列表；同步清理 `band_bridge.py`、`football_bridge.py`、`mobile_bridge.py`、`memory_bridge.py` 的裸 `except: pass` 静默吞错。
    - **快应用公共通信抽离**：抽离 `rpk-shared/interconnect.js`，统一 4 套 `band-*-rpk` 快应用的 `@system.interconnect` 生命周期、JSON 解帧、`wf_data.txt` 字段清洗与 150ms 静默 `autoClose`，经实机 Vela `aiot build` 编译与 Node ESM 断言双验证；全套 Python 单测增至 **`88 passed`**，脱敏扫描 `PRIVACY_SCAN_CLEAN`。
+6. **生产级 MR-Mem 长期记忆准入与物理回滚治理（`memory_governance.py`）**：
+   - **默认阻断未经认定的原始体征裸写**：新增 `MRMEM_REQUIRE_APPROVAL=true` 默认硬闸门与独立 `MRMEM_APPROVER_TOKEN` 鉴权（环回与 MCP 同样强校，防止 Agent 自批）。
+   - **先生成 7 源行动记录草稿，再认定入库**：新增 SQLite `memory_proposals` + `memory_proposal_audit` 治理账本与 7 个 `/api/memory/proposals/*` 接口、2 个治理 MCP 工具（总计 9 个工具）及 4 个 CLI 子命令，保留算法原始快照支持前后 Diff 审计与分段修正。
+   - **独立物理回滚与原子修订（`r+1`）**：对接 MR-Mem `POST /v1/memory/purge`（`strict_retract_contaminated_sb=true`）精准清除错误 `session_id`，失败自动进入 `ROLLBACK_PENDING`（fail-closed 不造假），支持 `amend` 原子先清旧版再入新版；全套单测增至 **`91 passed`**，NAS 实机已成功生成 `2026-12-16` 16 分段真实行动记录草稿并验证裸写门禁生效。
 
 ---
 

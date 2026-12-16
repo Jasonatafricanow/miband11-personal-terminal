@@ -108,6 +108,12 @@ class DemoMemoryBackend:
 
             def do_POST(self) -> None:
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or "0")).decode("utf-8"))
+                if self.path == "/v1/memory/purge":
+                    sid = str(body.get("session_id") or "")
+                    before = len(backend.memories)
+                    backend.memories = [m for m in backend.memories if m["session_id"] != sid]
+                    self._send(200, {"ok": True, "purged_spans": before - len(backend.memories), "session_id": sid})
+                    return
                 if self.path == "/v1/memory/add":
                     rid = str(body.get("request_id") or "")
                     dup = bool(rid and rid in backend.request_ids)
@@ -386,6 +392,8 @@ def run_demo() -> dict[str, Any]:
                 mrmem_scope="health:wearable",
                 mrmem_compile_profile="work",
                 mrmem_push_enabled=True,
+                mrmem_require_approval=True,
+                mrmem_approver_token="demo-owner-approver-token",
                 agent_cooldown_min=120,
                 agent_max_daily_wrist_alerts=4,
             )
@@ -402,7 +410,31 @@ def run_demo() -> dict[str, Any]:
 
             init = rpc(1, "initialize")
             tools = rpc(2, "tools/list")["tools"]
+            # Governance Gate #1: Direct uncertified raw sync to MR-Mem is blocked by default!
             sync_res = rpc(3, "tools/call", {"name": "miband.sync_health_memory", "arguments": {"target": "all"}})["structuredContent"]
+            # Governance Gate #2: Algorithm stages a Daily Action Record (DRAFT) -> owner approves with token -> commits -> rollback/amend
+            draft_res = rpc(31, "tools/call", {"name": "miband.propose_daily_action_record", "arguments": {"date": dip_day}})["structuredContent"]
+            pid = draft_res["proposal"]["proposalId"]
+            unauth_approve = rpc(
+                32,
+                "tools/call",
+                {"name": "miband.manage_memory_proposal", "arguments": {"action": "approve", "proposal_id": pid, "actor": "agent"}},
+            )["structuredContent"]
+            certified_res = rpc(
+                33,
+                "tools/call",
+                {
+                    "name": "miband.manage_memory_proposal",
+                    "arguments": {
+                        "action": "approve",
+                        "proposal_id": pid,
+                        "actor": "owner",
+                        "approver_token": "demo-owner-approver-token",
+                        "note": "行动记录核对无误认定入库",
+                        "commit": True,
+                    },
+                },
+            )["structuredContent"]
             detect_res = rpc(
                 4,
                 "tools/call",
@@ -476,8 +508,12 @@ def run_demo() -> dict[str, Any]:
                 "protocolVersion": init["protocolVersion"],
                 "toolCount": len(tools),
                 "memorySync": {
-                    "mrmemPushed": sync_res["mrmem"]["pushed_ok"],
+                    "directMrmemBlockedByGate": bool((sync_res["mrmem"]["details"] or [{}])[0].get("blocked")),
                     "statebarPushed": sync_res["statebar"]["pushed_ok"],
+                    "proposalId": pid,
+                    "unauthAgentApproveBlocked": not unauth_approve["ok"],
+                    "certifiedStatus": certified_res["proposal"]["status"],
+                    "certifiedSessionId": certified_res["proposal"]["mrmem"]["sessionId"],
                 },
                 "detection": {
                     "date": detect_res["date"],
@@ -528,7 +564,12 @@ def main() -> int:
 
     print("=== Mi Band 11 x MCP x MR-Mem Proactive Health Agent Closed-Loop Demo ===")
     print(f"1. MCP Handshake   : {result['server']['name']} v{result['server']['version']} (MCP {result['protocolVersion']}, {result['toolCount']} tools)")
-    print(f"2. Telemetry Sync  : MR-Mem pushed={result['memorySync']['mrmemPushed']}d | Statebar pushed={result['memorySync']['statebarPushed']}d")
+    ms = result["memorySync"]
+    print(
+        f"2. Admission Gate  : directBlocked={ms['directMrmemBlockedByGate']} | "
+        f"agentSelfApproveBlocked={ms['unauthAgentApproveBlocked']} | "
+        f"certified={ms['certifiedStatus']} ({ms['certifiedSessionId']}) | Statebar={ms['statebarPushed']}d"
+    )
     det = result["detection"]
     print(f"3. EWMA Detection  : date={det['date']} readiness={det['readinessScore']}/100 | baseline HRV={det['ewmaBaseline']['sleepHrvMs']}ms RHR={det['ewmaBaseline']['rhrBpm']}bpm")
     for a in det["anomalies"]:
