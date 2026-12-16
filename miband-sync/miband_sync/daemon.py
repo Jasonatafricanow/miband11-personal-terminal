@@ -43,7 +43,7 @@ VOLATILE_HASH_KEYS = frozenset({"updatedAt", "autoClose", "actionResult", "updat
 VOLATILE_DIET_KEYS = frozenset({"lastMealAgo"})
 # Ignore +-1 numeric stress jitter in content_hash so normal readings don't trigger extra band wakes;
 # tier transitions (`stressLevel`: calm <-> warn <-> high) still hash and push promptly!
-VOLATILE_SLEEP_KEYS = frozenset({"stress", "stressAvg"})
+VOLATILE_SLEEP_KEYS = frozenset({"stress", "stressAvg", "lastSleepAgo"})
 
 
 def content_hash(obj: dict[str, Any]) -> str:

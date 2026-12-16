@@ -658,14 +658,20 @@ class HealthRawStore:
         limit_rows: int = 80,
         merge_gap_min: int = 90,
     ) -> list[dict[str, Any]]:
-        """Return recent completed sleep episodes (is_awake=0) merged across brief awakenings."""
+        """Return recent completed sleep episodes merged across brief awakenings.
+
+        Note: Mi Band 11 v6 SleepSummary sets `is_awake=1` on completed wakes with real
+        `total_min > 0`, so we only skip awake-only placeholders (`is_awake=1 AND total_min<=0`).
+        """
         with self._connect() as conn:
             if device_id:
                 rows = conn.execute(
                     """
-                    SELECT start_ts_ms, wakeup_ts_ms, total_min, deep_min, rem_min, wake_date
+                    SELECT start_ts_ms, wakeup_ts_ms, total_min, deep_min, light_min, rem_min, wake_date
                     FROM sleep_sessions
-                    WHERE device_id = ? AND is_awake = 0 AND wakeup_ts_ms IS NOT NULL
+                    WHERE device_id = ?
+                      AND (is_awake = 0 OR COALESCE(total_min, 0) > 0)
+                      AND wakeup_ts_ms IS NOT NULL
                     ORDER BY wakeup_ts_ms DESC
                     LIMIT ?
                     """,
@@ -674,9 +680,10 @@ class HealthRawStore:
             else:
                 rows = conn.execute(
                     """
-                    SELECT start_ts_ms, wakeup_ts_ms, total_min, deep_min, rem_min, wake_date
+                    SELECT start_ts_ms, wakeup_ts_ms, total_min, deep_min, light_min, rem_min, wake_date
                     FROM sleep_sessions
-                    WHERE is_awake = 0 AND wakeup_ts_ms IS NOT NULL
+                    WHERE (is_awake = 0 OR COALESCE(total_min, 0) > 0)
+                      AND wakeup_ts_ms IS NOT NULL
                     ORDER BY wakeup_ts_ms DESC
                     LIMIT ?
                     """,
@@ -695,14 +702,26 @@ class HealthRawStore:
             tm = int(r["total_min"] or 0)
             if tm <= 0 and wk > st:
                 tm = max(0, (wk - st) // 60_000)
+            if tm <= 0:
+                continue
             dm = int(r.get("deep_min") or 0)
+            lm = int(r.get("light_min") or 0)
             rm = int(r.get("rem_min") or 0)
             if merged and st <= merged[-1]["wakeup_ts_ms"] + gap_ms:
                 prev = merged[-1]
-                prev["wakeup_ts_ms"] = max(prev["wakeup_ts_ms"], wk)
-                prev["total_min"] += tm
-                prev["deep_min"] += dm
-                prev["rem_min"] += rm
+                # Deduplicate overlapping summary/stage rows instead of double-counting minutes
+                if st < prev["wakeup_ts_ms"] and wk <= prev["wakeup_ts_ms"] + 5 * 60_000:
+                    prev["wakeup_ts_ms"] = max(prev["wakeup_ts_ms"], wk)
+                    prev["total_min"] = max(prev["total_min"], tm)
+                    prev["deep_min"] = max(prev["deep_min"], dm)
+                    prev["light_min"] = max(prev["light_min"], lm)
+                    prev["rem_min"] = max(prev["rem_min"], rm)
+                else:
+                    prev["wakeup_ts_ms"] = max(prev["wakeup_ts_ms"], wk)
+                    prev["total_min"] += tm
+                    prev["deep_min"] += dm
+                    prev["light_min"] += lm
+                    prev["rem_min"] += rm
                 prev["wake_date"] = r.get("wake_date") or prev["wake_date"]
             else:
                 merged.append(
@@ -711,6 +730,7 @@ class HealthRawStore:
                         "wakeup_ts_ms": wk,
                         "total_min": tm,
                         "deep_min": dm,
+                        "light_min": lm,
                         "rem_min": rm,
                         "wake_date": r.get("wake_date") or "",
                     }

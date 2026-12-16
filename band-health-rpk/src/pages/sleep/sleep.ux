@@ -2,19 +2,19 @@
   <div class="page">
     <div class="static-page">
       <div class="top-dome" onclick="goBack">
-        <text class="app-title">‹ 昨晚睡眠</text>
-        <text class="app-sub">{{ data.sleep.date || '待同步' }}</text>
+        <text class="app-title">{{ showExtras ? '‹ 额外睡眠' : '‹ 主睡眠' }}</text>
+        <text class="app-sub">{{ sinceSleepText || data.sleep.date || '待同步' }}</text>
       </div>
 
-      <!-- 一屏静态展示睡眠与核心体征，无需滑动 -->
-      <div class="center-stage">
-        <div class="hero-card">
+      <!-- 主视角：主睡眠 + 距上次睡眠 + 核心体征 -->
+      <div class="center-stage" if="{{ !showExtras }}">
+        <div class="hero-card" onclick="toggleExtras">
           <div class="hero-row">
             <text class="hero-num">{{ data.sleep.hours !== null ? data.sleep.hours : '--' }}</text>
             <text class="hero-unit">小时</text>
           </div>
           <text class="hero-sub" if="{{ data.sleep.start && data.sleep.wake }}">{{ data.sleep.start }} → {{ data.sleep.wake }}</text>
-          <text class="hero-sub" if="{{ !(data.sleep.start && data.sleep.wake) }}">深睡 {{ data.sleep.deepPct !== null ? data.sleep.deepPct + '%' : '--' }} · 血氧 {{ data.sleep.spo2 !== null ? data.sleep.spo2 + '%' : '--' }}</text>
+          <text class="hero-extra-pill">{{ extraHintText }}</text>
         </div>
 
         <div class="grid-row">
@@ -40,8 +40,29 @@
         </div>
       </div>
 
-      <div class="bottom-dome" onclick="goBack">
-        <text class="dome-btn-txt">‹ 返回</text>
+      <!-- 二级视角：主睡眠之后/之间的所有零星小睡时段 -->
+      <div class="center-stage" if="{{ showExtras }}">
+        <div class="extra-hdr" onclick="toggleExtras">
+          <text class="extra-hdr-t">{{ extraHeaderText }}</text>
+          <text class="extra-hdr-s">{{ mainRangeText }}</text>
+        </div>
+
+        <div class="empty-card" if="{{ extraRows.length === 0 }}" onclick="toggleExtras">
+          <text class="empty-t">暂无额外小睡记录</text>
+          <text class="empty-s">如白天补觉或分段睡，同步后会按时段列在这里</text>
+        </div>
+
+        <div class="extra-card" for="{{ (idx, item) in extraRows }}" if="{{ idx < 3 }}">
+          <div class="extra-top">
+            <text class="extra-tag">{{ item.tag }}</text>
+            <text class="extra-dur">{{ item.dur }}</text>
+          </div>
+          <text class="extra-rng">{{ item.rng }}</text>
+        </div>
+      </div>
+
+      <div class="bottom-dome" onclick="handleBottomBtn">
+        <text class="dome-btn-txt">{{ showExtras ? '‹ 返回体征' : '‹ 返回' }}</text>
       </div>
     </div>
   </div>
@@ -51,10 +72,34 @@
 import router from "@system.router";
 import { DEFAULT_DATA, subscribe } from "../../common/store";
 
+function fmtSleepAgo(tsSec, fallback) {
+  const ts = Number(tsSec) || 0;
+  if (ts > 1700000000) {
+    const mins = Math.floor((Date.now() / 1000 - ts) / 60);
+    if (mins >= 0) {
+      if (mins < 60) return "距上次睡 " + Math.max(1, mins) + "分";
+      const hrs10 = Math.round((mins * 10) / 60);
+      if (hrs10 < 480) {
+        const s = hrs10 < 240 && hrs10 % 10 !== 0 ? (hrs10 / 10).toFixed(1) + "h" : Math.floor(hrs10 / 10) + "h";
+        return "距上次睡 " + s;
+      }
+      return "距上次睡 " + Math.floor(mins / 1440) + "天";
+    }
+  }
+  if (fallback) return "距上次睡 " + String(fallback).replace("前", "");
+  return "";
+}
+
 export default {
   private: {
     data: DEFAULT_DATA,
     stageText: "--",
+    sinceSleepText: "",
+    extraHintText: "点按查看额外小睡 ›",
+    extraHeaderText: "主睡眠后小睡 (0次)",
+    mainRangeText: "",
+    extraRows: [],
+    showExtras: false,
     unsub: null
   },
   onInit() {
@@ -64,13 +109,53 @@ export default {
       const lh = s.lightH !== null && s.lightH !== undefined ? s.lightH : "--";
       const rh = s.remH !== null && s.remH !== undefined ? s.remH : "--";
       this.stageText = lh === "--" && rh === "--" ? "--" : lh + "/" + rh + "h";
+      this.sinceSleepText = fmtSleepAgo(s.lastSleepEndTs, s.lastSleepAgo);
+
+      const rawExtras = Array.isArray(s.extraSleeps) ? s.extraSleeps : [];
+      const scopeTag = s.extraSleepsScope === "between_mains" ? "上轮主睡间" : "主睡后";
+      this.extraHeaderText = scopeTag + "额外睡眠 (" + rawExtras.length + "次)";
+      this.mainRangeText =
+        "主睡 " +
+        (s.hours !== null && s.hours !== undefined ? s.hours + "h" : "--") +
+        (s.start && s.wake ? " (" + s.start + "-" + s.wake + ")" : "");
+      this.extraHintText =
+        rawExtras.length > 0
+          ? scopeTag + " +" + rawExtras.length + " 次睡眠 · 点按查看 ›"
+          : "暂无额外小睡 · 点按详情 ›";
+
+      const rows = [];
+      for (let i = 0; i < rawExtras.length; i++) {
+        const it = rawExtras[i] || {};
+        const m = Number(it.m) || 0;
+        const dur = m >= 60 ? (m / 60).toFixed(1) + " 小时" : m + " 分钟";
+        rows.push({
+          tag: (it.d ? it.d + " " : "") + "第" + (i + 1) + "次",
+          dur: dur,
+          rng: (it.s || "--:--") + " - " + (it.e || "--:--") + " (" + m + "分)"
+        });
+      }
+      this.extraRows = rows;
     });
   },
   onDestroy() {
     if (this.unsub) this.unsub();
   },
+  toggleExtras() {
+    this.showExtras = !this.showExtras;
+  },
+  handleBottomBtn() {
+    if (this.showExtras) {
+      this.showExtras = false;
+    } else {
+      router.back();
+    }
+  },
   goBack() {
-    router.back();
+    if (this.showExtras) {
+      this.showExtras = false;
+    } else {
+      router.back();
+    }
   }
 };
 </script>
@@ -95,7 +180,7 @@ export default {
   align-items: center;
 }
 .app-title { color: #0f172a; font-size: 20px; font-weight: bold; }
-.app-sub { color: #6d28d9; font-size: 14px; font-weight: bold; margin-top: 1px; }
+.app-sub { color: #0284c7; font-size: 13px; font-weight: bold; margin-top: 1px; }
 
 .center-stage {
   width: 192px;
@@ -111,15 +196,16 @@ export default {
   border-radius: 22px;
   border-width: 1px;
   border-color: #ddd6fe;
-  padding: 16px 14px;
+  padding: 14px 12px;
   margin-bottom: 10px;
   flex-direction: column;
   align-items: center;
 }
 .hero-row { flex-direction: row; align-items: flex-end; }
-.hero-num { color: #6d28d9; font-size: 46px; font-weight: bold; }
-.hero-unit { color: #7c3aed; font-size: 18px; font-weight: bold; margin-left: 5px; margin-bottom: 7px; }
-.hero-sub { color: #475569; font-size: 14px; margin-top: 6px; text-align: center; }
+.hero-num { color: #6d28d9; font-size: 44px; font-weight: bold; }
+.hero-unit { color: #7c3aed; font-size: 18px; font-weight: bold; margin-left: 5px; margin-bottom: 6px; }
+.hero-sub { color: #475569; font-size: 14px; margin-top: 4px; text-align: center; }
+.hero-extra-pill { color: #7c3aed; font-size: 13px; font-weight: bold; margin-top: 5px; text-align: center; }
 
 .grid-row {
   width: 192px;
@@ -152,8 +238,54 @@ export default {
 .c-blue { color: #0369a1; }
 .c-green { color: #047857; }
 
+.extra-hdr {
+  width: 192px;
+  background-color: #f5f3ff;
+  border-radius: 18px;
+  border-width: 1px;
+  border-color: #ddd6fe;
+  padding: 10px 12px;
+  margin-bottom: 8px;
+  flex-direction: column;
+}
+.extra-hdr-t { color: #6d28d9; font-size: 15px; font-weight: bold; }
+.extra-hdr-s { color: #475569; font-size: 13px; margin-top: 3px; }
+
+.empty-card {
+  width: 192px;
+  background-color: #ffffff;
+  border-radius: 20px;
+  border-width: 1px;
+  border-color: #ddd6fe;
+  padding: 20px 14px;
+  flex-direction: column;
+  align-items: center;
+}
+.empty-t { color: #0f172a; font-size: 16px; font-weight: bold; }
+.empty-s { color: #64748b; font-size: 13px; margin-top: 8px; text-align: center; }
+
+.extra-card {
+  width: 192px;
+  background-color: #ffffff;
+  border-radius: 18px;
+  border-width: 1px;
+  border-color: #ddd6fe;
+  padding: 10px 12px;
+  margin-bottom: 8px;
+  flex-direction: column;
+}
+.extra-top {
+  width: 168px;
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+}
+.extra-tag { color: #6d28d9; font-size: 14px; font-weight: bold; }
+.extra-dur { color: #0f172a; font-size: 16px; font-weight: bold; }
+.extra-rng { color: #475569; font-size: 14px; margin-top: 4px; }
+
 .bottom-dome {
-  width: 108px;
+  width: 118px;
   height: 34px;
   background-color: #dfeae4;
   border-radius: 17px;

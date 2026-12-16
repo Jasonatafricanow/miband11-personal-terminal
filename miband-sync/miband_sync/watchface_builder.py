@@ -360,6 +360,12 @@ def format_health_kv(summary: dict) -> str:
         f"supp_total={len(supps)}",
         f"supp_todo={' / '.join(todo[:4]) if todo else '今日已全部完成'}",
         f"sleep_h={_v(s.get('hours'))}",
+        f"sleep_start={_clean_kv(s.get('start') or '')}",
+        f"sleep_wake={_clean_kv(s.get('wake') or '')}",
+        f"last_sleep_end_ts={int(s.get('lastSleepEndTs') or 0)}",
+        f"last_sleep_ago={_clean_kv(s.get('lastSleepAgo') or '')}",
+        f"extra_sleep_scope={_clean_kv(s.get('extraSleepsScope') or 'since_main')}",
+        f"extra_sleep_count={len((s.get('extraSleeps') or [])[:5])}",
         f"deep_pct={_v(s.get('deepPct'))}",
         f"rhr={_v(s.get('rhr'))}",
         f"stress={_v(s.get('stress'))}",
@@ -389,6 +395,12 @@ def format_health_kv(summary: dict) -> str:
         ball_min = int(m.get("ballMin") or b_m)
         walk_min = int(m.get("walkMin") or w_m)
         lines.append(f"m{idx}={slot}|{mname}|{mg}|{mkcal}|{run_min}|{ball_min}|{walk_min}")
+    for idx, es in enumerate((s.get("extraSleeps") or [])[:5], start=1):
+        es_s = _clean_kv(es.get("s") or "")
+        es_e = _clean_kv(es.get("e") or "")
+        es_m = int(es.get("m") or 0)
+        es_d = _clean_kv(es.get("d") or "")
+        lines.append(f"es{idx}={es_s}|{es_e}|{es_m}|{es_d}")
     return "\n".join(lines) + "\n"
 
 
@@ -682,7 +694,7 @@ local supp_page = 1
 local rec_page = 1
 local wb_mode = 0      -- 0=待我处理, 1=可推进任务
 local wb_page = 1
-local MST = { view = 0, page = 1, sel = 1, list = {} } -- view: 0=饮食概览, 1=已吃明细, 2=单品详情
+local MST = { view = 0, page = 1, sel = 1, list = {}, sview = 0, spage = 1, slist = {} } -- view: 0=饮食概览, 1=已吃明细, 2=单品详情; sview: 0=体征概览, 1=小睡明细
 local MUI = {}
 
 local render_home -- forward declare
@@ -841,6 +853,7 @@ local pane_diet = add_box(view_health, { x = 0, y = 84, w = W, h = 342, bg_color
 MUI.pane_meals = add_box(view_health, { x = 0, y = 84, w = W, h = 342, bg_color = 0xFFFFFF, bg_opa = 0 })
 MUI.pane_meal_one = add_box(view_health, { x = 0, y = 84, w = W, h = 342, bg_color = 0xFFFFFF, bg_opa = 0 })
 local pane_body = add_box(view_health, { x = 0, y = 84, w = W, h = 342, bg_color = 0xFFFFFF, bg_opa = 0 })
+MUI.pane_sleep_more = add_box(view_health, { x = 0, y = 84, w = W, h = 342, bg_color = 0xFFFFFF, bg_opa = 0 })
 
 -- --- Health Tab 0: 补剂打卡 (Interactive checkboxes + pagination!) ---
 local lbl_sp_hdr = add_label(pane_supp, "补剂打卡 0/0", "#B45309", 18, { x = 14, y = 2 }, true)
@@ -1067,12 +1080,86 @@ local sleep_card = add_box(pane_body, {
     bg_color = 0xFFFFFF, bg_opa = 242,
     border_width = 1, border_color = 0xDDD6FE, border_opa = 220,
 })
-add_label(sleep_card, "昨晚睡眠", "#6D28D9", 17, { x = 14, y = 10 }, true)
-local b_weight = add_label(sleep_card, "--kg", "#64748B", 15, {
+make_clickable(sleep_card, function() if MUI.open_sleep_more then MUI.open_sleep_more() end end)
+add_label(sleep_card, "主睡眠 ›", "#6D28D9", 17, { x = 14, y = 10 }, true)
+local b_weight = add_label(sleep_card, "--kg", "#64748B", 14, {
     align = { type = lvgl.ALIGN.TOP_RIGHT, x_ofs = -14, y_ofs = 12 },
-}, false)
-local b_sleep_h = add_label(sleep_card, "待今晚同步", "#0F172A", 28, { x = 14, y = 40 }, true)
-local b_sleep_sub = add_label(sleep_card, "深睡-- · 静息--", "#475569", 16, { x = 14, y = 90 }, false)
+}, true)
+local b_sleep_h = add_label(sleep_card, "待今晚同步", "#0F172A", 26, { x = 14, y = 38 }, true)
+MUI.b_sleep_ago = add_label(sleep_card, "", "#0284C7", 14, {
+    align = { type = lvgl.ALIGN.TOP_RIGHT, x_ofs = -12, y_ofs = 46 },
+}, true)
+local b_sleep_sub = add_label(sleep_card, "深睡-- · 静息--", "#475569", 15, { x = 14, y = 76 }, false)
+MUI.b_sleep_hint = add_label(sleep_card, "点按查看额外小睡 ›", "#6D28D9", 14, { x = 14, y = 104 }, false)
+
+-- --- Health Tab 2 Sub-view: 上次主睡眠之间/之后的额外睡眠明细 (y=0..342 inside MUI.pane_sleep_more) ---
+do
+    local ps = MUI.pane_sleep_more
+    local shdr = add_box(ps, {
+        x = 10, y = 2, w = 192, h = 66, radius = 20,
+        bg_color = 0xF5F3FF, bg_opa = 245,
+        border_width = 1, border_color = 0xDDD6FE, border_opa = 220,
+    })
+    make_clickable(shdr, function() if MUI.close_sleep_more then MUI.close_sleep_more() end end)
+    MUI.s_hdr_title = add_label(shdr, "主睡眠 --h", "#6D28D9", 15, { x = 12, y = 8 }, true)
+    add_label(shdr, "‹ 返回", "#7C3AED", 14, {
+        align = { type = lvgl.ALIGN.TOP_RIGHT, x_ofs = -12, y_ofs = 9 },
+    }, true)
+    MUI.s_hdr_sub = add_label(shdr, "距上次睡 --", "#0284C7", 14, { x = 12, y = 36, w = 168 }, true)
+
+    local semp = add_box(ps, {
+        x = 10, y = 76, w = 192, h = 164, radius = 22,
+        bg_color = 0xFFFFFF, bg_opa = 242,
+        border_width = 1, border_color = 0xDDD6FE, border_opa = 210,
+    })
+    make_clickable(semp, function() if MUI.close_sleep_more then MUI.close_sleep_more() end end)
+    MUI.s_emp_title = add_label(semp, "主睡眠后暂无额外小睡", "#0F172A", 16, {
+        align = { type = lvgl.ALIGN.TOP_MID, x_ofs = 0, y_ofs = 38 },
+    }, true)
+    MUI.s_emp_sub = add_label(semp, "如白天补觉或分段睡\n同步后会按时段列在这里", "#64748B", 14, {
+        align = { type = lvgl.ALIGN.TOP_MID, x_ofs = 0, y_ofs = 76 },
+    }, false)
+    MUI.s_empty = semp
+
+    MUI.s_rows = {}
+    for i = 1, 3 do
+        local y = 74 + (i - 1) * 72
+        local card = add_box(ps, {
+            x = 10, y = y, w = 192, h = 66, radius = 18,
+            bg_color = 0xFFFFFF, bg_opa = 244,
+            border_width = 1, border_color = 0xDDD6FE, border_opa = 210,
+        })
+        local tag_l = add_label(card, "第1次小睡", "#6D28D9", 14, { x = 12, y = 9 }, true)
+        local dur_l = add_label(card, "2.5 小时", "#0F172A", 16, {
+            align = { type = lvgl.ALIGN.TOP_RIGHT, x_ofs = -12, y_ofs = 8 },
+        }, true)
+        local rng_l = add_label(card, "07:00 - 09:30", "#475569", 15, { x = 12, y = 36 }, false)
+        MUI.s_rows[i] = { card = card, tag = tag_l, dur = dur_l, rng = rng_l }
+    end
+
+    MUI.btn_s_back = add_box(ps, {
+        x = 10, y = 294, w = 192, h = 42, radius = 21,
+        bg_color = 0xFFFFFF, bg_opa = 242,
+        border_width = 1, border_color = 0xCBD5E1, border_opa = 200,
+    })
+    make_clickable(MUI.btn_s_back, function() if MUI.close_sleep_more then MUI.close_sleep_more() end end)
+    MUI.lbl_s_back = add_label(MUI.btn_s_back, "‹ 返回体征", "#1E293B", 16, {
+        align = { type = lvgl.ALIGN.CENTER, x_ofs = 0, y_ofs = 0 },
+    }, true)
+
+    MUI.s_pg_lbl = add_label(ps, "1/1", "#64748B", 14, {
+        align = { type = lvgl.ALIGN.TOP_MID, x_ofs = 0, y_ofs = 304 },
+    }, true)
+    MUI.btn_s_next = add_box(ps, {
+        x = 136, y = 294, w = 66, h = 42, radius = 21,
+        bg_color = 0xEDE9FE, bg_opa = 242,
+        border_width = 1, border_color = 0xC4B5FD, border_opa = 220,
+    })
+    make_clickable(MUI.btn_s_next, function() if MUI.next_sleep_pg then MUI.next_sleep_pg() end end)
+    add_label(MUI.btn_s_next, "下页 ›", "#6D28D9", 15, {
+        align = { type = lvgl.ALIGN.CENTER, x_ofs = 0, y_ofs = 0 },
+    }, true)
+end
 
 local function make_vital_tile(x, y, title, col)
     local t = add_box(pane_body, {
@@ -1589,6 +1676,28 @@ function MUI.fmt_ago_short()
     return ""
 end
 
+function MUI.fmt_sleep_ago_short()
+    local ts = tonumber(h_data.last_sleep_end_ts or "0") or 0
+    if ts > 1700000000 and os and os.time then
+        local ok_t, now = pcall(os.time)
+        if ok_t and type(now) == "number" and now > 1700000000 and now >= ts then
+            local mins = math.floor((now - ts) / 60)
+            if mins < 60 then return tostring(math.max(1, mins)) .. "m" end
+            local hrs10 = math.floor((mins * 10) / 60 + 0.5)
+            if hrs10 < 480 then
+                if hrs10 < 240 and (hrs10 % 10) ~= 0 then
+                    return string.format("%.1fh", hrs10 / 10)
+                end
+                return tostring(math.floor(hrs10 / 10)) .. "h"
+            end
+            return tostring(math.floor(mins / 1440)) .. "天"
+        end
+    end
+    local fb = h_data.last_sleep_ago or ""
+    if #fb > 0 and #fb <= 12 then return fb:gsub("小时前", "h"):gsub("分钟前", "m"):gsub("前", "") end
+    return ""
+end
+
 function MUI.vis_supps()
     local vis = {}
     local pending_supps = 0
@@ -1689,7 +1798,8 @@ local function render_health_detail()
         set_hidden(pane_diet, not (health_tab == 1 and MST.view == 0))
         set_hidden(MUI.pane_meals, not (health_tab == 1 and MST.view == 1))
         set_hidden(MUI.pane_meal_one, not (health_tab == 1 and MST.view == 2))
-        set_hidden(pane_body, health_tab ~= 2)
+        set_hidden(pane_body, not (health_tab == 2 and MST.sview == 0))
+        set_hidden(MUI.pane_sleep_more, not (health_tab == 2 and MST.sview == 1))
 
         for i = 1, 3 do
             local active = (health_tab == (i - 1))
@@ -1947,18 +2057,97 @@ local function render_health_detail()
             end
         end
 
-        -- Tab 2: Sleep & Live Vitals
-        b_weight:set({ text = (h_data.weight_kg and h_data.weight_kg ~= "--") and (h_data.weight_kg .. "kg") or "" })
+        -- Tab 2: Sleep & Live Vitals (+ drill-down into extra/intervening sleeps)
+        local es_list = MST.slist or {}
+        local es_n = #es_list
+        local sl_ago = MUI.fmt_sleep_ago_short()
+        if es_n > 0 then
+            b_weight:set({ text = "+" .. tostring(es_n) .. "次小睡", text_color = "#7C3AED" })
+        else
+            b_weight:set({
+                text = (h_data.weight_kg and h_data.weight_kg ~= "--") and (h_data.weight_kg .. "kg") or "",
+                text_color = "#64748B",
+            })
+        end
         if h_data.sleep_h and h_data.sleep_h ~= "--" then
             b_sleep_h:set({ text = h_data.sleep_h .. " 小时" })
         else
             b_sleep_h:set({ text = "待今晚同步" })
+        end
+        if #sl_ago > 0 then
+            MUI.b_sleep_ago:set({ text = "距睡" .. sl_ago })
+        else
+            MUI.b_sleep_ago:set({ text = "" })
         end
         local sv_b = tonumber(h_data.stress or "")
         local st_s = (sv_b and sv_b > 0) and (" · 压" .. tostring(sv_b)) or ""
         b_sleep_sub:set({
             text = "深睡" .. (h_data.deep_pct or "--") .. "% · 静息" .. (h_data.rhr or "--") .. st_s,
         })
+        local rng_s = ""
+        if h_data.sleep_start and #h_data.sleep_start > 0 and h_data.sleep_wake and #h_data.sleep_wake > 0 then
+            rng_s = h_data.sleep_start .. "-" .. h_data.sleep_wake
+        end
+        if es_n > 0 then
+            local scope_tag = (h_data.extra_sleep_scope == "between_mains") and "上轮间" or "主睡后"
+            MUI.b_sleep_hint:set({ text = scope_tag .. tostring(es_n) .. "次睡眠 · 点按看 ›" })
+        elseif #rng_s > 0 then
+            MUI.b_sleep_hint:set({ text = rng_s .. " · 点按详情 ›" })
+        else
+            MUI.b_sleep_hint:set({ text = "点按查看额外睡眠 ›" })
+        end
+
+        if health_tab == 2 and MST.sview == 1 then
+            local sh_txt = (h_data.sleep_h and h_data.sleep_h ~= "--") and (h_data.sleep_h .. "h") or "--h"
+            local hdr_t = (#rng_s > 0) and ("主睡 " .. sh_txt .. " (" .. rng_s .. ")") or ("主睡眠 " .. sh_txt)
+            MUI.s_hdr_title:set({ text = hdr_t })
+            local scope_lbl = (h_data.extra_sleep_scope == "between_mains") and "上轮主睡间" or "主睡后"
+            local sub_t = (#sl_ago > 0) and ("距上次睡 " .. sl_ago .. " · " .. scope_lbl .. tostring(es_n) .. "次")
+                or (scope_lbl .. "额外 " .. tostring(es_n) .. " 次")
+            MUI.s_hdr_sub:set({ text = sub_t })
+
+            local has_es = (es_n > 0)
+            set_hidden(MUI.s_empty, has_es)
+            if not has_es then
+                local wt_s = (h_data.weight_kg and h_data.weight_kg ~= "--") and (" · 体重" .. h_data.weight_kg .. "kg") or ""
+                MUI.s_emp_title:set({ text = "暂无额外小睡记录" })
+                MUI.s_emp_sub:set({ text = "主睡眠 " .. ((#rng_s > 0) and rng_s or "--") .. "\n深睡" .. (h_data.deep_pct or "--") .. "% · 静息" .. (h_data.rhr or "--") .. wt_s })
+            end
+            local max_spg = math.max(1, math.ceil(es_n / 3))
+            if MST.spage > max_spg then MST.spage = 1 end
+            if MST.spage < 1 then MST.spage = max_spg end
+            local base_s = (MST.spage - 1) * 3
+            for i = 1, 3 do
+                local it = es_list[base_s + i]
+                local r = MUI.s_rows[i]
+                if it then
+                    set_hidden(r.card, false)
+                    local idx_g = base_s + i
+                    local d_tag = (it.d and #it.d > 0) and (it.d .. " 第" .. tostring(idx_g) .. "次") or ("第" .. tostring(idx_g) .. "次小睡")
+                    r.tag:set({ text = d_tag })
+                    if it.m >= 60 then
+                        r.dur:set({ text = string.format("%.1f 小时", it.m / 60.0) })
+                    else
+                        r.dur:set({ text = tostring(it.m) .. " 分钟" })
+                    end
+                    r.rng:set({ text = it.s .. " - " .. it.e .. " (" .. tostring(it.m) .. "分)" })
+                else
+                    set_hidden(r.card, true)
+                end
+            end
+            local show_sp = (es_n > 3)
+            set_hidden(MUI.s_pg_lbl, not show_sp)
+            set_hidden(MUI.btn_s_next, not show_sp)
+            if show_sp then
+                MUI.btn_s_back:set({ w = 82 })
+                MUI.lbl_s_back:set({ text = "‹ 返回" })
+                MUI.s_pg_lbl:set({ text = tostring(MST.spage) .. "/" .. tostring(max_spg) })
+            else
+                MUI.btn_s_back:set({ w = 192 })
+                MUI.lbl_s_back:set({ text = "‹ 返回体征" })
+            end
+        end
+
         v_hr:set({ text = (st.hr > 0) and tostring(st.hr) or "--" })
         v_spo2:set({ text = (st.spo2 > 0) and tostring(st.spo2) or "--" })
         v_steps:set({ text = tostring(st.steps) })
@@ -2073,16 +2262,37 @@ end
 switch_health_tab = function(tab)
     health_tab = tab
     MST.view = 0
+    MST.sview = 0
     render_health_detail()
 end
 
 open_health_hub = function()
     health_tab = 0
     MST.view = 0
+    MST.sview = 0
     supp_page = 1
     MST.page = 1
+    MST.spage = 1
     render_health_detail()
     show_view(1)
+end
+
+MUI.open_sleep_more = function()
+    health_tab = 2
+    MST.sview = 1
+    MST.spage = 1
+    render_health_detail()
+end
+
+MUI.close_sleep_more = function()
+    MST.sview = 0
+    render_health_detail()
+end
+
+MUI.next_sleep_pg = function()
+    local max_pg = math.max(1, math.ceil(#(MST.slist or {}) / 3))
+    MST.spage = (MST.spage >= max_pg) and 1 or (MST.spage + 1)
+    render_health_detail()
 end
 
 MUI.open_meals = function()
@@ -2305,15 +2515,19 @@ function MUI.draw_home_apex(force)
             and w_data.updated or (h_data.updated or "--:--")
         local sv = tonumber(h_data.stress or "")
         local slv = h_data.stress_level or "none"
+        local sl_ago = MUI.fmt_sleep_ago_short()
+        local sh_v = (h_data.sleep_h and h_data.sleep_h ~= "--") and (h_data.sleep_h .. "h") or ""
         local txt, col
-        if sv and sv > 0 then
-            if slv == "high" or sv >= 75 then
-                txt, col = "压" .. tostring(sv) .. " · 需放松", "#BE123C"
-            elseif slv == "warn" or sv >= 60 then
-                txt, col = "压" .. tostring(sv) .. " · 建议小休", "#D97706"
-            else
-                txt, col = "压" .. tostring(sv) .. " · " .. upd, "#64748B"
-            end
+        if sv and sv > 0 and (slv == "high" or sv >= 75) then
+            txt, col = "压" .. tostring(sv) .. " · 需放松", "#BE123C"
+        elseif sv and sv > 0 and (slv == "warn" or sv >= 60) then
+            txt, col = "压" .. tostring(sv) .. " · 建议小休", "#D97706"
+        elseif #sl_ago > 0 and #sh_v > 0 then
+            txt, col = "睡" .. sh_v .. " · 距睡" .. sl_ago, "#475569"
+        elseif #sl_ago > 0 then
+            txt, col = "距上次睡 " .. sl_ago, "#475569"
+        elseif sv and sv > 0 then
+            txt, col = "压" .. tostring(sv) .. " · " .. upd, "#64748B"
         else
             txt, col = "同步 " .. upd, "#64748B"
         end
@@ -2518,6 +2732,28 @@ local function load_dashboard_files(force)
         end
     end
     MST.list = ml
+
+    -- Parse extra/intervening sleeps since/between main sleep (format: start|end|min|mm-dd)
+    local esl = {}
+    local esc = tonumber(h_data.extra_sleep_count or "0") or 0
+    for i = 1, math.min(esc, 5) do
+        local raw = h_data["es" .. tostring(i)]
+        if raw and #raw > 0 then
+            local parts = split_pipe(raw)
+            local es_s = parts[1] or ""
+            local es_e = parts[2] or ""
+            local es_m = tonumber(parts[3] or "0") or 0
+            if #es_s > 0 and #es_e > 0 then
+                esl[#esl + 1] = {
+                    s = es_s,
+                    e = es_e,
+                    m = es_m,
+                    d = parts[4] or "",
+                }
+            end
+        end
+    end
+    MST.slist = esl
 
     -- Parse WorkBench needs_me items (distilled format: kind|title|digest|rec|id|itemType)
     nm_list = {}

@@ -240,6 +240,7 @@
 | 38 | 完成 2 分钟起身拉伸后，久坐计时仍不重置并一路涨到 `198 分钟`，每隔 45 分钟反复震动弹窗 | ① `daemon.py` 用临时 `DeskCoach(data_dir).mark_break_taken()` 写磁盘，但 `cli.py` 常驻内存里的 `desk_coach` 从未重载磁盘状态，下次评估直接把旧 `sedentaryStartTs` 写回覆盖；② `hist_start` 往回推演久坐起点时未约束 `>= lastBreakTs`；③ 离开电脑锁屏/空闲时未清零计时 | `DeskCoach` 每次 `evaluate/mark_break_taken/snapshot` 前先原子重载磁盘态；强制 `sedentaryStartTs >= lastBreakTs` 杜绝时光倒流；离开电脑（锁屏或 `idleSec >= 240`）且手环未确认为静坐时自动清零；增加连续忽略退避冷却与 `current_seated_minutes()` 对齐显示 |
 | 39 | 守护进程长时间运行后，健康分钟表停更数小时、`classify_band_activity_state` 长期报 `UNKNOWN`，连带走路无法清零久坐、血氧也停止自动开窗 | 此前为防清空本地队列写死 `ack_on_device=False`，实测手环 11 的 `FETCH_TODAY` 与 `FETCH_PAST` 各自硬上限为 **10 个未确认文件 ID**；当天满 10 段后所有新数据全部被堵在队列后方无法拉出 | `fetch_activity_files(..., ack_archived=True)`：仅在 `.bin` 确认安全落盘 `raw_bin/` 后，对超过 20–30 分钟的历史切片发 `FETCH_ACK` 并自动分页推进，同时保留最新 `<20m` 实时写入切片不 ACK，兼顾零丢数据与永不堵死 |
 | 40 | 室内走动时「专注起身」第 3 步漏检步行（仅记 4 步），且全程照做活动度也只有 `57%` | ① 原峰值门限 `g0 + 2.2` 对室内穿拖鞋/端杯/看表慢走过严，且房间小转身或停顿接水易打断 `gaitStreak === 3`；② 旧 `activeScore` 把 4 步共 120s 全部算入分母（含第 1 步慢呼吸和要求静止的第 4 步远眺），数学上限被锁死在 50–60% | `专注起身 v0.2.9` 下调室内步态峰谷门限（`g0 + 1.35 / +0.45`，步频 `280–1150ms`，2 步起计，转身软重置，仍保留向心均值门控防绕臂串扰），并将 `activeScore` 重构为分步目标达成度加权（舒展 25 + 绕臂 25 + 走动 30 + 远眺静稳 20），同步将久坐唤醒震动收敛为单次轻震 |
+| 41 | 真机 `sleep_sessions` 明明有 5 段睡眠，但 `list_merged_sleep_episodes()` 返回空数组 | 小米手环 11 `ACTIVITY/SLEEP/SUMMARY v6` 写入的已完成睡眠段 `is_awake` 标记为 `1`（代表已睡醒结算），而旧 SQL 写死了 `is_awake = 0` | 改为 `(is_awake = 0 OR COALESCE(total_min, 0) > 0)` 并加入重叠行去重，同时用 `merge_gap_min=15` 保留主睡眠之外的独立补觉/小睡分段 |
 
 ---
 
@@ -299,6 +300,10 @@
 - **根治 198 分钟久坐不重置与反复骚扰**：修复 `DeskCoach` 跨实例磁盘状态覆盖、`hist_start` 时光倒流拉回 `lastBreakTs` 之前、离开电脑未清零及连续提醒无退避四处问题；`focus_state` 返回 `seatedMin` 与 `DeskCoach` 严格对齐。
 - **根治手环 11 `FETCH_TODAY` 10 文件分页锁死**：新增 `ack_archived=True` 安全分页 ACK（严格先落盘 `raw_bin/` 再确认历史切片，始终保留最新 `<20m` 实时切片），打通停更数小时的健康数据流。
 - **`专注起身 v0.2.9`（`code=11`）室内步态与公平分步评分**：放宽室内拖鞋/端杯/转身步态检出并重构 `activeScore` 为 4 步目标达成度加权（含第 4 步远眺静稳分），同时收敛弹窗震动避免双重重震。
+
+### v1.6.2 第一批体验升级（距上次睡眠计时 + 主睡眠后额外小睡明细）
+- **修复真机睡眠读取（`is_awake=1`）并拆分小睡分段**：`raw_store.list_merged_sleep_episodes()` 兼容手环 11 v6 已醒结算标记，`band_bridge.py` 按 `merge_gap_min=15` 拆分主睡眠与主睡眠之后（或两轮主睡眠之间）的额外小睡段，输出 `lastSleepEndTs` / `extraSleeps` 并保持 `compact_summary_for_rpk()` 严格 `< 1,750 B`，`content_hash()` 自动忽略 `lastSleepAgo` 文本抖动。
+- **`个人中枢 v4.16`（`167299129`）+ `个人健康 v0.5.11`（`code=25`）**：主表盘底弧与体征睡眠卡本地 `os.time()` 实时走表展示 **「距睡 X.Xh」**；点进「表盘 → 体征 → 主睡眠」或快应用睡眠页，可直接查看主睡眠后的所有补觉/小睡明细（日期、起止时间、时长与分页，零新增顶层 Lua local）。
 
 
 
