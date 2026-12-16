@@ -241,6 +241,15 @@
 | 39 | 守护进程长时间运行后，健康分钟表停更数小时、`classify_band_activity_state` 长期报 `UNKNOWN`，连带走路无法清零久坐、血氧也停止自动开窗 | 此前为防清空本地队列写死 `ack_on_device=False`，实测手环 11 的 `FETCH_TODAY` 与 `FETCH_PAST` 各自硬上限为 **10 个未确认文件 ID**；当天满 10 段后所有新数据全部被堵在队列后方无法拉出 | `fetch_activity_files(..., ack_archived=True)`：仅在 `.bin` 确认安全落盘 `raw_bin/` 后，对超过 20–30 分钟的历史切片发 `FETCH_ACK` 并自动分页推进，同时保留最新 `<20m` 实时写入切片不 ACK，兼顾零丢数据与永不堵死 |
 | 40 | 室内走动时「专注起身」第 3 步漏检步行（仅记 4 步），且全程照做活动度也只有 `57%` | ① 原峰值门限 `g0 + 2.2` 对室内穿拖鞋/端杯/看表慢走过严，且房间小转身或停顿接水易打断 `gaitStreak === 3`；② 旧 `activeScore` 把 4 步共 120s 全部算入分母（含第 1 步慢呼吸和要求静止的第 4 步远眺），数学上限被锁死在 50–60% | `专注起身 v0.2.9` 下调室内步态峰谷门限（`g0 + 1.35 / +0.45`，步频 `280–1150ms`，2 步起计，转身软重置，仍保留向心均值门控防绕臂串扰），并将 `activeScore` 重构为分步目标达成度加权（舒展 25 + 绕臂 25 + 走动 30 + 远眺静稳 20），同步将久坐唤醒震动收敛为单次轻震 |
 | 41 | 真机 `sleep_sessions` 明明有 5 段睡眠，但 `list_merged_sleep_episodes()` 返回空数组 | 小米手环 11 `ACTIVITY/SLEEP/SUMMARY v6` 写入的已完成睡眠段 `is_awake` 标记为 `1`（代表已睡醒结算），而旧 SQL 写死了 `is_awake = 0` | 改为 `(is_awake = 0 OR COALESCE(total_min, 0) > 0)` 并加入重叠行去重，同时用 `merge_gap_min=15` 保留主睡眠之外的独立补觉/小睡分段 |
+| 42 | Android 手机端 SPPv2 握手阶段卡在鉴权无响应或首包错位 | 手机端初版未消费 `SessionConfig (seq=0)` 的固件应答帧，且 V1 唤醒探针等待窗口过短，导致后续加密帧序号偏移 | 修正 `MiWearSppSession` 消费 `SessionConfig seq=0`、补齐 V1 版本探针等待并将 V2 TX 序号改为原子递增，vivo X Fold5 实机一次通连 |
+| 43 | 手机通知转发到手环无弹窗或不亮屏 | ① 手机端初版未设置亮屏标记且使用了手环不识别的伪造包名；② 多线程并发写 V2 帧造成 TX 序号竞态 | 改用实证兼容的包名 ID + 显式开启通知亮屏标记 + 原子化 V2 TX 序号锁，并补齐一键「发送测试通知」自检入口 |
+| 44 | 主睡眠醒来后，手环表盘的补给与喝水指标仍停留在上一周期不归零 | 双重根因：① `band-health-rpk v0.5.12` 的 `writeWatchfaceBridge()` 内局部变量 `let done = 0` 遮蔽了外层完成回调 `const done = () => ...`，导致回调报 `TypeError` 且 `wf_data.txt` 静默失写；② 手机接管后缺少 NAS 端 `sync_water_state_cycle` 主动切周期与静默 `launch_rpk` 刷新 | 升级至 `band-health-rpk v0.5.13`（重命名为 `finishBridge` 与 `suppDone`，并同时挂 `success/fail/complete`），NAS 补齐 `sync_water_state_cycle` 并在主睡切换后通过手机桥下发静默 `launch_rpk` 刷新 |
+| 45 | 部分真实 `SleepDetails v6` 原始包解析丢失分期或时间戳异常 | 真实固件 `4.100.161` 会在部分睡眠包写出 `hdr_len == 17 (0x11)` 扩展头，且遥测子包采用纳秒级时间戳，旧解析器仅按 24 字节头与秒级时间戳读取 | 升级 `xiaomi_health.py` 兼容 `hdr_len == 17` 与纳秒级时间戳，并从既有 `raw_bin/` 全量无损回填 10 分钟级睡眠 HRV RMSSD |
+| 46 | 全天行为时间轴大段出现误判「摘表（`OFF_WRIST`）」 | `DailyDetails v4` 中部分有效佩戴分钟（心率正常在测）的原始佩戴位被误写为 `is_worn = 0`，直接拉低了佩戴置信度 | 修复 `raw_store.py` / `xiaomi_health.py` 佩戴判别规则（结合有效心率/步数/微动综合校正 `is_worn`），回填历史错误行并校准 7 源分类器 |
+| 47 | 手机接管首日傍晚手环耗电明显加快 | 现场回读 `GET_SPO2` 发现手环仍卡在 `mode=2`（关窗包丢失导致红光高频静息常测）；同时下午午睡期间 `DeskCoach` 误判久坐反复亮屏震动 | 现场下发 `SET_SPO2(0)` 并加入血氧开窗超时自愈围栏；`DeskCoach` 补齐午睡退出滞回、离线/离家静默门控，从根源消除午睡误震 |
+| 48 | 久坐提醒拉起「专注起身」后，页面常驻前台挡住表盘 | 未开始拉伸时快应用不会自动退出，抬腕看表盘必须先手动划走退出 | 改为久坐自动拉起后 **2 分钟内未点击开始拉伸则自动静默退出**回表盘，既保留及时提醒又不霸占表盘 |
+| 49 | 手机桥模式下如何接管手环系统运动记录与户外轨迹 | 手环 11 标准版无独立 GNSS；此前缺少 `TYPE_SPORTS` 系统运动二进制解析与手机经纬度回推链路 | 新增 `xiaomi_sports.py` 解析系统运动并映射至 Health Connect `ExerciseSessionRecord`，手机桥在检测到运动开启时按需触发 Connected-GPS 实时回推并在运动结束自动同步 |
+| 50 | 单靠手环步数难以准确区分「书房深耕 / 午睡 / 外出通勤 / 驾车」 | 仅靠手腕步数与心率在室内低步数办公与外出乘车之间存在天然特征重叠 | 构建 **7 源全天行为时间轴**（融合手环分钟表 + 睡眠 + PC 60s 心跳 + 零权限 Home-LAN 在家/外出 + 车载蓝牙驾车监听 + 饮食/运动），完成全天画像基准标定 |
 
 ---
 
@@ -304,6 +313,57 @@
 ### v1.6.2 第一批体验升级（距上次睡眠计时 + 主睡眠后额外小睡明细）
 - **修复真机睡眠读取（`is_awake=1`）并拆分小睡分段**：`raw_store.list_merged_sleep_episodes()` 兼容手环 11 v6 已醒结算标记，`band_bridge.py` 按 `merge_gap_min=15` 拆分主睡眠与主睡眠之后（或两轮主睡眠之间）的额外小睡段，输出 `lastSleepEndTs` / `extraSleeps` 并保持 `compact_summary_for_rpk()` 严格 `< 1,750 B`，`content_hash()` 自动忽略 `lastSleepAgo` 文本抖动。
 - **`个人中枢 v4.16`（`167299129`）+ `个人健康 v0.5.11`（`code=25`）**：主表盘底弧与体征睡眠卡本地 `os.time()` 实时走表展示 **「距睡 X.Xh」**；点进「表盘 → 体征 → 主睡眠」或快应用睡眠页，可直接查看主睡眠后的所有补觉/小睡明细（日期、起止时间、时长与分页，零新增顶层 Lua local）。
+
+---
+
+## 阶段十七：v1.7.0 → v2.0.0 手机 SPPv2 无头桥接管、Gadgetbridge 退役与全天行为/续航深度治理（2026-12-16）
+
+本阶段完成了从「NAS 蓝牙直连 + Gadgetbridge 辅助」到 **「Android 手机主站无头 SPPv2 接管 + NAS 单一业务真相源」** 的架构跃迁，并完成首轮全天实机排障与算法标定：
+
+### 1. Health Connect `schemaVersion: 2` 与原生睡眠 HRV RMSSD 落库
+- **原生睡眠 HRV 解码与回填**：在 `xiaomi_health.py` 与 `raw_store.py` 中补齐 `SleepDetails v6` 的 10 分钟级睡眠 HRV RMSSD 提取及 `hdr_len == 17` / 纳秒级遥测兼容，历史睡眠段全量无损回填并输出均值/范围。
+- **全字段 Health Connect 对齐（`/api/mobile/health/export`）**：
+  - 修复 5 处端云对齐隐患：新增完整 15 分钟 `heartRateBuckets[]` 防分页截断、静息心率改用 `tsMs` 做单调版本号、饮食改读带完整宏量的 `nutritionMeals[]`、喝水改用自然日 `hydrationDaily[]` + `updatedAtMs`（支持 `-1` 撤回）、步数按手环大数字 1:1 对齐（`stepsReconcileDelta > 0` 写尾部补齐条、`== 0` 删除补齐条）。
+  - 补齐 `HeartRateVariabilityRmssdRecord`、`DistanceRecord`、`TotalCaloriesBurnedRecord`、`Weight/Height/BMR`、`ExerciseSessionRecord`（壶铃/足球/系统运动）与 `MindfulnessSessionRecord`（预留 `breathing` 官方呼吸字段）。
+
+### 2. Stage 2B 手机无头 SPPv2 蓝牙桥实机通连与 Gadgetbridge 退役
+- **零依赖 Kotlin 协议栈（`android-bridge/`）**：完整移植 `HKDF-SHA256`、`AES-128-CCM/CTR`、`CRC-16/ARC`、`V2StreamDecoder`、Channel-5 分片重组与 Protobuf2 编解码，并修复实机握手 `SessionConfig (seq=0)` 消费、V1 探针等待与原子 V2 TX 序号（跨语言黄金向量测试全绿）。
+- **Android 15（OriginOS 5）实机能力闭环**：
+  - 以 `foregroundServiceType="connectedDevice|location"` + `CompanionDeviceManager (CDM)` 常驻接管手环 RFCOMM Ch5（**正式停用 NAS `miband-ble-daemon.service` 并退役 Gadgetbridge**）；
+  - 打通 `raw-bin` 增量同步安全 ACK、RPK 实时透传（断网本地暂存补发）、手机通知亮屏转发、免电脑无线 RPK/表盘 OTA（通过 NAS outbox 下发）以及运动开始按需触发 **Connected-GPS 实时经纬度回推**。
+  - 新增 `xiaomi_sports.py` 解析手环 `TYPE_SPORTS` 系统运动二进制记录并同步 Health Connect。
+
+### 3. 全天 7 源行为时间轴、睡眠生物日闭环与首日耗电深度排障
+- **补给与喝水主睡眠归零修复（`band-health-rpk v0.5.13`）**：定位并根治 `v0.5.12` 中 `let done = 0` 遮蔽回调 `done()` 导致 `wf_data.txt` 静默失写的隐蔽 Bug；NAS 补齐 `sync_water_state_cycle` 并在主睡切换后通过手机桥静默拉起表盘刷新，经手机无线 OTA 直接实机刷入验证生效。
+- **7 源全天行为时间轴与基准标定**：融合手环分钟表（修正 `is_worn` 误判 0 并回填历史行）、睡眠分段、PC 60s 心跳、手机零权限 Home-LAN 在家/外出监测、车载蓝牙驾车状态、饮食与运动记录，校准全天活动分类器（消除误判摘表与午睡混淆）。
+- **异常耗电排障与 `DeskCoach` 加固**：定位傍晚耗电偏快根因为 **血氧 `mode=2` 粘滞未关闭** + **下午午睡期 `DeskCoach` 反复久坐误震**；现场关停血氧 `mode=2` 并上线自愈围栏，同步为 `DeskCoach` 补齐睡眠退出滞回、午睡/外出/离线静默门控，以及久坐自动拉起番茄钟 **2 分钟未操作自动退出回表盘**。
+- **回归验证**：`miband-sync` 全套单测扩展至 **`80 passed`**，`android-bridge` 跨语言协议测试全绿，脱敏扫描 `PRIVACY_SCAN_CLEAN`。
+
+---
+
+## 当前遗留卡点与后续改进路线
+
+### 1. 已明确但待闭环的卡点
+1. **原生「呼吸」正念 `.bin` 拆包尚未入库**：`mindfulness_sessions` 表结构与 Health Connect 映射已就绪，但尚缺实机执行一次 1 分钟原生「呼吸」训练后的原始 `.bin` 样本来确认最终子类型与字段号。
+2. **手机主站 48–72 小时纯日常净续航基线待复测**：首日叠加了多次无线 OTA、血氧 `mode=2` 粘滞与午睡误提醒；需在全部修复生效后完成一轮无干扰满电周期打点，核实手机桥常连下的真实日耗电。
+3. **户外 Connected-GPS 与多运动项实跑校准**：Connected-GPS 经纬度回推与 `xiaomi_sports.py` 已通单测与协议联调，仍需在真实户外跑步/踢球场景检验轨迹漂移、息屏定位持续性与运动结束自动回传。
+4. **手机桥与 NAS 备链尚需手动切权**：RFCOMM Channel 5 仅支持单主站直连，目前通过停用 NAS `miband-ble-daemon` 避免抢链；手机长时关机或离家忘带时无法自动切回 NAS 接管。
+5. **单手腕物理硬件天花板**：标准版无独立 GNSS、Vela 无陀螺仪回调且无 90 分钟熄屏运动保活，球场高动态触球/射门/10Hz 冲刺分析无法单靠手环完成。
+
+### 2. 下一阶段改进方案
+- **短期（1 周内）**：
+  1. 采集 1 次原生「呼吸」训练原始 `.bin` 并补齐 `xiaomi_health.py` 的 `mindfulness_sessions` 解析与单测；
+  2. 在手机桥每次重连握手后增加主动 `GET_SPO2` 巡检：非授权开窗期若读到 `mode=2` 立即强关 `mode=0`；
+  3. 跑完 48h 零 OTA 手机主站续航基线，如重连射频占比偏高，将 `heartbeat` 与 20m `raw-bin` 合并同一唤醒窗口；
+  4. 实跑一次户外 Connected-GPS 运动，验证轨迹与 Health Connect 运动记录完整度。
+- **中期（2–4 周）**：
+  1. 实现基于 `heartbeat` 超时的 **Phone ⇄ NAS 自动主站接力**（手机失联超 20 分钟由 NAS 备链自动拉起，手机回归自动让权）；
+  2. 基于 1 周真实行为标注复核 7 源时间轴分类器的混淆矩阵，微调午睡/通勤/摘表边界阈值；
+  3. 若腕上展示内容继续增长，将 RPK 通信演进为 `get_summary` + 按页拉取 `get_detail`，彻底绕开 2 KB 单包限制。
+- **长期（Phase 3）**：
+  1. 按 [docs/FOOTBALL_POD_HARDWARE_SPEC.md](docs/FOOTBALL_POD_HARDWARE_SPEC.md) 落地便携 10Hz GNSS + 脚部 IMU 足球硬件模块，与手机桥和 NAS 足球看板无缝汇合；
+  2. 基于 `health_raw.db` 长期序列输出周度恢复度（睡眠 HRV / 静息心率 / 睡眠债 / 运动负荷）趋势分析。
+
 
 
 

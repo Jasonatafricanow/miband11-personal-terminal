@@ -43,7 +43,7 @@ from .miwear_ble import (
     SessionKeys,
     derive_session_keys,
 )
-from .xiaomi_health import ActivityChunkAssembler, ActivityFileId
+from .xiaomi_health import ActivityChunkAssembler, ActivityFileId, save_raw_activity_bin
 from .xiaomi_proto import (
     AUTH_SUBTYPE_AUTH,
     AUTH_SUBTYPE_NONCE,
@@ -1545,7 +1545,7 @@ class XiaomiBleV2Client:
                 downloaded_raws.add(rx_fid.raw)
                 persisted = False
                 if raw_bin_dir is not None and data:
-                    (raw_bin_dir / rx_fid.filename).write_bytes(data)
+                    save_raw_activity_bin(raw_bin_dir, rx_fid, data)
                     persisted = True
                 if ack_on_device or (ack_archived and persisted and _is_safe_to_ack(rx_fid)):
                     await self._send_command(encode_health_ack_file(rx_fid.raw), encrypted=True)

@@ -231,7 +231,7 @@ class ActivityChunkAssembler {
 
         val data = out.toByteArray()
         reset()
-        if (data.size < 13) return null
+        if (data.size < 12) return null
         val crc = CRC32().apply { update(data, 0, data.size - 4) }.value
         val exp = ByteBuffer.wrap(data, data.size - 4, 4).order(ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xFFFFFFFFL
         if (crc != exp) return null

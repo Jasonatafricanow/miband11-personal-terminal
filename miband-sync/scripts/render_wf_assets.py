@@ -10,6 +10,7 @@ Generates studio-grade anti-aliased daylight artwork into miband_sync/wf_assets/
 from __future__ import annotations
 
 import math
+import os
 import struct
 import zlib
 from pathlib import Path
@@ -464,7 +465,7 @@ def main() -> None:
     qa.paste(render_preview_mockup(calm, alert=False), (8, 12))
     qa.paste(render_preview_mockup(alert, alert=True), (W + 16, 12))
     qa.paste(detail, (W * 2 + 24, 12))
-    qa_path = Path(r"C:\Users\Temp\.gemini\antigravity\brain\c904201d-8a4a-4d63-9b25-9544cd74e53a\scratch\wf_v31_light_qa.png")
+    qa_path = Path(os.getenv("MIBAND_QA_DIR", str(out_dir))) / "wf_v31_light_qa.png"
     qa_path.parent.mkdir(parents=True, exist_ok=True)
     qa.save(qa_path, format="PNG")
 

@@ -49,6 +49,104 @@ def _sleep_cycle_state_path(data_dir: Path) -> Path:
     return Path(data_dir) / "sleep_cycle_state.json"
 
 
+def sync_water_state_cycle(
+    data_dir: Path,
+    cycle_key: str,
+    *,
+    target: int = WATER_TARGET_DEFAULT,
+    tz: Any | None = None,
+) -> dict[str, Any]:
+    """Roll `water_state.json` forward when a new sleep cycle starts, preserving natural-day history.
+
+    Before resetting `water_state.json` to 0 for `cycle_key`, if the previous cycle had `count > 0`
+    and its natural day has no entries in `water_events.jsonl` yet, backfill a synthetic event so
+    Health Connect (`load_water_daily_summary`) never loses previously recorded hydration.
+    """
+    ck = str(cycle_key or "").strip()
+    if not ck:
+        return load_water_state(data_dir, ck, target=target)
+
+    path = _water_state_path(data_dir)
+    if path.is_file():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            raw = None
+        if isinstance(raw, dict):
+            old_ck = str(raw.get("cycleKey") or "").strip()
+            if old_ck == ck:
+                return load_water_state(data_dir, ck, target=target)
+            old_cnt = max(0, int(raw.get("count") or 0))
+            old_tgt = max(1, int(raw.get("target") or target))
+            if old_cnt > 0:
+                old_ms = int(raw.get("updatedAtMs") or 0)
+                if old_ms <= 0 and raw.get("updatedAt"):
+                    odt = _parse_iso_ts(raw.get("updatedAt"))
+                    if odt is not None:
+                        old_ms = int(odt.timestamp() * 1000)
+                if old_ms <= 0:
+                    old_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+                old_dt = datetime.fromtimestamp(old_ms / 1000.0, tz=timezone.utc)
+                old_local = old_dt.astimezone(tz) if tz is not None else old_dt
+                old_day = old_local.strftime("%Y-%m-%d")
+                existing_evs = load_water_events(data_dir, since_ms=0, limit=1000)
+                has_cycle_ev = any(
+                    str(ev.get("cycleKey") or "") == old_ck and old_ck
+                    for ev in existing_evs
+                )
+                has_day_ev = any(
+                    (
+                        datetime.fromtimestamp(int(ev.get("tsMs") or 0) / 1000.0, tz=timezone.utc)
+                        .astimezone(tz)
+                        .strftime("%Y-%m-%d")
+                        if (tz is not None and int(ev.get("tsMs") or 0) > 0)
+                        else str(ev.get("date") or "")
+                    )
+                    == old_day
+                    for ev in existing_evs
+                )
+                if not has_cycle_ev and not has_day_ev:
+                    ev = {
+                        "tsMs": old_ms,
+                        "date": old_day,
+                        "delta": old_cnt,
+                        "volumeMl": old_cnt * 250,
+                        "cycleKey": old_ck,
+                        "countAfter": old_cnt,
+                        "backfilled": True,
+                    }
+                    try:
+                        ev_path = _water_events_path(data_dir)
+                        ev_path.parent.mkdir(parents=True, exist_ok=True)
+                        with open(ev_path, "a", encoding="utf-8") as fh:
+                            fh.write(json.dumps(ev, ensure_ascii=False, separators=(",", ":")) + "\n")
+                    except OSError:
+                        pass
+            target = old_tgt
+
+    now_utc = datetime.now(timezone.utc)
+    now_ms = int(now_utc.timestamp() * 1000)
+    rolled = {
+        "cycleKey": ck,
+        "count": 0,
+        "target": int(target),
+        "remaining": int(target),
+        "updatedAt": now_utc.replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+        "updatedAtMs": now_ms,
+    }
+    try:
+        _atomic_write_json(path, rolled)
+    except OSError:
+        pass
+    return {
+        "cycleKey": ck,
+        "count": 0,
+        "target": int(target),
+        "remaining": int(target),
+        "updatedAtMs": now_ms,
+    }
+
+
 def load_water_state(data_dir: Path, cycle_key: str, *, target: int = WATER_TARGET_DEFAULT) -> dict[str, Any]:
     """Load persistent water count for the active sleep-linked cycle (auto-resets on new cycle)."""
     path = _water_state_path(data_dir)
@@ -257,17 +355,19 @@ def _is_main_sleep_episode(ep: dict[str, Any], dynamic_min: int, same_day_eps: l
     and within-day dominance so fragmented short naps never trigger a reset.
     """
     dur = int(ep.get("total_min") or 0)
-    if dur < dynamic_min:
+    ep_stages = int(ep.get("deep_min") or 0) + int(ep.get("rem_min") or 0)
+    # Confirmed staged sleep >= 180m (3h) always qualifies as a main sleep even if a recent
+    # long recovery sleep temporarily pushed the adaptive threshold above 180m.
+    if dur < dynamic_min and not (ep_stages > 0 and dur >= LONG_SLEEP_MIN_MINUTES):
         return False
     # If stages exist on the band, deep+REM > 0 strongly confirms real main sleep; if band
     # didn't report stages (both 0), accept purely on adaptive duration.
     has_stage_info = any((int(x.get("deep_min") or 0) + int(x.get("rem_min") or 0)) > 0 for x in same_day_eps)
-    ep_stages = int(ep.get("deep_min") or 0) + int(ep.get("rem_min") or 0)
     if has_stage_info and ep_stages == 0 and dur < max(dynamic_min + 45, 210):
         return False
     # Must be either the first main-grade sleep of its wake calendar day OR >= 85% of the day's max
     day_max = max((int(x.get("total_min") or 0) for x in same_day_eps), default=dur)
-    return dur >= int(day_max * 0.85) or dur >= dynamic_min
+    return dur >= int(day_max * 0.85) or dur >= dynamic_min or (ep_stages > 0 and dur >= LONG_SLEEP_MIN_MINUTES)
 
 
 def resolve_sleep_cycle(
@@ -313,10 +413,10 @@ def resolve_sleep_cycle(
     recent_samples = [v for v in day_longest.values() if v >= 120]
     if len(recent_samples) >= 3:
         baseline_min = int(round(statistics.median(recent_samples)))
-        dynamic_min = max(120, min(240, int(round(baseline_min * 0.65))))
+        dynamic_min = max(165, min(195, int(round(baseline_min * 0.58))))
     elif recent_samples:
         baseline_min = int(round(statistics.median(recent_samples)))
-        dynamic_min = max(120, min(210, int(round(baseline_min * 0.65))))
+        dynamic_min = max(165, min(195, int(round(baseline_min * 0.58))))
     else:
         baseline_min = LONG_SLEEP_MIN_MINUTES
         dynamic_min = LONG_SLEEP_MIN_MINUTES
@@ -388,6 +488,7 @@ def resolve_sleep_cycle(
             _atomic_write_json(_sleep_cycle_state_path(config.data_dir), new_cycle)
         except OSError:
             pass
+        sync_water_state_cycle(config.data_dir, new_cycle["key"], target=WATER_TARGET_DEFAULT, tz=config.tzinfo)
         return new_cycle
 
     if saved:
@@ -716,7 +817,7 @@ def build_band_summary(
     # Resolve sleep-linked biological day cycle first so diet, supplements, and water all stay in sync
     cycle = resolve_sleep_cycle(store, config, today_str=today_str, now_utc=now_utc)
     cycle_anchor_ts = int(cycle.get("anchorTs") or 0)
-    water = load_water_state(config.data_dir, cycle["key"], target=WATER_TARGET_DEFAULT)
+    water = sync_water_state_cycle(config.data_dir, cycle["key"], target=WATER_TARGET_DEFAULT, tz=config.tzinfo)
 
     # 1. Diet (饮食 — aligned to active biological day across midnight before main sleep!)
     today_row = snap.get("today") or {}
@@ -1015,7 +1116,7 @@ def build_band_summary(
     # Identify main sleeps (matching sleep-cycle adaptive threshold or >=180m) so we can show:
     # (a) lastSleepEndTs / lastSleepAgo from the chronologically LATEST sleep (main OR nap), and
     # (b) extraSleeps occurring AFTER the latest main sleep (or BETWEEN previous & latest main sleep).
-    dyn_min = int(cycle.get("dynamicMin") or 180)
+    dyn_min = max(LONG_SLEEP_MIN_MINUTES, int(cycle.get("thresholdMin") or cycle.get("dynamicMin") or 180))
     main_candidates: list[dict[str, Any]] = []
     seen_main_days: set[str] = set()
     for e in distinct_eps:

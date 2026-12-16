@@ -6,16 +6,18 @@ Android Health Connect) and the minimal Kotlin BT Classic SPP transparent bridge
 2. Raw MiWear `.bin` uplink ingestion (`ingest_mobile_raw_bins`)
 3. RPK command proxy reusing 100% of `daemon.handle_rpk_command` (`proxy_mobile_rpk_command`)
 4. Mobile BT host heartbeat & pending command outbox (`record_mobile_heartbeat_and_poll_outbox`)
-5. Low-power phone context events + 4-source fused daily timeline (`build_day_activity_timeline`)
+5. Low-power phone context events + 7-source fused daily timeline (`build_day_activity_timeline`)
 """
 
 from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import logging
 import os
+import shutil
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -28,6 +30,8 @@ from .band_bridge import (
     load_water_daily_summary,
     load_water_events,
     load_water_state,
+    resolve_sleep_cycle,
+    sync_water_state_cycle,
 )
 from .config import Config
 from .daemon import (
@@ -44,7 +48,13 @@ from .football_store import FootballStore
 from .raw_store import HealthRawStore
 from .webhook_pusher import push_days_to_nutrition
 from .workbench_bridge import build_workbench_summary
-from .xiaomi_health import ActivityFileId, commit_parsed_files, parse_activity_file
+from .xiaomi_health import (
+    ActivityFileId,
+    commit_parsed_files,
+    parse_activity_file,
+    parse_hr_alert_file,
+    save_raw_activity_bin,
+)
 from .xiaomi_proto import RpkAppRef
 
 logger = logging.getLogger("miband_sync.mobile_bridge")
@@ -52,6 +62,99 @@ logger = logging.getLogger("miband_sync.mobile_bridge")
 MOBILE_HOST_FILE = "mobile_host_state.json"
 MOBILE_TIMELINE_FILE = "mobile_timeline.jsonl"
 MOBILE_OUTBOX_FILE = "mobile_outbox.json"
+MOBILE_CMD_RESULTS_FILE = "mobile_cmd_results.json"
+
+_OTA_CMD_TYPES = {"install_rpk", "install_watchface", "raw_command"}
+
+
+def _parse_semver_tuple(ver: str) -> tuple[int, ...]:
+    parts: list[int] = []
+    for seg in str(ver or "").strip().split("."):
+        digits = "".join(ch for ch in seg if ch.isdigit())
+        if digits:
+            parts.append(int(digits))
+    return tuple(parts)
+
+
+def _supports_ota_commands(app_version: str) -> bool:
+    vt = _parse_semver_tuple(app_version)
+    return len(vt) >= 3 and vt >= (1, 4, 4)
+
+
+def pop_mobile_outbox_commands(data_dir: Path, *, app_version: str = "") -> list[dict[str, Any]]:
+    """Atomically pop queued commands from `mobile_outbox.json` supported by `app_version`."""
+    path = Path(data_dir) / MOBILE_OUTBOX_FILE
+    if not path.is_file():
+        return []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    items = raw if isinstance(raw, list) else (raw.get("commands") if isinstance(raw, dict) else None)
+    if not isinstance(items, list) or not items:
+        return []
+
+    can_ota = _supports_ota_commands(app_version)
+    dispatch: list[dict[str, Any]] = []
+    keep: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        ctype = str(item.get("type") or "").strip().lower()
+        if ctype in _OTA_CMD_TYPES and not can_ota:
+            keep.append(item)
+        else:
+            dispatch.append(item)
+
+    if dispatch:
+        if keep:
+            _atomic_write_json(path, {"commands": keep})
+        else:
+            try:
+                path.unlink(missing_ok=True)
+            except Exception:
+                _atomic_write_json(path, {"commands": []})
+    return dispatch
+
+
+def read_mobile_artifact_json(config: Config, filename: str) -> dict[str, Any]:
+    """Read an `.rpk` or `.face` artifact from `data_dir/rpk/` as base64 JSON for phone OTA."""
+    clean = Path(str(filename or "").strip()).name
+    if not clean or clean != str(filename or "").strip() or Path(clean).suffix.lower() not in (".rpk", ".face", ".bin"):
+        return {"ok": False, "error": "invalid artifact filename"}
+    path = config.data_dir / "rpk" / clean
+    if not path.is_file():
+        return {"ok": False, "error": f"artifact not found: {clean}"}
+    raw = path.read_bytes()
+    if len(raw) > 4 * 1024 * 1024:
+        return {"ok": False, "error": "artifact exceeds 4MB safety limit"}
+    return {
+        "ok": True,
+        "filename": clean,
+        "size": len(raw),
+        "md5Hex": hashlib.md5(raw).hexdigest(),
+        "dataB64": base64.b64encode(raw).decode("ascii"),
+    }
+
+
+def record_mobile_command_result(config: Config, payload: dict[str, Any]) -> dict[str, Any]:
+    """Persist execution results from phone-bridge OTA / raw protobuf RPC commands."""
+    path = config.data_dir / MOBILE_CMD_RESULTS_FILE
+    existing = _read_json(path)
+    results = existing.get("results") if isinstance(existing.get("results"), list) else []
+    rec = {
+        "ts": round(time.time(), 1),
+        "id": str(payload.get("id") or "")[:64],
+        "type": str(payload.get("type") or "")[:32],
+        "ok": bool(payload.get("ok", False)),
+        "replyB64": str(payload.get("replyB64") or "")[:32768],
+        "detail": str(payload.get("detail") or "")[:512],
+        "error": str(payload.get("error") or "")[:512],
+    }
+    results.append(rec)
+    results = results[-50:]
+    _atomic_write_json(path, {"results": results})
+    return {"ok": True, "recorded": rec["id"], "count": len(results)}
 
 
 def _atomic_write_json(path: Path, obj: dict[str, Any]) -> None:
@@ -87,9 +190,63 @@ def load_mobile_host_state(data_dir: Path, *, max_age_sec: int = 300) -> dict[st
     return out
 
 
-def _load_workouts_for_export(data_dir: Path, *, since_ms: int = 0) -> list[dict[str, Any]]:
-    """Collect structured workouts (Kettlebell from focus_state.json + Football from football.db)."""
+def _load_workouts_for_export(
+    data_dir: Path,
+    *,
+    since_ms: int = 0,
+    store: HealthRawStore | None = None,
+    device_id: str = "",
+) -> list[dict[str, Any]]:
+    """Collect structured workouts: Mi Band 11 native `sport_workouts` + Kettlebell + Football."""
     out: list[dict[str, Any]] = []
+    native_soccer_ranges: list[tuple[int, int]] = []
+
+    # 0. Native Mi Band 11 `TYPE_SPORTS` workouts (1 Hz HR + optional phone Connected-GPS)
+    if store is not None and device_id:
+        try:
+            for sw in store.list_sport_workouts(device_id, since_ms=since_ms, limit=100):
+                st_ms = int(sw["start_ts_ms"])
+                en_ms = int(sw["end_ts_ms"])
+                if en_ms <= st_ms or en_ms <= since_ms:
+                    continue
+                ex_type = str(sw.get("exercise_type") or "exercise_other")
+                if ex_type == "soccer":
+                    native_soccer_ranges.append((st_ms, en_ms))
+                note_parts: list[str] = []
+                if sw.get("distance_m"):
+                    note_parts.append(f"{int(sw['distance_m']) / 1000.0:.2f}km")
+                if sw.get("calories"):
+                    note_parts.append(f"{int(sw['calories'])}kcal")
+                if sw.get("hr_avg"):
+                    hr_s = f"心率 {int(sw['hr_avg'])}"
+                    if sw.get("hr_max"):
+                        hr_s += f"/{int(sw['hr_max'])}"
+                    note_parts.append(hr_s)
+                if sw.get("training_effect_aerobic"):
+                    note_parts.append(f"有氧TE {sw['training_effect_aerobic']}")
+                if sw.get("has_gps"):
+                    note_parts.append("GPS")
+                out.append(
+                    {
+                        "recordId": f"miband11:sport:{st_ms}",
+                        "exerciseType": ex_type,
+                        "title": str(sw.get("title") or "运动训练"),
+                        "notes": " · ".join(note_parts),
+                        "startTsMs": st_ms,
+                        "endTsMs": en_ms,
+                        "durationSec": max(1, int(sw.get("duration_sec") or ((en_ms - st_ms) // 1000))),
+                        "distanceM": int(sw["distance_m"]) if sw.get("distance_m") else None,
+                        "calories": int(sw["calories"]) if sw.get("calories") else None,
+                        "avgHr": int(sw["hr_avg"]) if sw.get("hr_avg") else None,
+                        "maxHr": int(sw["hr_max"]) if sw.get("hr_max") else None,
+                        "maxSpeedKmh": round(float(sw["speed_max_kmh"]), 1) if sw.get("speed_max_kmh") else None,
+                        "hasGps": bool(sw.get("has_gps")),
+                        "gpxPath": sw.get("gpx_path"),
+                        "source": str(sw.get("source") or "band_sport"),
+                    }
+                )
+        except Exception as exc:
+            logger.debug("Skipping native sport_workouts export: %s", exc)
 
     # 1. Kettlebell strength sessions from focus_state.json
     focus_raw = _read_json(Path(data_dir) / "focus_state.json")
@@ -132,6 +289,9 @@ def _load_workouts_for_export(data_dir: Path, *, since_ms: int = 0) -> list[dict
                 st_ms = int(m.get("start_ts_ms") or 0)
                 en_ms = int(m.get("end_ts_ms") or 0)
                 if st_ms <= 0 or en_ms <= st_ms or en_ms <= since_ms:
+                    continue
+                # Deduplicate if already covered by an overlapping native band soccer workout (±10 min)
+                if any(st_ms <= b + 600_000 and en_ms >= a - 600_000 for a, b in native_soccer_ranges):
                     continue
                 sid = str(m.get("session_id") or st_ms)
                 dist_km = m.get("dist_km")
@@ -448,7 +608,12 @@ def export_health_connect_delta(
     }
     hydration_daily = load_water_daily_summary(config.data_dir, tz=config.tzinfo, water_state=wat, days=7)
     hydration_events = load_water_events(config.data_dir, since_ms=max(0, min_ts - 7 * 86400 * 1000), limit=200)
-    workouts_out = _load_workouts_for_export(config.data_dir, since_ms=max(0, min_ts - 7 * 86400 * 1000))
+    workouts_out = _load_workouts_for_export(
+        config.data_dir,
+        since_ms=max(0, min_ts - 7 * 86400 * 1000),
+        store=store,
+        device_id=config.device_id,
+    )
 
     bstate = store.classify_band_activity_state(config.device_id)
     coach = DeskCoach(config.data_dir)
@@ -497,6 +662,7 @@ def ingest_mobile_raw_bins(
     """Ingest base64 MiWear `.bin` activity files uploaded by the phone BT SPP bridge."""
     raw_dir = config.data_dir / "raw_bin"
     raw_dir.mkdir(parents=True, exist_ok=True)
+    gpx_dir = config.data_dir / "workouts_gpx"
 
     parsed_files = []
     saved_names: list[str] = []
@@ -516,10 +682,17 @@ def ingest_mobile_raw_bins(
         if not fid.is_valid or not data_bytes:
             skipped += 1
             continue
-        (raw_dir / fid.filename).write_bytes(data_bytes)
+        save_raw_activity_bin(raw_dir, fid, data_bytes)
         saved_names.append(fid.filename)
         parsed_files.append(
-            parse_activity_file(fid, data_bytes, device_id=config.device_id, tz=config.tzinfo, source="mobile_spp")
+            parse_activity_file(
+                fid,
+                data_bytes,
+                device_id=config.device_id,
+                tz=config.tzinfo,
+                source="mobile_spp",
+                gpx_dir=gpx_dir,
+            )
         )
 
     counts = commit_parsed_files(store, parsed_files, source="mobile_spp") if parsed_files else {
@@ -528,8 +701,25 @@ def ingest_mobile_raw_bins(
         "sleep_stages": 0,
         "daily_summaries": 0,
         "activity_minutes": 0,
+        "sport_workouts": 0,
         "affected_dates": [],
     }
+    # If a newly ingested band workout is soccer with GPS, drop its GPX into football_inbox/ too
+    if counts.get("sport_workouts"):
+        try:
+            recent_sports = store.list_sport_workouts(
+                config.device_id, since_ms=int(time.time() * 1000) - 48 * 3600 * 1000, limit=20
+            )
+            fb_inbox = config.data_dir / "football_inbox"
+            for sw in recent_sports:
+                gp = sw.get("gpx_path")
+                if sw.get("exercise_type") == "soccer" and gp and Path(gp).is_file():
+                    fb_inbox.mkdir(parents=True, exist_ok=True)
+                    dest = fb_inbox / Path(gp).name
+                    if not dest.exists():
+                        shutil.copy2(gp, dest)
+        except Exception as exc:
+            logger.debug("Soccer GPX auto-copy skipped: %s", exc)
     affected = counts.get("affected_dates") or []
     pushed_ok = 0
     if affected:
@@ -604,6 +794,25 @@ def proxy_mobile_rpk_command(
     }
 
 
+def _is_phone_away_from_home(data_dir: Path, *, now_ms: int | None = None) -> bool:
+    """Return True if the latest phone presence/car-BT transition indicates away-from-home or driving."""
+    cur_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    events = _load_mobile_events_window(data_dir, cur_ms - 12 * 3600_000, cur_ms + 60_000)
+    away = False
+    driving = False
+    for ev in events:
+        k = str(ev.get("kind") or "")
+        if k == "wifi_home_exit":
+            away = True
+        elif k == "wifi_home_enter":
+            away = False
+        elif k == "car_bt_connect":
+            driving = True
+        elif k == "car_bt_disconnect":
+            driving = False
+    return away or driving
+
+
 def record_mobile_heartbeat_and_poll_outbox(
     store: HealthRawStore,
     config: Config,
@@ -627,16 +836,21 @@ def record_mobile_heartbeat_and_poll_outbox(
         binfo = store.classify_band_activity_state(config.device_id)
         sinfo = store.get_latest_stress(config.device_id)
         pc = load_pc_presence(config.data_dir)
+        cycle = resolve_sleep_cycle(store, config, today_str=local_day)
+        active_water = sync_water_state_cycle(config.data_dir, cycle["key"], tz=config.tzinfo)
+        away_now = _is_phone_away_from_home(config.data_dir, now_ms=int(now_ts * 1000))
 
-        # 1. Evaluate DeskCoach stand-up alert
+        # 1. Evaluate DeskCoach stand-up alert (sleep-cycle water + away/sleep safe)
         wb_snap = build_workbench_summary(config)
         coach = DeskCoach(config.data_dir)
         alert = coach.evaluate(
             binfo,
             pc_presence=pc,
             wb_summary=wb_snap if wb_snap.get("ok") else None,
+            water_state=active_water,
             stress_info=sinfo,
             local_day=local_day,
+            away_from_home=away_now,
         )
         if alert is not None:
             FocusSessionStore(config.data_dir).set_pending_alert(
@@ -651,13 +865,13 @@ def record_mobile_heartbeat_and_poll_outbox(
                     "title": alert.title,
                     "body": alert.body,
                     "appName": alert.app_name,
-                    "launchRpk": "com.jason.focus",
+                    "launchRpk": "com.jason.focus" if alert.launch_focus else "",
                     "reason": alert.reason,
                     "seatedMin": alert.seated_min,
                 }
             )
 
-        # 2. Evaluate SmartSpO2 rest-window open/close transitions
+        # 2. Evaluate SmartSpO2 rest-window transitions + Stuck-ALL_DAY self-healing guard
         state_store = AutoPushStateStore(config.data_dir / "auto_push_state.json")
         coord = AutoPushCoordinator(state_store)
         spo2_sched = SmartSpo2Scheduler(coord)
@@ -665,44 +879,83 @@ def record_mobile_heartbeat_and_poll_outbox(
             spo2_sched.mark_closed(now_wall=now_ts)
             commands.append({"type": "set_spo2_mode", "mode": 0, "reason": "window_elapsed"})
         elif not spo2_sched.window_open:
-            last_sp_ms = store.get_latest_spo2_ts_ms(config.device_id)
-            ok_open, reason = spo2_sched.should_open_window(
-                binfo, pc, latest_spo2_ts_ms=last_sp_ms, now_wall=now_ts
+            # Self-healing guard: if NAS believes SpO2 is OFF yet the band keeps emitting
+            # 10-min readings (>=2 readings in last 25m, after a closed window), force mode=0!
+            recent_spo2_cnt = store.count_recent_spo2_samples(
+                config.device_id, window_min=25, now_ms=int(now_ts * 1000)
             )
-            if ok_open:
-                spo2_sched.mark_opened(now_wall=now_ts)
-                commands.append({"type": "set_spo2_mode", "mode": 2, "durationSec": 240, "reason": reason})
-
-        # 3. Check dirty RPK summaries (Health / WorkBench) so phone can silently refresh watchface
-        try:
-            h_sum = build_band_summary(store, config)
-            h_hash = content_hash(h_sum)
-            if coord.needs_push(HEALTH_PKG, h_hash):
-                commands.append(
-                    {
-                        "type": "push_rpk",
-                        "packageId": HEALTH_PKG,
-                        "payload": compact_summary_for_rpk({**h_sum, "autoClose": True}),
-                        "hash": h_hash,
-                    }
+            spo2_meta = coord.get_meta_section(SmartSpo2Scheduler.META_KEY)
+            last_rec_close = float(spo2_meta.get("lastRecoveryCloseAt") or 0.0)
+            since_last_done = (now_ts - spo2_sched.last_done_at) if spo2_sched.last_done_at > 0 else 9999.0
+            if recent_spo2_cnt >= 2 and since_last_done >= 300.0 and (now_ts - last_rec_close) >= 180.0:
+                spo2_meta["lastRecoveryCloseAt"] = round(now_ts, 1)
+                coord.set_meta_section(SmartSpo2Scheduler.META_KEY, spo2_meta)
+                commands.append({"type": "set_spo2_mode", "mode": 0, "reason": "stuck_all_day_guard"})
+            else:
+                last_sp_ms = store.get_latest_spo2_ts_ms(config.device_id)
+                ok_open, reason = spo2_sched.should_open_window(
+                    binfo, pc, latest_spo2_ts_ms=last_sp_ms, now_wall=now_ts
                 )
-        except Exception as exc:
-            logger.debug("Mobile outbox health check skipped: %s", exc)
+                if ok_open:
+                    spo2_sched.mark_opened(now_wall=now_ts)
+                    commands.append({"type": "set_spo2_mode", "mode": 2, "durationSec": 240, "reason": reason})
 
+        # 3. Change-driven silent WatchFace sync via `launch_rpk` + persisted one-shot autoClose.
+        # On Mi Band 11 Vela OS, `@system.interconnect` messages to closed QuickApps are dropped,
+        # so launching at most ONE dirty QuickApp (never during sleep/off-wrist, 5-min cooldown)
+        # lets it request `get_summary`/`wb_today`, write `wf_data.txt`, mark synced, and autoClose!
+        is_sleeping_or_off = (
+            str(binfo.get("state") or "") in ("SLEEP", "SUSPECTED_SLEEP", "OFF_WRIST")
+            or bool(binfo.get("sleep_signal"))
+        )
+        launched_sync_pkg = False
+        if not is_sleeping_or_off:
+            try:
+                h_sum = build_band_summary(store, config)
+                if h_sum.get("ok") and h_sum.get("nutritionOnline", True):
+                    h_hash = content_hash(h_sum)
+                    if coord.needs_push(HEALTH_PKG, h_hash) and coord.can_mobile_launch(
+                        HEALTH_PKG, now_ts, cooldown_sec=300.0
+                    ):
+                        coord.arm_mobile_auto_close(HEALTH_PKG, now_ts, window_sec=25.0)
+                        commands.append(
+                            {
+                                "type": "launch_rpk",
+                                "packageId": HEALTH_PKG,
+                                "hash": h_hash,
+                                "reason": "changed",
+                            }
+                        )
+                        launched_sync_pkg = True
+            except Exception as exc:
+                logger.debug("Mobile outbox health check skipped: %s", exc)
+
+            if not launched_sync_pkg:
+                try:
+                    if wb_snap.get("ok"):
+                        w_hash = content_hash(wb_snap)
+                        if coord.needs_push(WORKBENCH_PKG, w_hash) and coord.can_mobile_launch(
+                            WORKBENCH_PKG, now_ts, cooldown_sec=300.0
+                        ):
+                            coord.arm_mobile_auto_close(WORKBENCH_PKG, now_ts, window_sec=25.0)
+                            commands.append(
+                                {
+                                    "type": "launch_rpk",
+                                    "packageId": WORKBENCH_PKG,
+                                    "hash": w_hash,
+                                    "reason": "changed",
+                                }
+                            )
+                except Exception as exc:
+                    logger.debug("Mobile outbox workbench check skipped: %s", exc)
+
+        # 4. Pop any queued one-shot OTA / raw protobuf commands (version-gated for v1.4.4+)
         try:
-            if wb_snap.get("ok"):
-                w_hash = content_hash(wb_snap)
-                if coord.needs_push(WORKBENCH_PKG, w_hash):
-                    commands.append(
-                        {
-                            "type": "push_rpk",
-                            "packageId": WORKBENCH_PKG,
-                            "payload": {**wb_snap, "autoClose": True},
-                            "hash": w_hash,
-                        }
-                    )
+            queued = pop_mobile_outbox_commands(config.data_dir, app_version=rec["appVersion"])
+            if queued:
+                commands.extend(queued)
         except Exception as exc:
-            logger.debug("Mobile outbox workbench check skipped: %s", exc)
+            logger.warning("Mobile outbox pop failed: %s", exc)
 
     return {
         "ok": True,
@@ -762,16 +1015,147 @@ def _load_mobile_events_window(data_dir: Path, start_ms: int, end_ms: int) -> li
     return out
 
 
+def _subtract_intervals(
+    base: tuple[int, int],
+    cutouts: list[tuple[int, int]],
+    *,
+    min_len_ms: int = 0,
+) -> list[tuple[int, int]]:
+    """Subtract a list of `[start, end]` intervals from `base`, returning disjoint slices >= `min_len_ms`."""
+    b_start, b_end = base
+    if b_end <= b_start:
+        return []
+    clipped = sorted(
+        (max(b_start, a), min(b_end, b))
+        for a, b in cutouts
+        if b > b_start and a < b_end and b > a
+    )
+    if not clipped:
+        return [(b_start, b_end)] if (b_end - b_start) >= min_len_ms else []
+
+    merged: list[tuple[int, int]] = [clipped[0]]
+    for a, b in clipped[1:]:
+        pa, pb = merged[-1]
+        if a <= pb:
+            merged[-1] = (pa, max(pb, b))
+        else:
+            merged.append((a, b))
+
+    rem: list[tuple[int, int]] = []
+    cur = b_start
+    for a, b in merged:
+        if a > cur and (a - cur) >= min_len_ms:
+            rem.append((cur, a))
+        cur = max(cur, b)
+    if b_end > cur and (b_end - cur) >= min_len_ms:
+        rem.append((cur, b_end))
+    return rem
+
+
+def _load_hr_alerts_window(data_dir: Path, start_ms: int, end_ms: int) -> list[dict[str, Any]]:
+    """Load Mi Band 11 High/Low HR Alert (`00_09_00_v2.bin`) episodes overlapping `[start_ms, end_ms]`."""
+    raw_dir = Path(data_dir) / "raw_bin"
+    if not raw_dir.is_dir():
+        return []
+    seen: set[tuple[int, int]] = set()
+    out: list[dict[str, Any]] = []
+    for p in sorted(raw_dir.glob("*_00_09_00_*.bin")):
+        try:
+            rec = parse_hr_alert_file(p.read_bytes())
+        except Exception:
+            continue
+        if not rec:
+            continue
+        a_ms = int(rec["startTsMs"])
+        b_ms = int(rec["endTsMs"])
+        if b_ms < start_ms or a_ms > end_ms:
+            continue
+        key = (a_ms, b_ms)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(rec)
+    out.sort(key=lambda r: int(r["startTsMs"]))
+    return out
+
+
+def _cluster_meals_for_day(
+    meals: list[dict[str, Any]],
+    start_ms: int,
+    end_ms: int,
+    *,
+    gap_ms: int = 25 * 60_000,
+) -> list[dict[str, Any]]:
+    """Group nutrition meal items logged within `[start_ms, end_ms)` into dining episodes by `createdAtMs`."""
+    in_day: list[dict[str, Any]] = []
+    for m in meals:
+        if not isinstance(m, dict):
+            continue
+        c_ms = int(m.get("createdAtMs") or 0)
+        if start_ms <= c_ms < end_ms and int(m.get("kcal") or 0) > 0:
+            in_day.append(m)
+    if not in_day:
+        return []
+    in_day.sort(key=lambda m: (int(m["createdAtMs"]), str(m.get("mealId") or "")))
+
+    groups: list[list[dict[str, Any]]] = [[in_day[0]]]
+    for m in in_day[1:]:
+        prev = groups[-1][-1]
+        dt = int(m["createdAtMs"]) - int(prev["createdAtMs"])
+        same_slot = bool(m.get("slot") and prev.get("slot") and m.get("slot") == prev.get("slot"))
+        if dt <= (gap_ms if same_slot else 15 * 60_000):
+            groups[-1].append(m)
+        else:
+            groups.append([m])
+
+    clusters: list[dict[str, Any]] = []
+    for grp in groups:
+        first_ts = int(grp[0]["createdAtMs"])
+        last_ts = int(grp[-1]["createdAtMs"])
+        seg_end = min(end_ms, max(last_ts + 8 * 60_000, first_ts + (12 if len(grp) == 1 else 15) * 60_000))
+        slots = [str(x.get("slot") or "").strip() for x in grp if str(x.get("slot") or "").strip()]
+        slot = slots[0] if slots else "用餐"
+        names = [str(x.get("name") or "").strip() for x in grp if str(x.get("name") or "").strip()]
+        uniq_names = list(dict.fromkeys(names))
+        if len(uniq_names) > 2:
+            name_str = "+".join(uniq_names[:2]) + f" 等{len(uniq_names)}项"
+        else:
+            name_str = "+".join(uniq_names)
+        kcal = sum(int(x.get("kcal") or 0) for x in grp)
+        clusters.append(
+            {
+                "startTsMs": first_ts,
+                "endTsMs": max(first_ts + 60_000, seg_end),
+                "slot": slot,
+                "nameSummary": name_str,
+                "kcal": kcal,
+                "itemCount": len(grp),
+                "items": grp,
+            }
+        )
+    return clusters
+
+
 def build_day_activity_timeline(
     store: HealthRawStore,
     config: Config,
     *,
     date_str: str = "",
 ) -> dict[str, Any]:
-    """Fuse sleep, phone context events (WiFi/geofence/activity), PC presence, and band minutes
-    into a human-readable all-day personal behavior timeline (e.g. '08:28-08:52 外出 · 吃早饭')."""
+    """Fuse 7 data sources into a non-overlapping, human-readable all-day personal behavior timeline:
+
+    1. Band Sleep (`sleep_main` / `sleep_nap`, with Sleep HRV when present)
+    2. Phone Home-LAN Wi-Fi / Geofence Outings (`outing`, auto-fused with meals eaten while away)
+    3. Structured Workouts (`workout`: Kettlebell strength + Football matches)
+    4. Native Mi Band 11 Breathing Mindfulness (`breathing`)
+    5. Mi Band 11 High/Low HR Alerts (`hr_alert` from `00_09_00_v2.bin`)
+    6. Standalone Clustered Meals (`meal`, grouped by real `createdAtMs`)
+    7. Standalone Walking Bursts (`walk`, >= 80 steps outside sleep/outing/workout)
+    8. Non-Overlapping PC Desk Work (`desk_work`, interval-subtracted against all higher-priority blocks)
+    """
     tz = config.tzinfo
     now_local = datetime.now(tz)
+    now_ms = int(now_local.timestamp() * 1000)
     day_str = (date_str or "").strip() or now_local.strftime("%Y-%m-%d")
     day_start = datetime.strptime(day_str, "%Y-%m-%d").replace(tzinfo=tz)
     day_end = day_start + timedelta(days=1)
@@ -795,46 +1179,152 @@ def build_day_activity_timeline(
 
     segments: list[dict[str, Any]] = []
 
-    def _add_seg(a_ms: int, b_ms: int, kind: str, title: str, *, place: str = "", source: str = "") -> None:
+    def _add_seg(
+        a_ms: int,
+        b_ms: int,
+        kind: str,
+        title: str,
+        *,
+        place: str = "",
+        source: str = "",
+        extra: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
         if b_ms <= a_ms:
-            return
+            return None
         dur = max(1, int(round((b_ms - a_ms) / 60_000.0)))
         st_dt = datetime.fromtimestamp(a_ms / 1000.0, tz=tz)
         en_dt = datetime.fromtimestamp(b_ms / 1000.0, tz=tz)
         stats = _window_stats(a_ms, b_ms)
-        segments.append(
-            {
-                "startTsMs": a_ms,
-                "endTsMs": b_ms,
-                "start": st_dt.strftime("%H:%M"),
-                "end": en_dt.strftime("%H:%M"),
-                "durationMin": dur,
-                "kind": kind,
-                "title": title,
-                "place": place,
-                "source": source,
-                **stats,
-            }
-        )
+        seg: dict[str, Any] = {
+            "startTsMs": a_ms,
+            "endTsMs": b_ms,
+            "start": st_dt.strftime("%H:%M"),
+            "end": en_dt.strftime("%H:%M"),
+            "durationMin": dur,
+            "kind": kind,
+            "title": title,
+            "place": place,
+            "source": source,
+            **stats,
+        }
+        if extra:
+            for ek, ev in extra.items():
+                if ev is not None:
+                    seg[ek] = ev
+        segments.append(seg)
+        return seg
 
-    # 1. Sleep segments overlapping this calendar day
+    # Pre-load clustered meals for this calendar day (using real createdAtMs) so outings can fuse them
+    meal_clusters: list[dict[str, Any]] = []
+    try:
+        nut_bundle = fetch_health_connect_nutrition_bundle(config, days=3)
+        meal_clusters = _cluster_meals_for_day(list(nut_bundle.get("meals") or []), s_ms, e_ms)
+    except Exception as exc:
+        logger.debug("Skipping nutrition fetch for timeline %s: %s", day_str, exc)
+    consumed_meal_idx: set[int] = set()
+
+    # 1. Sleep segments overlapping this calendar day (with HRV summary when present)
     eps = store.list_merged_sleep_episodes(device_id=config.device_id, limit_rows=40, merge_gap_min=15)
     for ep in eps:
         st = int(ep["start_ts_ms"])
         wk = int(ep["wakeup_ts_ms"])
-        if wk < s_ms or st > e_ms:
+        if wk <= s_ms or st >= e_ms:
             continue
         tm = int(ep.get("total_min") or 0)
         kind = "sleep_main" if tm >= 180 else "sleep_nap"
         hrs = round(tm / 60.0, 1)
-        lbl = f"主睡眠 ({hrs}h)" if kind == "sleep_main" else f"补觉小睡 ({hrs}h)"
-        _add_seg(max(st, s_ms), min(wk, e_ms), kind, lbl, place="居家", source="band_sleep")
+        hrv_avg = int(ep["hrv_avg"]) if ep.get("hrv_avg") is not None else None
+        hrv_suffix = f" · HRV {hrv_avg}ms" if hrv_avg else ""
+        lbl = f"主睡眠 ({hrs}h{hrv_suffix})" if kind == "sleep_main" else f"补觉小睡 ({hrs}h{hrv_suffix})"
+        _add_seg(
+            max(st, s_ms),
+            min(wk, e_ms),
+            kind,
+            lbl,
+            place="居家",
+            source="band_sleep",
+            extra={"hrvAvg": hrv_avg},
+        )
 
-    # 2. Phone away-from-home & place/activity segments (WiFi exit -> enter, geofence, notes)
-    mob_events = _load_mobile_events_window(config.data_dir, s_ms, e_ms)
+    # 2a. Car Bluetooth driving segments (`car_bt_connect` -> `car_bt_disconnect`)
+    mob_events = _load_mobile_events_window(config.data_dir, s_ms - 12 * 3600_000, e_ms)
+    drive_start: dict[str, Any] | None = None
+    driving_ranges: list[tuple[int, int]] = []
+    for ev in mob_events:
+        k = str(ev.get("kind") or "")
+        ts = int(ev.get("tsMs") or 0)
+        if k == "car_bt_connect":
+            if drive_start is None:
+                drive_start = ev
+        elif k == "car_bt_disconnect":
+            if drive_start is not None:
+                da = max(int(drive_start["tsMs"]), s_ms)
+                db = min(ts, e_ms)
+                if db > da + 60_000:
+                    car_name = str(drive_start.get("place") or drive_start.get("label") or "").strip()
+                    title = f"驾车出行 · {car_name}" if car_name else "驾车出行"
+                    _add_seg(da, db, "driving", title, place=car_name or "车内", source="phone_car_bt")
+                    driving_ranges.append((da, db))
+                drive_start = None
+    if drive_start is not None:
+        da = max(int(drive_start["tsMs"]), s_ms)
+        db = min(e_ms, now_ms)
+        if db > da + 60_000:
+            car_name = str(drive_start.get("place") or drive_start.get("label") or "").strip()
+            title = f"驾车中 · {car_name}" if car_name else "驾车中"
+            _add_seg(da, db, "driving", title, place=car_name or "车内", source="phone_car_bt")
+            driving_ranges.append((da, db))
+
+    # 2b. Phone away-from-home & place/activity segments (subtract driving intervals to avoid overlap)
     away_start: dict[str, Any] | None = None
     away_places: list[str] = []
     away_acts: list[str] = []
+
+    def _emit_outing_slice(a_ms: int, b_ms: int, places: list[str], acts: list[str], *, ongoing: bool = False) -> None:
+        if b_ms <= a_ms + 30_000:
+            return
+        # Fuse any meal clusters logged during this outing slice (with 5-min boundary grace)
+        fused_meals: list[dict[str, Any]] = []
+        for idx, mc in enumerate(meal_clusters):
+            if idx in consumed_meal_idx:
+                continue
+            if (a_ms - 5 * 60_000) <= mc["startTsMs"] <= (b_ms + 5 * 60_000):
+                consumed_meal_idx.add(idx)
+                fused_meals.append(mc)
+        place_txt = " / ".join(dict.fromkeys(p for p in places if p)) or ("外出中" if ongoing else "外出")
+        act_txt = "·".join(dict.fromkeys(a for a in acts if a))
+        meal_kcal = sum(int(m["kcal"]) for m in fused_meals)
+        meal_desc = " / ".join(
+            f"{m['slot']}{(' ' + m['nameSummary']) if m['nameSummary'] else ''}" for m in fused_meals
+        )
+        if meal_desc:
+            base_lbl = f"外出 · {place_txt} · {meal_desc}" if place_txt not in ("外出", "外出中") else f"外出 · {meal_desc}"
+            title = f"{base_lbl} ({meal_kcal} kcal)"
+        elif place_txt != "外出":
+            title = f"外出 · {place_txt}"
+        elif act_txt:
+            title = f"外出 ({act_txt})"
+        else:
+            title = "外出活动"
+        _add_seg(
+            a_ms,
+            b_ms,
+            "outing",
+            title,
+            place=place_txt,
+            source="phone_wifi+nutrition+band" if fused_meals else "phone_wifi+band",
+            extra={"kcal": meal_kcal} if meal_kcal > 0 else None,
+        )
+
+    def _emit_outing(raw_a_ms: int, raw_b_ms: int, places: list[str], acts: list[str], *, ongoing: bool = False) -> None:
+        a_ms = max(raw_a_ms, s_ms)
+        b_ms = min(raw_b_ms, e_ms)
+        if b_ms <= a_ms + 30_000:
+            return
+        slices = _subtract_intervals((a_ms, b_ms), driving_ranges, min_len_ms=3 * 60_000) if driving_ranges else [(a_ms, b_ms)]
+        for idx_s, (sa, sb) in enumerate(slices):
+            _emit_outing_slice(sa, sb, places, acts, ongoing=(ongoing and idx_s == len(slices) - 1))
+
     for ev in mob_events:
         k = str(ev.get("kind") or "")
         ts = int(ev.get("tsMs") or 0)
@@ -843,58 +1333,210 @@ def build_day_activity_timeline(
                 away_start = ev
                 away_places = []
                 away_acts = []
+                pl0 = str(ev.get("place") or "").strip()
+                if pl0:
+                    away_places.append(pl0)
         elif k == "wifi_home_enter":
             if away_start is not None:
-                a_ms = int(away_start["tsMs"])
-                place_txt = " / ".join(dict.fromkeys(p for p in away_places if p)) or str(away_start.get("place") or "外出")
-                act_txt = "·".join(dict.fromkeys(a for a in away_acts if a))
-                title = f"外出 · {place_txt}" if place_txt != "外出" else (f"外出 ({act_txt})" if act_txt else "外出活动")
-                _add_seg(a_ms, ts, "outing", title, place=place_txt, source="phone_wifi+band")
+                _emit_outing(int(away_start["tsMs"]), ts, away_places, away_acts)
                 away_start = None
                 away_places = []
                 away_acts = []
-        elif k in ("geofence_enter", "place_note", "note"):
-            pl = str(ev.get("place") or ev.get("label") or "").strip()
+        elif k in ("geofence_enter", "place_note", "note", "other_wifi_enter"):
+            pl = str(ev.get("place") or ev.get("label") or ev.get("wifiSsid") or "").strip()
             if away_start is not None:
                 if pl:
                     away_places.append(pl)
-            elif pl:
-                _add_seg(ts, ts + 15 * 60_000, "place", pl, place=pl, source="phone_place")
+            elif pl and ts >= s_ms:
+                _add_seg(ts, min(e_ms, ts + 15 * 60_000), "place", pl, place=pl, source="phone_place")
         elif k == "activity":
             act = str(ev.get("activity") or "").upper()
             cn_map = {"WALKING": "步行", "RUNNING": "跑步", "IN_VEHICLE": "乘车", "ON_BICYCLE": "骑行"}
             if act in cn_map and away_start is not None:
                 away_acts.append(cn_map[act])
     if away_start is not None:
-        a_ms = int(away_start["tsMs"])
-        end_cap = min(e_ms, int(now_local.timestamp() * 1000))
-        if end_cap > a_ms + 60_000:
-            place_txt = " / ".join(dict.fromkeys(p for p in away_places if p)) or "外出中"
-            _add_seg(a_ms, end_cap, "outing", f"外出 · {place_txt}", place=place_txt, source="phone_wifi+band")
+        end_cap = min(e_ms, now_ms)
+        if end_cap > max(int(away_start["tsMs"]), s_ms) + 60_000:
+            _emit_outing(int(away_start["tsMs"]), end_cap, away_places, away_acts, ongoing=True)
 
-    # 3. PC Desk work blocks (contiguous active heartbeats >= 15 min)
-    pc_rows = load_pc_presence_window(config.data_dir, s_ms / 1000.0, e_ms / 1000.0)
-    active_pc = [p for p in pc_rows if p.get("active") and not p.get("locked") and int(p.get("idleSec", 999)) < 300]
-    active_pc.sort(key=lambda p: float(p.get("ts") or 0.0))
-    blk_start: float | None = None
-    blk_end: float | None = None
-    for p in active_pc:
-        ts = float(p.get("ts") or 0.0)
-        if blk_start is None:
-            blk_start = ts
-            blk_end = ts
-        elif ts - float(blk_end or ts) <= 10 * 60.0:
-            blk_end = ts
+    # 3. Structured Workouts (Native Band Sports + Kettlebell + Football)
+    for w in _load_workouts_for_export(
+        config.data_dir,
+        since_ms=s_ms - 6 * 3600_000,
+        store=store,
+        device_id=config.device_id,
+    ):
+        st = int(w["startTsMs"])
+        en = int(w["endTsMs"])
+        if en <= s_ms or st >= e_ms:
+            continue
+        notes = str(w.get("notes") or "").strip()
+        title = str(w.get("title") or "运动训练")
+        if notes:
+            title = f"{title} · {notes}"
+        _add_seg(
+            max(st, s_ms),
+            min(en, e_ms),
+            "workout",
+            title,
+            source=str(w.get("source") or "workout"),
+            extra={"exerciseType": w.get("exerciseType"), "distanceM": w.get("distanceM")},
+        )
+
+    # 4. Native Mi Band 11 Breathing / Mindfulness sessions
+    mind_rows = store.list_mindfulness_sessions(config.device_id, since_ms=s_ms - 3600_000, limit=100)
+    for mr in mind_rows:
+        st = int(mr["start_ts_ms"])
+        en = int(mr["end_ts_ms"])
+        if en <= s_ms or st >= e_ms:
+            continue
+        dur_sec = max(1, int(mr.get("duration_sec") or ((en - st) // 1000)))
+        hr_b = mr.get("hr_before")
+        hr_a = mr.get("hr_after")
+        dur_txt = f"{dur_sec // 60}分{dur_sec % 60}秒" if dur_sec >= 60 else f"{dur_sec}秒"
+        hr_txt = f" · 心率 {hr_b}→{hr_a}" if (hr_b and hr_a) else ""
+        _add_seg(
+            max(st, s_ms),
+            min(en, e_ms),
+            "breathing",
+            f"呼吸放松 ({dur_txt}{hr_txt})",
+            source=str(mr.get("source") or "band_breathing"),
+            extra={"hrBefore": hr_b, "hrAfter": hr_a},
+        )
+
+    # 5. Mi Band 11 High/Low Heart Rate Alerts (`00_09_00_v2.bin`)
+    for al in _load_hr_alerts_window(config.data_dir, s_ms, e_ms):
+        st = max(int(al["startTsMs"]), s_ms)
+        en = min(int(al["endTsMs"]), e_ms)
+        thr = int(al.get("thresholdBpm") or 0)
+        peak = al.get("maxHr")
+        if al.get("alertKind") == "high_hr":
+            detail = f">{thr}" if thr else ""
+            if peak:
+                detail = f"{detail} · 峰值 {peak} bpm".strip(" ·")
+            title = f"高心率警报 ({detail})" if detail else "高心率警报"
         else:
-            if float(blk_end or 0) - blk_start >= 15 * 60.0:
-                _add_seg(int(blk_start * 1000), int(float(blk_end) * 1000), "desk_work", "书房办公", place="书房", source="pc_heartbeat+band")
-            blk_start = ts
-            blk_end = ts
-    if blk_start is not None and blk_end is not None and (blk_end - blk_start) >= 15 * 60.0:
-        _add_seg(int(blk_start * 1000), int(blk_end * 1000), "desk_work", "书房办公", place="书房", source="pc_heartbeat+band")
+            title = f"心率异常警报 ({peak} bpm)" if peak else "心率异常警报"
+        seg = _add_seg(
+            st,
+            en,
+            "hr_alert",
+            title,
+            source="band_hr_alert",
+            extra={"thresholdBpm": thr or None},
+        )
+        if seg is not None:
+            if al.get("avgHr") is not None:
+                seg["avgHr"] = al["avgHr"]
+            if peak is not None:
+                seg["maxHr"] = peak
 
-    # 4. Standalone significant walking bursts (>= 80 steps in contiguous active minutes) not covered by outing
-    outing_ranges = [(seg["startTsMs"], seg["endTsMs"]) for seg in segments if seg["kind"] in ("outing", "sleep_main", "sleep_nap")]
+    # 6. Standalone Clustered Meals (not already fused into an outing)
+    for idx, mc in enumerate(meal_clusters):
+        if idx in consumed_meal_idx:
+            continue
+        name_part = f" · {mc['nameSummary']}" if mc["nameSummary"] else ""
+        title = f"{mc['slot']}{name_part} ({mc['kcal']} kcal)"
+        _add_seg(
+            mc["startTsMs"],
+            mc["endTsMs"],
+            "meal",
+            title,
+            source="nutrition_tracker",
+            extra={"kcal": mc["kcal"], "mealCount": mc["itemCount"]},
+        )
+
+    # 6b. Layer A — Backend Auto-Workout Detection on sustained unlogged cardio/strength blocks
+    auto_blockers = [
+        (seg["startTsMs"], seg["endTsMs"])
+        for seg in segments
+        if seg["kind"] in ("sleep_main", "sleep_nap", "workout", "hr_alert", "breathing")
+    ]
+    rhr_base = int(_rhr) if (_rhr and 35 <= int(_rhr) <= 110) else 65
+    str_hr_thr = max(112, rhr_base + 40)
+
+    def _is_auto_blocked(ts_ms: int) -> bool:
+        return any(a <= ts_ms <= b for a, b in auto_blockers)
+
+    def _is_exercise_min(r: dict[str, Any]) -> bool:
+        ts_m = int(r.get("ts_ms") or 0)
+        if _is_auto_blocked(ts_m):
+            return False
+        st_m = int(r.get("steps") or 0)
+        hr_m = int(r.get("heart_rate") or 0)
+        inten_m = int(r.get("raw_intensity") or 0)
+        return (st_m >= 65) or (hr_m >= str_hr_thr and (inten_m >= 6 or st_m >= 15))
+
+    ex_runs: list[list[dict[str, Any]]] = []
+    cur_run: list[dict[str, Any]] = []
+    for r in act_rows:
+        if _is_exercise_min(r):
+            ts_m = int(r.get("ts_ms") or 0)
+            if not cur_run or (ts_m - int(cur_run[-1]["ts_ms"])) <= 2 * 60_000:
+                cur_run.append(r)
+            else:
+                ex_runs.append(cur_run)
+                cur_run = [r]
+    if cur_run:
+        ex_runs.append(cur_run)
+
+    for run in ex_runs:
+        if len(run) < 10:
+            continue
+        r_start = int(run[0]["ts_ms"])
+        r_end = int(run[-1]["ts_ms"]) + 60_000
+        dur_min = max(1, int(round((r_end - r_start) / 60_000.0)))
+        if dur_min < 10:
+            continue
+        tot_steps = sum(int(x.get("steps") or 0) for x in run)
+        avg_cadence = tot_steps / float(dur_min)
+        hrs = [int(x["heart_rate"]) for x in run if x.get("heart_rate") and int(x["heart_rate"]) > 0]
+        avg_hr = (sum(hrs) / len(hrs)) if hrs else 0.0
+        intens = [int(x["raw_intensity"]) for x in run if x.get("raw_intensity") is not None]
+        avg_inten = (sum(intens) / len(intens)) if intens else 0.0
+        dist_m = sum(int(x.get("distance_cm") or 0) for x in run) // 100
+
+        auto_ex_type = ""
+        auto_title = ""
+        if tot_steps >= 1100 and (avg_cadence >= 135 or (avg_cadence >= 115 and avg_hr >= 125)):
+            auto_ex_type = "running"
+            auto_title = f"自动识别 · 跑步 ({dur_min}分 · {tot_steps}步)"
+        elif dur_min >= 12 and tot_steps >= 900 and avg_cadence >= 75 and avg_hr >= 108:
+            auto_ex_type = "walking"
+            auto_title = f"自动识别 · 快走有氧 ({dur_min}分 · {tot_steps}步)"
+        elif dur_min >= 12 and avg_hr >= str_hr_thr and avg_inten >= 8.0 and avg_cadence < 45:
+            auto_ex_type = "strength_training"
+            auto_title = f"自动识别 · 力量/无氧 ({dur_min}分 · 均心率 {int(round(avg_hr))})"
+
+        if auto_ex_type:
+            _add_seg(
+                r_start,
+                r_end,
+                "workout",
+                auto_title,
+                source="auto_detected",
+                extra={
+                    "autoDetected": True,
+                    "exerciseType": auto_ex_type,
+                    "distanceM": dist_m if dist_m >= 100 else None,
+                },
+            )
+
+    # 7. Standalone significant walking bursts (>= 80 steps) not covered by sleep/outing/workout
+    walk_blockers = [
+        (seg["startTsMs"], seg["endTsMs"])
+        for seg in segments
+        if seg["kind"] in ("outing", "driving", "sleep_main", "sleep_nap", "workout")
+    ]
+
+    def _is_blocked_walk(a_ms: int, b_ms: int) -> bool:
+        mid = (a_ms + b_ms) // 2
+        return any(ba <= mid <= bb for ba, bb in walk_blockers)
+
+    def _is_meaningful_walk(a_ms: int, b_ms: int, steps_n: int) -> bool:
+        dur_m = max(1, int(round((b_ms - a_ms) / 60_000.0)))
+        return steps_n >= 120 or (steps_n >= 80 and dur_m >= 3)
+
     walk_start: int | None = None
     walk_end: int | None = None
     walk_steps = 0
@@ -910,20 +1552,147 @@ def build_day_activity_timeline(
                 walk_end = ts + 60_000
                 walk_steps += st_n
             else:
-                if walk_steps >= 80 and not any(a <= walk_start <= b for a, b in outing_ranges):
-                    _add_seg(walk_start, walk_end or (walk_start + 60_000), "walk", f"步行活动 ({walk_steps}步)", source="band_steps")
+                w_end = walk_end or (walk_start + 60_000)
+                if _is_meaningful_walk(walk_start, w_end, walk_steps) and not _is_blocked_walk(walk_start, w_end):
+                    _add_seg(walk_start, w_end, "walk", f"步行活动 ({walk_steps}步)", source="band_steps")
                 walk_start = ts
                 walk_end = ts + 60_000
                 walk_steps = st_n
-    if walk_start is not None and walk_steps >= 80 and not any(a <= walk_start <= b for a, b in outing_ranges):
-        _add_seg(walk_start, walk_end or (walk_start + 60_000), "walk", f"步行活动 ({walk_steps}步)", source="band_steps")
+    if walk_start is not None:
+        w_end = walk_end or (walk_start + 60_000)
+        if _is_meaningful_walk(walk_start, w_end, walk_steps) and not _is_blocked_walk(walk_start, w_end):
+            _add_seg(walk_start, w_end, "walk", f"步行活动 ({walk_steps}步)", source="band_steps")
+
+    # 8. Non-overlapping PC Desk Work blocks (subtract all higher-priority segments; keep >= 10 min)
+    higher_priority_ranges = [(seg["startTsMs"], seg["endTsMs"]) for seg in segments]
+    pc_rows = load_pc_presence_window(config.data_dir, s_ms / 1000.0, e_ms / 1000.0)
+    active_pc = [p for p in pc_rows if p.get("active") and not p.get("locked") and int(p.get("idleSec", 999)) < 300]
+    active_pc.sort(key=lambda p: float(p.get("ts") or 0.0))
+
+    raw_pc_blocks: list[tuple[int, int]] = []
+    blk_start: float | None = None
+    blk_end: float | None = None
+    for p in active_pc:
+        ts = float(p.get("ts") or 0.0)
+        if blk_start is None:
+            blk_start = ts
+            blk_end = ts
+        elif ts - float(blk_end or ts) <= 8 * 60.0:
+            blk_end = ts
+        else:
+            if float(blk_end or 0) - blk_start >= 10 * 60.0:
+                raw_pc_blocks.append((max(s_ms, int(blk_start * 1000)), min(e_ms, int(float(blk_end) * 1000))))
+            blk_start = ts
+            blk_end = ts
+    if blk_start is not None and blk_end is not None and (blk_end - blk_start) >= 10 * 60.0:
+        raw_pc_blocks.append((max(s_ms, int(blk_start * 1000)), min(e_ms, int(blk_end * 1000))))
+
+    for b_a, b_b in raw_pc_blocks:
+        for sl_a, sl_b in _subtract_intervals((b_a, b_b), higher_priority_ranges, min_len_ms=10 * 60_000):
+            _add_seg(sl_a, sl_b, "desk_work", "书房办公", place="书房", source="pc_heartbeat+band")
 
     segments.sort(key=lambda s: (s["startTsMs"], s["endTsMs"]))
     total_steps = sum(int(r.get("steps") or 0) for r in act_rows)
+    band_steps = total_steps
+    try:
+        with store._connect() as conn:
+            drow = conn.execute(
+                "SELECT steps FROM daily_summaries WHERE device_id = ? AND day_date = ?",
+                (config.device_id, day_str),
+            ).fetchone()
+            if drow and drow["steps"] is not None:
+                band_steps = max(total_steps, int(drow["steps"]))
+    except Exception:
+        pass
+
+    today_str = now_local.strftime("%Y-%m-%d")
+    water_cnt = 0
+    water_ml = 0
+    water_daily_cnt = 0
+    water_daily_ml = 0
+    water_target = 8
+    sleep_cycle_meta: dict[str, Any] | None = None
+    try:
+        for wd in load_water_daily_summary(config.data_dir, tz=tz, days=7):
+            if wd.get("dayDate") == day_str:
+                water_daily_cnt = int(wd.get("count") or 0)
+                water_daily_ml = int(wd.get("volumeMl") or 0)
+                break
+        if day_str == today_str:
+            cyc = resolve_sleep_cycle(store, config, today_str=today_str)
+            sleep_cycle_meta = {
+                "key": cyc.get("key"),
+                "anchorLabel": cyc.get("anchorLabel"),
+                "mode": cyc.get("mode"),
+            }
+            ws = sync_water_state_cycle(config.data_dir, str(cyc.get("key") or ""), tz=tz)
+            water_target = max(1, int(ws.get("target") or 8))
+            water_cnt = int(ws.get("count") or 0)
+            water_ml = water_cnt * 250
+        else:
+            ws = load_water_state(config.data_dir, "")
+            if ws and int(ws.get("target") or 0) > 0:
+                water_target = int(ws["target"])
+            water_cnt = water_daily_cnt
+            water_ml = water_daily_ml
+    except Exception:
+        pass
+
+    latest_hr: int | None = None
+    latest_spo2: int | None = None
+    latest_stress: int | None = None
+    for r in reversed(act_rows):
+        if latest_hr is None and r.get("heart_rate") and int(r["heart_rate"]) > 0:
+            latest_hr = int(r["heart_rate"])
+        if latest_spo2 is None and r.get("spo2") and 50 <= int(r["spo2"]) <= 100:
+            latest_spo2 = int(r["spo2"])
+        if latest_stress is None and r.get("stress") and 0 < int(r["stress"]) < 100:
+            latest_stress = int(r["stress"])
+        if latest_hr is not None and latest_spo2 is not None and latest_stress is not None:
+            break
+    sleep_hrv = next((int(s["hrvAvg"]) for s in segments if s["kind"] in ("sleep_main", "sleep_nap") and s.get("hrvAvg")), None)
+    if sleep_hrv is None:
+        try:
+            sleep_hrv = store.get_day_sleep_hrv_avg(config.device_id, day_str)
+        except Exception:
+            pass
+    mob_host = load_mobile_host_state(config.data_dir) or {}
+
+    summary = {
+        "sleepMin": sum(int(s["durationMin"]) for s in segments if s["kind"] in ("sleep_main", "sleep_nap")),
+        "deskWorkMin": sum(int(s["durationMin"]) for s in segments if s["kind"] == "desk_work"),
+        "outingMin": sum(int(s["durationMin"]) for s in segments if s["kind"] == "outing"),
+        "drivingMin": sum(int(s["durationMin"]) for s in segments if s["kind"] == "driving"),
+        "walkMin": sum(int(s["durationMin"]) for s in segments if s["kind"] == "walk"),
+        "walkSteps": sum(int(s["steps"]) for s in segments if s["kind"] == "walk"),
+        "workoutMin": sum(int(s["durationMin"]) for s in segments if s["kind"] == "workout"),
+        "breathingMin": sum(int(s["durationMin"]) for s in segments if s["kind"] == "breathing"),
+        "hrAlertCount": sum(1 for s in segments if s["kind"] == "hr_alert"),
+        "mealCount": len(meal_clusters),
+        "intakeKcal": sum(int(m["kcal"]) for m in meal_clusters),
+        "waterCount": water_cnt,
+        "waterTarget": water_target,
+        "waterMl": water_ml,
+        "waterDailyCount": water_daily_cnt,
+        "waterDailyMl": water_daily_ml,
+        "sleepCycle": sleep_cycle_meta,
+        "bandSteps": band_steps,
+    }
+    live = {
+        "hr": latest_hr,
+        "spo2": latest_spo2,
+        "stress": latest_stress,
+        "sleepHrv": sleep_hrv,
+        "battery": mob_host.get("battery"),
+        "connected": bool(mob_host.get("connected")) and bool(mob_host.get("fresh")),
+    }
     return {
         "ok": True,
         "date": day_str,
         "totalSteps": total_steps,
+        "bandSteps": band_steps,
         "segmentCount": len(segments),
+        "summary": summary,
+        "live": live,
         "segments": segments,
     }

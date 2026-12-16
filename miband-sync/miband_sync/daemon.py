@@ -245,6 +245,65 @@ class AutoPushCoordinator:
 
     def cancel_auto_close(self, pkg: str) -> None:
         self._pending_auto_close.pop(pkg, None)
+        mw = self._meta.get("mobileWake")
+        if isinstance(mw, dict) and pkg in mw and isinstance(mw[pkg], dict):
+            if float(mw[pkg].get("deadline") or 0.0) > 0:
+                mw[pkg]["deadline"] = 0.0
+                self._persist_meta()
+
+    def can_mobile_launch(
+        self,
+        pkg: str,
+        now_wall: float | None = None,
+        *,
+        cooldown_sec: float = 300.0,
+    ) -> bool:
+        """Wall-clock cooldown gate for phone-bridged `launch_rpk` silent watchface syncs."""
+        cur = time.time() if now_wall is None else float(now_wall)
+        mw = self._meta.get("mobileWake")
+        if not isinstance(mw, dict):
+            return True
+        ent = mw.get(pkg)
+        if not isinstance(ent, dict):
+            return True
+        last_at = float(ent.get("lastLaunchAt") or 0.0)
+        return (cur - last_at) >= float(cooldown_sec)
+
+    def arm_mobile_auto_close(
+        self,
+        pkg: str,
+        now_wall: float | None = None,
+        *,
+        window_sec: float = 25.0,
+    ) -> None:
+        """Persist a short one-shot autoClose window across stateless HTTP mobile proxy requests."""
+        cur = time.time() if now_wall is None else float(now_wall)
+        mw = self._meta.setdefault("mobileWake", {})
+        if not isinstance(mw, dict):
+            mw = {}
+            self._meta["mobileWake"] = mw
+        mw[pkg] = {
+            "armedAt": round(cur, 1),
+            "deadline": round(cur + float(window_sec), 1),
+            "lastLaunchAt": round(cur, 1),
+        }
+        self._persist_meta()
+
+    def consume_mobile_auto_close(self, pkg: str, now_wall: float | None = None) -> bool:
+        """Consume a persisted mobile autoClose window if still active (one-shot)."""
+        cur = time.time() if now_wall is None else float(now_wall)
+        mw = self._meta.get("mobileWake")
+        if not isinstance(mw, dict):
+            return False
+        ent = mw.get(pkg)
+        if not isinstance(ent, dict):
+            return False
+        dl = float(ent.get("deadline") or 0.0)
+        if dl <= 0.0:
+            return False
+        ent["deadline"] = 0.0
+        self._persist_meta()
+        return cur <= dl
 
     def consume_auto_close(self, pkg: str, now: float, *, rx_ts: float | None = None) -> bool:
         """Consume one-shot autoClose only if message arrived after launch and before deadline.
@@ -429,6 +488,7 @@ async def handle_rpk_command(
                 target_cycle,
                 delta=delta,
                 abs_count=abs_count,
+                tz=config.tzinfo,
             )
             logger.info(
                 "Recorded band water (abs=%s, delta=%d, cycle=%s -> count=%d, rem=%d)",
@@ -455,7 +515,7 @@ async def handle_rpk_command(
         if summary.get("nutritionOnline", True):
             coordinator.mark_synced(HEALTH_PKG, content_hash(summary))
         coordinator.note_sync_activity(HEALTH_PKG, now_m)
-        if coordinator.consume_auto_close(pkg_id or HEALTH_PKG, now_m, rx_ts=rx_ts):
+        if coordinator.consume_auto_close(pkg_id or HEALTH_PKG, now_m, rx_ts=rx_ts) or coordinator.consume_mobile_auto_close(pkg_id or HEALTH_PKG):
             summary = dict(summary, autoClose=True)
             result["auto_closed"] = True
             logger.info("Replying get_summary with autoClose=True")
@@ -468,7 +528,7 @@ async def handle_rpk_command(
         if wb.get("ok"):
             coordinator.mark_synced(WORKBENCH_PKG, content_hash(wb))
         coordinator.note_sync_activity(WORKBENCH_PKG, now_m)
-        if coordinator.consume_auto_close(pkg_id or WORKBENCH_PKG, now_m, rx_ts=rx_ts):
+        if coordinator.consume_auto_close(pkg_id or WORKBENCH_PKG, now_m, rx_ts=rx_ts) or coordinator.consume_mobile_auto_close(pkg_id or WORKBENCH_PKG):
             wb = dict(wb, autoClose=True)
             result["auto_closed"] = True
             logger.info("Replying wb_today with autoClose=True")
@@ -576,7 +636,7 @@ async def handle_rpk_command(
                 cyc_key = str(((summary_now.get("cycle") or {}).get("key")) or "") or resolve_sleep_cycle(
                     store, config, today_str=str((summary_now.get("diet") or {}).get("date") or "")
                 )["key"]
-                await asyncio.to_thread(record_water_drink, config.data_dir, cyc_key, delta=1)
+                await asyncio.to_thread(record_water_drink, config.data_dir, cyc_key, delta=1, tz=config.tzinfo)
                 action_res = f"拉伸完成 · {walk_tag} + 喝水+1"
             else:
                 action_res = f"拉伸完成 · {walk_tag}"

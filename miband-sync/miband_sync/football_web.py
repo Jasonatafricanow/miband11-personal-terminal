@@ -19,6 +19,8 @@ from .mobile_bridge import (
     export_health_connect_delta,
     ingest_mobile_raw_bins,
     proxy_mobile_rpk_command,
+    read_mobile_artifact_json,
+    record_mobile_command_result,
     record_mobile_heartbeat_and_poll_outbox,
 )
 from .raw_store import HealthRawStore
@@ -1176,6 +1178,14 @@ def make_football_handler(config: Config, store: HealthRawStore):
                 day_str = (qs.get("date") or [""])[0].strip()
                 self._send_json(200, build_day_activity_timeline(store, config, date_str=day_str))
                 return
+            if path.startswith("/api/mobile/band/artifact/"):
+                if not self._check_mobile_auth():
+                    self._send_json(401, {"ok": False, "error": "unauthorized"})
+                    return
+                fname = urllib.parse.unquote(path[len("/api/mobile/band/artifact/"):])
+                res = read_mobile_artifact_json(config, fname)
+                self._send_json(200 if res.get("ok") else 404, res)
+                return
             self._send_json(404, {"ok": False, "error": "not found"})
 
         def do_POST(self) -> None:
@@ -1282,6 +1292,13 @@ def make_football_handler(config: Config, store: HealthRawStore):
                         self._send_json(401, {"ok": False, "error": "unauthorized"})
                         return
                     self._send_json(200, record_mobile_heartbeat_and_poll_outbox(store, config, body))
+                    return
+
+                if path == "/api/mobile/band/cmd-result":
+                    if not self._check_mobile_auth():
+                        self._send_json(401, {"ok": False, "error": "unauthorized"})
+                        return
+                    self._send_json(200, record_mobile_command_result(config, body))
                     return
 
                 if path == "/api/mobile/timeline/events":

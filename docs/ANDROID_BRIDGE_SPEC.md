@@ -1,6 +1,8 @@
-# Mi Band 11 × HomeHub-Android 桥接与协议移植规范（方案 A）
+# Mi Band 11 × HomeHub-Android 桥接与协议移植规范（方案 A · Stage 2A & 2B 已实机上线）
 
-本文档为 **「中枢」原生 Android App（`HomeHub-Android`, vivo X Fold5 / OriginOS 5 / Android 15）** 接管小米手环 11 与接入 **Google Health Connect** 的端到端技术规范。
+本文档为 **「中枢」原生 Android App（`HomeHub-Android`, Android 15 / OriginOS 5）** 接管小米手环 11 与接入 **Google Health Connect** 的端到端技术规范。
+
+> **落地状态（2026-12-16 实机验收通过）**：Stage 2A（NAS 网关代理 + Health Connect `schemaVersion: 2` 幂等双写）与 Stage 2B（手机无头 SPPv2 蓝牙直连 + 通知转发 + 无线 RPK/表盘 OTA + 按需 Connected-GPS + 7 源全天行为时间轴）均已在 Android 15 真机全链路通连上线，**Gadgetbridge 已正式退役**。
 
 采用 **方案 A（双份数据 + 单一业务真相 + 极简手机蓝牙透传桥）**：
 - **数据双份**：NAS `health_raw.db` + `raw_bin/` 永久保存完整原始健康档案，手机端通过增量 API 幂等双写进 **Android Health Connect**（Google Fit 直接可见）。
@@ -128,21 +130,21 @@ Query 参数：
       "mealId": "m_uuid",
       "date": "2026-12-16",
       "slot": "早餐",
-      "name": "红汤肉丝青菜面（一碗）",
-      "kcal": 475,
-      "proteinG": 20.0,
-      "carbsG": 74.0,
-      "fatG": 11.0,
+      "name": "示例早餐（面条）",
+      "kcal": 450,
+      "proteinG": 18.0,
+      "carbsG": 68.0,
+      "fatG": 10.0,
       "createdAtMs": 1797381722011,
       "revision": 0
     }
   ],
   "bodyProfile": {
-    "heightCm": 168.0,
-    "bmr": 1644,
-    "weightKg": 73.85,
+    "heightCm": 170.0,
+    "bmr": 1650,
+    "weightKg": 70.0,
     "weightIsActual": false,
-    "ewmaWeightKg": 73.85,
+    "ewmaWeightKg": 70.0,
     "weightMeasuredAtMs": 1797149732068,
     "profileUpdatedAtMs": 1797149732068
   },
@@ -236,14 +238,13 @@ implementation("androidx.health.connect:connect-client:1.1.0-alpha11")
 
 ---
 
-## 四、Kotlin 极简 SPPv2 透明蓝牙桥移植规范（Stage 2B，~400 行）
+## 四、Kotlin 极简 SPPv2 透明蓝牙桥移植规范（Stage 2B，已实机上线）
 
-小米手环 11（固件 `4.100.161`）生产通道为 **BT Classic SPP RFCOMM Channel 5**（复用已有 16 字节 `AuthKey`，无需重置手环）：
+小米手环 11（固件 `4.100.161`）生产通道为 **BT Classic SPP RFCOMM Channel 5**（复用已有 16 字节 `AuthKey`，无需重置手环；实机已验证通连并替代 Gadgetbridge）：
 
-1. **连接建立（vivo X Fold5 Android 15 实机探针优先）**：
-   - 先尝试公开 API：`device.createRfcommSocketToServiceRecord(UUID.fromString("00001101-0000-1000-8000-00805F9B34FB"))` 或通过 `device.fetchUuidsWithSdp()` 匹配手环广播的 MiWear SPP UUID；
-   - 若 SDP 未暴露标准 UUID，再回退测试 `createInsecureRfcommSocketToServiceRecord` / channel 5 绑定；
-   - **必须先用 20 行真机探针在 vivo X Fold5 上验证通连再写业务层**。
+1. **连接建立与握手要点（Android 15 实机实证）**：
+   - 使用 `AndroidRfcommProbe.probeAndConnect()` 按序探测标准 SPP UUID / SDP / Channel 5 绑定；
+   - **关键实证修复**：握手阶段必须消费固件返回的 `SessionConfig (seq=0)` 帧、留足 V1 版本探针等待窗口，并将 V2 发送帧序号改为原子递增，避免多线程并发通知/RPK/同步帧错序。
 2. **SPPv2 帧头（完全对齐 `xiaomi_v2.py`）**：
    - Preamble：`0xA5 0xA5` + `type(1B)` + `seq(1B)` + `len(2B LE)` + `crc16_arc(2B LE)` + `payload`
 3. **会话密钥派生（完全对齐 `miwear_ble.py:derive_session_keys`）**：
@@ -255,23 +256,26 @@ implementation("androidx.health.connect:connect-client:1.1.0-alpha11")
      - `[32..36)`: `decNonce`、`[36..40)`: `encNonce`
    - 握手步骤 2 `AppConfirm` 里的 `CompanionDevice` 用 **AES-128-CCM**（`key = encKey`, `nonce = encNonce + 8字节0`, `tag = 4B`）；
    - V2 加密命令包（`opcode = 2`）用 **AES-128-CTR**（`key = encKey, iv = encKey` / `decKey, iv = decKey`）。
-4. **三大透传能力（手机不做业务计算）**：
+4. **已上线六大无头透传能力（手机不做业务计算）**：
    - **RPK 透传**：收到 `CMD_TYPE_RPK (39)` `subtype=9` 消息 → `POST /_miband/api/mobile/band/rpk` → 将返回的 `reply` 经 `subtype=9` 发回手环；断网时把 `log_water`/`log_dose`/`focus_break_done` 暂存手机队列，恢复网络补发。
-   - **健康分页同步**：每 20 分钟发送 `FETCH_TODAY (8,1)` + `FETCH_PAST (8,2)`，下载 `.bin` 后批量 `POST /_miband/api/mobile/band/raw-bin`，**确认 NAS 返回 `ok: true` 后**再对超过 20–30 分钟的历史切片发送 `FETCH_ACK (8,5)`（保留最新 `<20m` 切片不 ACK），突破手环 10 文件分页上限。
-   - **指令轮询**：每 3 分钟 `POST /_miband/api/mobile/band/heartbeat`，拿到 `commands` 后本地发手环原生通知 / `launch_rpk` / `SET_SPO2(mode=2|0)`。
+   - **健康与运动分页同步**：每 20 分钟（及运动结束时）发送 `FETCH_TODAY (8,1)` + `FETCH_PAST (8,2)`，下载 `.bin` 后批量 `POST /_miband/api/mobile/band/raw-bin`，**确认 NAS 返回 `ok: true` 后**再对超过 20–30 分钟的历史切片发送 `FETCH_ACK (8,5)`（保留最新 `<20m` 切片不 ACK），突破手环 10 文件分页上限。
+   - **指令轮询与血氧自愈**：每 3 分钟 `POST /_miband/api/mobile/band/heartbeat`，拿到 `commands` 后本地执行原生通知、`launch_rpk`（含主睡眠周期静默刷新）或 `SET_SPO2(mode=2|0)`（超时自愈防红光粘滞）。
+   - **手机通知转发**：通过 `NotificationListenerService` 将白名单应用通知按 MiWear 原生亮屏格式转发至手环。
+   - **免电脑无线 OTA**：通过 NAS outbox 指令直接拉取 `.rpk` / `.face` 二进制并走 Channel-2 分片推送到手环安装。
+   - **按需 Connected-GPS + 低功耗环境感知**：检测到手环系统运动启动时按需开启手机定位回推经纬度（`foregroundServiceType="connectedDevice|location"`）；日常通过零权限 Home-LAN 与车载蓝牙连接态上报在家/外出/驾车事件喂给 NAS 7 源行为时间轴。
 
 ---
 
-## 五、vivo X Fold5（OriginOS 5 / Android 15）系统保活与极简接入边界（无重前端）
+## 五、Android 15 / OriginOS 5 系统保活与极简接入边界
 
-> **核心极简原则**：健康/睡眠/心率/饮食图表全部交给 **Google Health Connect / Google Fit** 原生展示，**不要在 `HomeHub-Android` 中重复编写健康图表前端或额外桌面组件**。本模块作为纯无头（Headless）协议转发与同步层接入即可。
+> **核心极简原则**：详细健康/睡眠/心率/饮食图表全部交给 **Google Health Connect / Google Fit** 原生展示，不在 Android App 内重写重型健康图表前端；仅保留轻量状态开关与可选的桌面原子快览组件（须声明 `android:previewLayout` 才能在 OriginOS 5 原子组件面板显示）。
 
 1. **AndroidManifest 声明（`targetSdk 35`）**：
-   - Stage 2A（仅 Health Connect 同步）：`health.READ_*/WRITE_*` 权限 + `WorkManager` 后台同步；
-   - Stage 2B（手机蓝牙接管）：新增 `BLUETOOTH_CONNECT`、`BLUETOOTH_SCAN`、`FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_CONNECTED_DEVICE`、`POST_NOTIFICATIONS`，前台服务声明 `android:foregroundServiceType="connectedDevice"` 并用 **`CompanionDeviceManager (CDM)`** 关联手环 MAC 获得系统级保活豁免。
-2. **OriginOS 5 一次性设置（3 步，仅 2B 蓝牙常驻时需要）**：
-   - 设置 → 电池 → 后台耗电管理 → 「中枢」设为 **允许后台高耗电**；
+   - Stage 2A（Health Connect 同步）：`health.READ_*/WRITE_*` 权限（含 HRV、距离、总热量、体重/身高/BMR、运动、正念呼吸）+ `WorkManager` 后台同步；
+   - Stage 2B（手机蓝牙接管）：新增 `BLUETOOTH_CONNECT`、`BLUETOOTH_SCAN`、`FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_CONNECTED_DEVICE`、`FOREGROUND_SERVICE_LOCATION`、`POST_NOTIFICATIONS`，前台服务声明 `android:foregroundServiceType="connectedDevice|location"` 并用 **`CompanionDeviceManager (CDM)`** 关联手环 MAC 获得系统级保活豁免。
+2. **OriginOS 5 一次性设置（3 步，确保蓝牙桥后台常驻）**：
+   - 设置 → 电池 → 后台耗电管理 → 设为 **允许后台高耗电**；
    - 设置 → 应用与权限 → 权限管理 → 开启 **自启动** 与 **关联启动**；
-   - 最近任务列表将「中枢」卡片 **下拉加锁**。
-3. **`HomeHub-Android` 极简 UI 触点（只做最小开关，不画重前端）**：
-   - 仅保留一处极简入口：**「Health Connect 授权 + 手动同步按钮 + 上次同步状态」**（2B 时加一个手环连接状态/电量指示），所有数据图表直接看 Google Fit。
+   - 最近任务列表将卡片 **下拉加锁**。
+3. **极简 UI 触点**：
+   - 保留 **「Health Connect 授权 + 立即同步」** 与 **「蓝牙探针测试 + 开启手机蓝牙桥 + 通知转发开关」** 轻量控制卡，不堆叠重型图表页面。

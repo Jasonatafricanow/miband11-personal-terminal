@@ -7,12 +7,19 @@ import zlib
 from zoneinfo import ZoneInfo
 
 from miband_sync.xiaomi_health import (
+    DETAIL_DETAILS,
     DETAIL_SUMMARY,
+    MANUAL_SAMPLE_TYPE_HR,
+    MANUAL_SAMPLE_TYPE_SPO2,
+    MANUAL_SAMPLE_TYPE_STRESS,
     SUBTYPE_ACTIVITY_DAILY,
+    SUBTYPE_ACTIVITY_HR_ALERT,
+    SUBTYPE_ACTIVITY_MANUAL_SAMPLES,
     SUBTYPE_ACTIVITY_SLEEP,
     TYPE_ACTIVITY,
     ActivityChunkAssembler,
     ActivityFileId,
+    parse_activity_file,
     parse_daily_summary,
     parse_sleep_details,
 )
@@ -215,3 +222,169 @@ def test_sleep_details_v6_ignores_false_magic_corrupt_summary_and_is_idempotent(
     assert store.stats()["counts"]["sleep_sessions"] == 1
 
 
+def _build_manual_bin(file_ts: int, entries: list[tuple[int, int, int]]) -> tuple[ActivityFileId, bytes]:
+    flags = (TYPE_ACTIVITY << 7) | (SUBTYPE_ACTIVITY_MANUAL_SAMPLES << 2) | DETAIL_DETAILS
+    fid_bytes = struct.pack("<IbBB", file_ts, 32, 2, flags)
+    body = bytearray(fid_bytes + b"\x00")
+    for ts_sec, stype, val in entries:
+        body += struct.pack("<IBB", ts_sec, stype, val)
+    return ActivityFileId.from_bytes(fid_bytes), _wrap_crc(bytes(body))
+
+
+def test_manual_samples_extracts_native_breathing_and_ignores_spot_check(tmp_path):
+    from miband_sync.raw_store import HealthRawStore
+    from miband_sync.xiaomi_health import commit_parsed_files
+
+    base_ts = 1797391270  # 2026-12-16 11:21:10+08:00
+    entries: list[tuple[int, int, int]] = [
+        # Earlier manual SpO2, 4s manual HR spot-check, and manual stress (must NOT trigger breathing)
+        (base_ts - 7200, MANUAL_SAMPLE_TYPE_SPO2, 96),
+        (base_ts - 3600, MANUAL_SAMPLE_TYPE_HR, 75),
+        (base_ts - 3597, MANUAL_SAMPLE_TYPE_HR, 74),
+        (base_ts - 3596, MANUAL_SAMPLE_TYPE_HR, 72),
+        (base_ts - 3500, MANUAL_SAMPLE_TYPE_STRESS, 26),
+    ]
+    # Native 156s breathing session: 79 samples every 2s dropping from 106 -> 76 bpm
+    for i in range(79):
+        hr = 106 if i == 0 else (76 if i == 78 else max(66, 106 - i // 2))
+        entries.append((base_ts + i * 2, MANUAL_SAMPLE_TYPE_HR, hr))
+
+    fid, data = _build_manual_bin(1797350400, entries)
+    pf = parse_activity_file(fid, data, device_id="miband11-eeff", tz=TZ, source="nas_ble")
+    assert pf.parser_name == "ManualSamplesParser"
+    assert len(pf.manual_samples) == len(entries)
+    assert len(pf.mindfulness_sessions) == 1
+    ms = pf.mindfulness_sessions[0]
+    assert ms.session_type == "breathing"
+    assert ms.source == "band_breathing"
+    assert ms.start_ts_ms == base_ts * 1000
+    assert ms.end_ts_ms == (base_ts + 78 * 2) * 1000
+    assert ms.duration_sec == 156
+    assert ms.hr_before == 106
+    assert ms.hr_after == 76
+
+    store = HealthRawStore(tmp_path / "health_raw.db")
+    counts = commit_parsed_files(store, [pf], source="nas_ble")
+    assert counts["mindfulness_sessions"] == 1
+    rows = store.list_mindfulness_sessions("miband11-eeff")
+    assert len(rows) == 1
+    assert rows[0]["hr_before"] == 106 and rows[0]["hr_after"] == 76
+
+
+def test_manual_samples_splits_multiple_breathing_sessions():
+    t1 = 1797391270
+    t2 = t1 + 600  # 10 min later
+    entries: list[tuple[int, int, int]] = []
+    # Session 1: 60s (31 samples every 2s)
+    for i in range(31):
+        entries.append((t1 + i * 2, MANUAL_SAMPLE_TYPE_HR, 90 - (i % 10)))
+    # Session 2: 90s (46 samples every 2s)
+    for i in range(46):
+        entries.append((t2 + i * 2, MANUAL_SAMPLE_TYPE_HR, 82 - (i % 8)))
+
+    fid, data = _build_manual_bin(1797350400, entries)
+    pf = parse_activity_file(fid, data, device_id="miband11-eeff", tz=TZ, source="mobile_spp")
+    assert len(pf.mindfulness_sessions) == 2
+    assert pf.mindfulness_sessions[0].duration_sec == 60
+    assert pf.mindfulness_sessions[1].duration_sec == 90
+
+
+def test_empty_12byte_activity_file_and_hr_alert_subtype():
+    # Empty 12-byte file (7B fileId + 1B pad + 0B payload + 4B CRC) must assemble cleanly
+    fid_manual = struct.pack(
+        "<IbBB",
+        1797264000,
+        32,
+        2,
+        (TYPE_ACTIVITY << 7) | (SUBTYPE_ACTIVITY_MANUAL_SAMPLES << 2) | DETAIL_DETAILS,
+    )
+    empty_bin = _wrap_crc(fid_manual + b"\x00")
+    assert len(empty_bin) == 12
+    asm = ActivityChunkAssembler()
+    res = asm.add_chunk(struct.pack("<HH", 1, 1) + empty_bin)
+    assert res is not None
+    rx_fid, rx_data = res
+    assert rx_data == empty_bin
+    pf_empty = parse_activity_file(rx_fid, rx_data, device_id="miband11-eeff", tz=TZ)
+    assert pf_empty.manual_samples == []
+    assert pf_empty.mindfulness_sessions == []
+
+    # High/Low HR Alert subtype 0x09 (`00_09_00_v2`)
+    fid_alert = struct.pack(
+        "<IbBB",
+        1797350401,
+        32,
+        2,
+        (TYPE_ACTIVITY << 7) | (SUBTYPE_ACTIVITY_HR_ALERT << 2) | DETAIL_DETAILS,
+    )
+    alert_bin = _wrap_crc(fid_alert + b"\x00" + struct.pack("<IIBBH", 1797374416, 1797375021, 1, 120, 0))
+    fid_a = ActivityFileId.from_bytes(fid_alert)
+    assert "ACTIVITY/HR_ALERT/DETAILS" in fid_a.label
+    pf_alert = parse_activity_file(fid_a, alert_bin, device_id="miband11-eeff", tz=TZ)
+    assert pf_alert.parser_name == "HrAlertArchived"
+    assert pf_alert.mindfulness_sessions == []
+
+
+def test_save_raw_activity_bin_protects_against_empty_tombstone_and_preserves_incremental(tmp_path):
+    from miband_sync.xiaomi_health import save_raw_activity_bin
+
+    fid, full_bin = _build_manual_bin(1797350400, [(1797391270, MANUAL_SAMPLE_TYPE_HR, 88)])
+    _, empty_bin = _build_manual_bin(1797350400, [])
+    _, second_bin = _build_manual_bin(1797350400, [(1797400000, MANUAL_SAMPLE_TYPE_HR, 72)])
+    assert len(empty_bin) == 12
+
+    p1 = save_raw_activity_bin(tmp_path, fid, full_bin)
+    assert p1.read_bytes() == full_bin
+    # Empty 12B tombstone MUST NOT overwrite the non-empty archived file
+    save_raw_activity_bin(tmp_path, fid, empty_bin)
+    assert (tmp_path / fid.filename).read_bytes() == full_bin
+    # A second non-empty manual batch on the same day is preserved alongside as *_inc_*.bin
+    p2 = save_raw_activity_bin(tmp_path, fid, second_bin)
+    assert p2 != p1 and "_inc_" in p2.name
+    assert p2.read_bytes() == second_bin
+    assert (tmp_path / fid.filename).read_bytes() == full_bin
+
+
+def test_parse_sleep_details_v6_real_hdr_len_17_and_nanosecond_telemetry():
+    # Real Mi Band 11 firmware writes hdr_len=0x11 (17) and nanosecond timestamps on telemetry packets.
+    file_ts = 1797201841
+    bed = 1797202440   # 2026-12-14 06:54:00+08
+    wake = 1797217200  # 2026-12-14 11:00:00+08
+    bed2 = 1797202200  # 2026-12-14 06:50:00+08
+    flags = (TYPE_ACTIVITY << 7) | (SUBTYPE_ACTIVITY_SLEEP << 2) | DETAIL_SUMMARY
+    fid_bytes = struct.pack("<IbBB", file_ts, 32, 6, flags)
+
+    def _pkt17(ts: int, pkt_type: int, payload: bytes) -> bytes:
+        return (
+            b"\xfb\xfa\xfc\xff"
+            + bytes([17])
+            + struct.pack("<q", ts)
+            + bytes([0x00, pkt_type, (len(payload) >> 8) & 0xFF, len(payload) & 0xFF])
+            + payload
+        )
+
+    body = bytearray()
+    body += fid_bytes + b"\x00" + bytes([0xDF, 0xFF, 0xF4]) + bytes([0])
+    body += struct.pack("<II", bed, wake) + bytes([0]) + bytes(9) + struct.pack("<II", bed2, wake) + bytes(24)
+    # Telemetry packet with nanosecond timestamp & hdr_len=17
+    body += _pkt17(1797201841962500000, 101, b"\x01\x02\x03\x04")
+    # Empty type-17 packet with ts=0 & hdr_len=17
+    body += _pkt17(0, 17, b"")
+    # Final type-16 summary packet: total=210, awake=36, light=96, rem=58, deep=56
+    final_summary = bytes([0x17]) + struct.pack(">HHHHH", 210, 36, 96, 58, 56) + b"\x16\x00"
+    body += _pkt17(bed, 16, final_summary)
+    stage_payload = struct.pack(">HHHH", (1 << 12) | 96, (2 << 12) | 56, (3 << 12) | 58, (0 << 12) | 36)
+    body += _pkt17(bed, 17, stage_payload)
+
+    data = _wrap_crc(bytes(body))
+    fid = ActivityFileId.from_bytes(fid_bytes)
+    sessions, stages = parse_sleep_details(fid, data, device_id="miband11-eeff", tz=TZ)
+    assert len(sessions) == 1
+    s = sessions[0]
+    assert s.wake_date == "2026-12-14"
+    assert s.total_min == 210
+    assert s.deep_min == 56
+    assert s.light_min == 96
+    assert s.rem_min == 58
+    assert s.awake_min == 36
+    assert len(stages) == 4

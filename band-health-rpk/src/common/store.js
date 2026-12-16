@@ -155,7 +155,7 @@ function hydrateDietExercise(msg) {
 
 function writeWatchfaceBridge(onDone) {
   let called = false;
-  const done = () => {
+  const finishBridge = () => {
     if (called) return;
     called = true;
     if (typeof onDone === "function") onDone();
@@ -167,9 +167,9 @@ function writeWatchfaceBridge(onDone) {
     const wat = HS.state.water || {};
     const supps = HS.state.supplements || [];
     const todo = [];
-    let done = 0;
+    let suppDone = 0;
     for (let i = 0; i < supps.length; i++) {
-      if (supps[i].taken) done++;
+      if (supps[i].taken) suppDone++;
       else todo.push(supps[i].name || "");
     }
     const cb = (HS.state.recipes && HS.state.recipes.cookbook) || [];
@@ -218,7 +218,7 @@ function writeWatchfaceBridge(onDone) {
       "last_meal_run_min=" + String(Number(lmRun) || 0),
       "last_meal_ball_min=" + String(Number(lmBall) || 0),
       "last_meal_walk_min=" + String(Number(lmWalk) || 0),
-      "supp_done=" + done,
+      "supp_done=" + suppDone,
       "supp_total=" + supps.length,
       "supp_todo=" + todo.slice(0, 4).join(" / "),
       "sleep_h=" + (s.hours !== null && s.hours !== undefined ? s.hours : "--"),
@@ -301,10 +301,12 @@ function writeWatchfaceBridge(onDone) {
     file.writeText({
       uri: "internal://files/wf_data.txt",
       text: lines.join("\n"),
-      complete: done
+      success: finishBridge,
+      fail: finishBridge,
+      complete: finishBridge
     });
   } catch (e) {
-    done();
+    finishBridge();
   }
 }
 

@@ -1,23 +1,23 @@
 # Mi Band 11 Personal Terminal（小米手环 11 去云端个人终端）
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-v1.6.0%20(sealed)-0284c7.svg)](DEV_LOG.md)
+[![Version](https://img.shields.io/badge/version-v2.0.0%20(Phone%20Bridge%20Live)-0284c7.svg)](DEV_LOG.md)
 [![Device](https://img.shields.io/badge/device-Mi%20Band%2011%20(4.100.161)-334155.svg)](#验证矩阵单测覆盖-vs-实机验证边界)
-[![Tests](https://img.shields.io/badge/pytest-56%20passed-059669.svg)](#验证矩阵单测覆盖-vs-实机验证边界)
+[![Tests](https://img.shields.io/badge/pytest-80%20passed-059669.svg)](#验证矩阵单测覆盖-vs-实机验证边界)
 
-> 彻底摆脱官方「小米运动健康（Mi Fitness）」强制账号绑定与云端依赖，把 **Xiaomi Smart Band 11（`miwear.watch.q66cn` / 固件 `4.100.161`）** 改造成直连家庭 NAS 与个人电脑的 **去云端健康、任务与专注护航腕上终端**。
+> 彻底摆脱官方「小米运动健康（Mi Fitness）」与第三方 Gadgetbridge 依赖，把 **Xiaomi Smart Band 11（`miwear.watch.q66cn` / 固件 `4.100.161`）** 改造成由**手机无头 SPPv2 桥 + 家庭 NAS 单一业务真相源**协同驱动的 **去云端个人健康、运动、任务与专注护航腕上终端**。
 >
-> **状态说明（`v1.6.0` 阶段性封版）**：核心通信、健康采集、生物日饮食、智能静息血氧、办公护航与 4 套晨雾瓷白快应用均已全链路真机实测闭环并完成功能冻结，当前进入纯日常佩戴与长期续航观察阶段。
+> **当前状态（`v2.0.0` · Stage 2B 手机蓝牙接管上线）**：手机端纯 Kotlin 无头 SPPv2 蓝牙桥已在 Android 15（OriginOS 5）实机稳定接管手环（**Gadgetbridge 已正式退役**），支持全天脱离家门不断联、通知转发、免电脑 RPK/表盘无线 OTA、按需 Connected-GPS 运动轨迹回推、Google Health Connect `schemaVersion: 2`（含睡眠 HRV RMSSD）双写及 7 源全天行为时间轴。
 
 ---
 
 ## 界面展示（212×520 跑道屏高保真预览）
 
-### 1. 「个人中枢 v4.15」晨雾瓷白交互表盘（顶部实时电量弧 + 心/氧/步 3 项胶囊 + 4× 超采样底图）
+### 1. 「个人中枢 v4.16」晨雾瓷白交互表盘（顶部实时电量弧 + 心/氧/步 3 项胶囊 + 距睡计时）
 
 ![个人中枢晨雾瓷白交互表盘](docs/screenshots/hero-watchface.png)
 
-### 2. 表盘内置「个人健康」交互中枢（含喝水 ×8、5 秒撤销、饮食运动量明细与轻量压力）
+### 2. 表盘内置「个人健康」交互中枢（含喝水 ×8、5 秒撤销、饮食运动量明细与额外小睡钻取）
 
 ![表盘内置个人健康交互中枢](docs/screenshots/health-hub.png)
 
@@ -29,57 +29,88 @@
 
 ---
 
-## 核心特性（v1.6.0 封版）
+## 核心特性（v2.0.0）
 
-- **零小米云端、纯本地加密直连**：
-  - 使用本地提取的 32 位 AuthKey，通过 **BT Classic SPP RFCOMM Channel 5** 完成 `SPPv2 (0xA5A5 + CRC-16)` 与 `HKDF-SHA256 + AES-128-CCM/CTR` 加密握手，NAS 常驻守护进程 `<0.7s` 无感重连。
-- **高粒度二进制解析与 4 态识别**：
-  - 完整逆向小米手环 11 **`SleepDetails v6`**（3 字节位图头 + 24B 扩展头 + `fb fa fc ff` 流式包过滤）、`DailySummary v5` 以及 **`DailyDetails v4` 隐藏字段**（`raw_kind = g2 >> 5`、`raw_intensity = g6 >> 10` + HRV 压力），区分 `SLEEP` / `OFF_WRIST` / `AWAKE_SEDENTARY` / `ACTIVE` 四态（零步数办公久坐绝不误判为睡眠）。
-  - 原始 `.bin` 归档 + SQLite 落库 + 幂等推送下游健康 Webhook（默认 `ack_on_device=False` 绝不误清手环队列）。
-- **免手机直推 OTA 通道 + 纯 Python WatchFace V2 编译器**：
-  - 纯 Python 实现 `XiaomiDataUploadService`（`type=22` + `CHANNEL_DATA=2` 12KB 分片与 CRC-32）与 WatchFace V2（`0x5AA53412`）编译器，一行命令把 Lua + LVGL 表盘与 4 套自研 `.rpk` 直接刷入手环 11。
-  - **「个人中枢 v4.15」表盘**：顶部弧光升级为 **0–100% 实时电量进度弧**（`1°=1%` 按精确三角函数弧长裁切，满电翠青 / 中电琥珀 / 低电玫红），腾出首页瓷白胶囊清爽同显 **心率 · 血氧 · 步数**（`心64 · 氧98 · 4820步`，含全量 `dataman` 生理区间校验自动过滤 `0x7FFFFF` 无数据哨兵），底弧展示轻量三档 HRV 压力；内置睡眠生物日跨午夜饮食与全天候距上次进食计时、补剂 5 秒撤销、常驻「喝水 ×8」及 WorkBench 腕上拍板 / 设 NOW 置顶；搭配 `<1.8KB` RPK 硬预算压缩器，杜绝手环 11 `@system.interconnect` 2 KB 静默丢包。
-- **跨设备「办公护航 + 专注起身」闭环（`band-focus-rpk v0.2.7`）**：
-  - **Windows PC 在线心跳 + `DeskCoach`**：融合手环 4 态、键鼠活跃度、WorkBench `NOW` 心流保护与喝水余量；久坐达标（或高压 ≥75 且久坐 ≥35 分钟）时推送原生 MiWear 亮屏通知（无「在手机上打开」废按钮）并自动拉起「专注起身」。
-  - **息屏安全番茄钟 + 真机标定 3 轴 20Hz 步态拉伸与壶铃**：NAS 兜底计时可放心息屏，结束后综合心率平稳度、防犯困、手腕微动、HRV 压力与电脑活跃度给出相对专注评分；2 分钟拉伸支持换节双脉冲震动（`mode: long + short`）、经手环 11 双轮真机标定的 3 轴 20Hz 非响应式牛顿物理判别器（动态重力基线 `g0 ≈ 9.27` + 向心均值门控隔离「绕臂」与「走路」+ 兼容端杯走路的 320–950ms 步频节律核验），并内置 2 分钟每日壶铃峰谷自动计次（12/16/20/24kg）。
-- **隐身全天 HRV 压力感知、智能静息血氧开窗与 5× 深度续航优化**：
-  - 通过 `DisplayItems (type=2, subtype=29/30)` 将手环原生应用折叠入「更多」（保留小组件能力），同时经 `Health.stress (type=8, subtype=15)` 在后台开启全天 HRV 压力监测，以无独立栏目的轻量色阶融入表盘与番茄钟。
-  - **上下文联动「智能静息血氧开窗」（`SmartSpo2Scheduler`）**：实测小米手环 11 固件 `4.100.161` 忽略自定义 `interval` 且不支持 `mode=1`，仅提供 `mode=0(关) / mode=2(静息自动测)`（开启后 ~90–130 秒静息出数）。NAS 守护进程融合手环 4 态与 PC 在线空闲度，仅在**清醒静坐 ≥10 分钟且电脑短暂空闲（默认每 90 分钟）或睡眠中（每 180 分钟）**时下发 `SET_SPO2(2)` 临时开窗 4 分钟，随后自动关闭 `SET_SPO2(0)` 并持久化断连自愈围栏，彻底避免全天红光续航焦虑。
-  - 经两轮深度省电优化（`FETCH_TODAY/PAST` 老 `DailyDetails` 增量跳过、持久化 `sweep/healthSync` 时钟防重连唤醒风暴、`@system.storage` 游标防重放、`150ms` `autoClose`、表盘 25s 脏检查、睡眠静默门控与 `VOLATILE_SLEEP_KEYS` 抗压力抖动），日常无 OTA 佩戴实测耗电由 `1.04%/h` 降至 **`~0.12%/h`**（8.3h 仅掉 1%）。
+- **手机主站 SPPv2 蓝牙直连（零小米云端、已退役 Gadgetbridge）**：
+  - 复用本地提取的 16 字节 AuthKey（无需重置手环），由 `android-bridge/` 零外部依赖 Kotlin 协议栈经 **BT Classic SPP RFCOMM Channel 5** 完成 `SPPv2 (0xA5A5 + CRC-16)` + `HKDF-SHA256 + AES-128-CCM/CTR` 加密直连，配合 Android `CompanionDeviceManager (CDM)` 与 `connectedDevice|location` 前台服务保活；NAS 端 `miband-ble-daemon` 退居冷备（同一时刻仅单主站持链）。
+  - 手机只做**极简无头透传**（`raw-bin` 上传、RPK 指令代理、`heartbeat` 指令拉取、手机通知转发、RPK/表盘无线 OTA、运动开始自动触发 Connected-GPS 经纬度回推），所有业务计算与数据真相 100% 留在 NAS。
+- **完整二进制逆向解析与 Health Connect `schemaVersion: 2`**：
+  - 完整解析小米手环 11 **`SleepDetails v6`**（兼容真实固件 `hdr_len == 17` 扩展头、纳秒时间戳遥测、10 分钟级睡眠 **HRV RMSSD** 与分段）、`DailySummary v5`、`DailyDetails v4`（修正 `is_worn` 误判 0、`g2/g6` 4 态识别与全天 HRV 压力）、手动点测/高心率警报及 **`TYPE_SPORTS`（`xiaomi_sports.py`）** 系统运动记录。
+  - 通过 `/api/mobile/health/export` (`schemaVersion: 2`) 幂等双写至 **Google Health Connect**（步数与手环 1:1 差额对齐、15 分钟完整心率桶防截断、静息心率、血氧、睡眠分期、睡眠 HRV RMSSD、自然日喝水支持 `-1` 撤回、7 天宏量饮食、身体档案、运动与正念呼吸）。
+- **7 源融合全天行为时间轴与睡眠生物日闭环**：
+  - 融合手环分钟级步数/心率/压力、睡眠分段、手机局域网在家/外出（零定位权限 Home-LAN 监测）、车载蓝牙驾车识别、PC 60s 活跃心跳、饮食/补剂与运动记录，经实机标定输出全天分段行为画像（睡眠、深耕办公、外出通勤、驾车、运动、午睡补觉等）。
+  - **`band-health-rpk v0.5.13` + `sync_water_state_cycle`**：彻底打通补剂、喝水 ×8 与饮食三账全部按**主睡眠生物日**刷新（修复 `v0.5.12` 变量遮蔽导致 `wf_data.txt` 静默失写，并在主睡切换后经手机桥静默拉起表盘刷新）。
+- **办公护航 + 息屏安全番茄钟 + 3 轴 20Hz 物理标定拉伸**：
+  - `DeskCoach` 融合手环 4 态、PC 键鼠空闲度、外出/离线/午睡静默门控与 WorkBench `NOW` 心流保护，杜绝午睡与离席期间的反复久坐误震；自动拉起的久坐拉伸页支持 2 分钟无操作自动退回表盘。
+  - 经双轮 16 秒真机标定的 3 轴 20Hz 动态重力基线（`g0 ≈ 9.30`）+ 向心均值门控，隔离原地绕肩与室内/端杯走路，并内置每日壶铃峰谷计次。
+- **血氧粘滞自愈与深度省电治理**：
+  - 上下文联动 `SmartSpo2Scheduler`（仅在静坐/睡眠按需开窗 `mode=2` 4 分钟后自动关回 `mode=0`），并加入**固件 `mode=2` 粘滞自愈围栏**，避免单次关窗丢失导致红光常开异常掉电。
+  - 增量分页安全 ACK（突破手环 10 文件分页硬上限）+ 持久化 `sweep/healthSync` 时钟 + `<1,750 B` RPK 硬预算压缩器，日常纯佩戴续航可达原厂级（`~0.12–0.22%/h`）。
 
 ---
 
-## 系统架构
+## 系统架构（v2.0.0 手机主站 + NAS 单一真相源）
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────┐
 │                    Xiaomi Smart Band 11 (固件 4.100.161)                 │
-│                                                                         │
-│  ┌──────────────────────────┐     读写 /data/quickapp/files/com.jason.* │
-│  │ 表盘「个人中枢 v4.15」      │◄───────────────────────────────────────┐ │
-│  │ Lua + LVGL + 4x瓷白PNG   │  wf_data.txt / wf_pending_*.txt        │ │
-│  │ 25s 脏检查 + 轻压力弧顶   │  wf_*_local.txt (单定时器5s防误触)     │ │
-│  └──────────────────────────┘                                        │ │
-│                                  ┌───────────────────────────────┐   │ │
-│  • 原生应用折叠入「更多」保小组件  │ 个人健康 v0.5.10 / WB v0.1.10 │◄──┤ │
-│  • 后台全天 HRV 压力采集 (隐身)   │ 专注起身 v0.2.8 (番茄/3轴步态/壶铃)│◄──┘ │
-│  • MiWear 原生亮屏通知直推        │ 足球状态 v0.2.1 (50Hz IMU)     │     │
-│                                  └──────────────▲────────────────┘     │
-└─────────────────────────────────────────────────┼──────────────────────┘
-                                                  │ BT Classic SPP RFCOMM Ch5
-                                                  │ SPPv2 (0xA5A5 + CRC16)
-                                                  │ HKDF + AES-128-CCM/CTR
-┌─────────────────────────────────────────────────▼──────────────────────┐
-│                   家庭 NAS 守护进程 (miband-ble-daemon)                  │
-│                                                                         │
-│  • 增量静默拉取健康/睡眠/活动包 (每900s, skip_existing_past=True, ~1.85s) │
-│    └─► raw_bin/*.bin (SleepDetails v6 / DailySummary v5 / Details v4)  │
-│        └─► health_raw.db ──► 4态分类 + 压力分级 + 幂等健康 Webhook       │
-│  • 变化检测自动推送 (每120s, 睡眠静默门控 + 150ms autoClose 退回表盘)    │
-│  • DeskCoach 引擎 ◄── Windows PC 60s 在线心跳 (:8788/api/pc-presence)   │
-│  • 实时处理 4 套快应用命令与免手机 OTA 安装 (.rpk / .face)               │
+│  • 「个人中枢 v4.16」Lua+LVGL 表盘（电量弧 / 心氧步 / 距睡 / 轻压力）       │
+│  • 个人健康 v0.5.13 / WorkBench v0.1.10 / 专注起身 v0.2.9 / 足球 v0.2.1   │
+│  • 原生通知亮屏 + 原生应用折叠入「更多」+ 后台全天 HRV 压力 + 系统运动       │
+└────────────────────────────────────▲────────────────────────────────────┘
+                                     │ BT Classic SPP RFCOMM Ch5
+                                     │ SPPv2 (0xA5A5 + CRC16) · HKDF + AES-CCM/CTR
+┌────────────────────────────────────▼────────────────────────────────────┐
+│        Android 手机无头桥（android-bridge/ · CDM + connectedDevice）      │
+│  • 20m 分页拉取 .bin 并安全 ACK → POST /api/mobile/band/raw-bin          │
+│  • RPK 实时透传 → POST /api/mobile/band/rpk（离线队列断网兜底）            │
+│  • 3m 心跳拉取指令 → 原生通知 / launch_rpk / SET_SPO2 / 无线 OTA 刷包     │
+│  • 手机通知转发 / 运动触发 Connected-GPS / 零权限 Home-LAN & 车载蓝牙状态  │
+│  • WorkManager 每 30m 幂等双写 Google Health Connect (schemaVersion: 2)  │
+└────────────────────────────────────▲────────────────────────────────────┘
+                                     │ LAN / Tailscale HTTPS/HTTP（统一网关鉴权）
+┌────────────────────────────────────▼────────────────────────────────────┐
+│          家庭 NAS 单一真相源（miband-football-web :8788 / SQLite）        │
+│  • raw_bin/*.bin 永久归档 + health_raw.db（v6 HRV / v5 / v4 / Sports）   │
+│  • 7 源全天行为时间轴 + 睡眠生物日（补剂/饮水/饮食）+ WorkBench 桥接        │
+│  • DeskCoach 办公护航（午睡/离家/离线静默）+ SmartSpo2Scheduler 自愈调度   │
+│  • 局域网晨雾瓷白看板（:8788）+ 下游健康 Webhook 幂等推送                  │
+│  • 备用通道：miband-ble-daemon.service（手机停桥时可一键接管）             │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
+
+---
+
+## 开发路线图（Roadmap）
+
+### 已完成（Phase 1 → Phase 2B）
+- [x] **Phase 1（本地去云端建链与表盘/快应用闭环，v1.0–v1.6）**：逆向 BT Classic SPP Ch5 加密协议、实现 `SleepDetails v6` / `DailySummary v5` / `DailyDetails v4` 解码与纯 Python WatchFace V2 + OTA 通道，上线「个人中枢」表盘与 4 套晨雾瓷白快应用、`DeskCoach` 办公护航、智能静息血氧开窗及两轮深度省电优化。
+- [x] **Phase 2A（Health Connect `schemaVersion: 2` + NAS Mobile Bridge API）**：上线 `/api/mobile/health/export`（含睡眠 10 分钟级 HRV RMSSD、15 分钟完整心率桶、手环 1:1 步数对齐、自然日喝水撤回、7 天宏量饮食、身体档案、运动与正念呼吸），实现手机端无头幂等双写。
+- [x] **Phase 2B（手机中枢 SPPv2 接管 & Gadgetbridge 退役，v2.0.0）**：零依赖 Kotlin `android-bridge/` 在 Android 15 实机通连，完成 `raw-bin` 同步、RPK 透传、手机通知转发、无线 RPK/表盘 OTA、运动 Connected-GPS 经纬度回推、7 源全天行为时间轴、`band-health-rpk v0.5.13` 睡眠生物日归零修复及血氧 `mode=2` 粘滞自愈。
+
+### 进行中（Phase 2C：实测标定与稳定性长测）
+- [ ] **手机桥 48–72 小时纯日常净续航验收**：在血氧 `mode=2` 粘滞已修复、午睡 `DeskCoach` 误提醒已封堵后，记录满电无 OTA 状态下的 23:00 整点与 48h 电量曲线，核实手机直连场景下的稳定耗电率（目标 `≤ 0.25%/h`）。
+- [ ] **手环原生「呼吸正念」二进制拆包入库**：采集实机跑完 1 分钟原生「呼吸」后的 `raw_bin` 样本，将真实包头/子类型接入 `xiaomi_health.py` 的 `mindfulness_sessions` 解析器，让腕上呼吸自动进入 Health Connect 正念记录。
+- [ ] **Connected-GPS 户外实跑与全运动项核验**：在户外跑步/足球场景实测手机按需 GPS 经纬度回推手环的稳定度、轨迹漂移与 `xiaomi_sports.py` 解析完备性，并校准 7 源全天时间轴的驾车/步行/午睡边界。
+
+### 下一阶段规划（Phase 3：外设硬件与长期演进）
+- [ ] **便携 10Hz GNSS + 脚部 IMU 足球数据采集模块**（详见 [docs/FOOTBALL_POD_HARDWARE_SPEC.md](docs/FOOTBALL_POD_HARDWARE_SPEC.md)）：突破手环无独立 GNSS、无陀螺仪回调、手腕测不出射门/触球冲击的硬件天花板，以 BLE 方式回传给手机桥与 NAS 足球复盘看板。
+- [ ] **多房间 / 离家自动主站切换（Phone ⇄ NAS 自动接力）**：目前手机桥为常驻主站、NAS 守护进程手动停用；后续按心跳超时机制支持手机关机/蓝牙关闭时由 NAS 自动接管，手机回连后自动让权。
+- [ ] **AI 健康周报与趋势异常预警**：基于长期 `health_raw.db`（睡眠 HRV、静息心率、饮水、久坐、运动负荷）生成周度恢复度与睡眠债趋势分析。
+
+---
+
+## 当前卡点与改进方案（Bottlenecks & Improvement Plan）
+
+| 类别 | 当前真实卡点 | 实证现象 / 根因 | 已落地缓解措施 | 下一步可执行改进方案 |
+| :--- | :--- | :--- | :--- | :--- |
+| **固件限制** | 血氧 `SET_SPO2` 无法设采样间隔，偶发 `mode=2` 粘滞高耗电 | 固件 `4.100.161` 硬忽略 `interval` 且拒收 `mode=1`；若关窗 `SET_SPO2(0)` 期间蓝牙断连，手环会一直保持 `mode=2` 红光常开（实测半天多耗 ~10%+ 电量） | 已新增 `SmartSpo2Scheduler` 持久化围栏与断连自愈，心跳检测到超时未关自动补发 `SET_SPO2(0)` | 在手机桥每次重连握手后主动 `GET_SPO2` 巡检：若不在 NAS 授权开窗期内却读到 `mode=2`，立即强关 `mode=0` 并记告警 |
+| **数据解析** | 原生「呼吸」正念训练尚未自动入库 | `mindfulness_sessions` 表与 Health Connect 映射已就绪，但此前未捕获到实机跑完原生「呼吸」生成的 `.bin` 子类型样本 | 已留好 `mindfulnessSessions[]` 导出契约与表结构 | 在手环跑一次 1 分钟原生「呼吸」并立即拉取 `raw_bin`，定位二进制 `subtype`/字段后补进 `xiaomi_health.py` + 单测 |
+| **续航观测** | 手机主站接管后的长周期纯日常耗电基线尚未封板 | 手机接管首日叠加了多次 OTA、血氧 `mode=2` 卡死与午睡期久坐误提醒，尚缺干净的 48h 净基线 | 已关停异常血氧、上线 `DeskCoach` 午睡/外出/离线静默与 `v0.5.13` 周期同步 | 连续记录 48h 无 OTA 电量轨迹；若手机桥频繁重连耗电高于 NAS，调宽心跳/拉包节拍并合并 `heartbeat` 与 `raw-bin` 唤醒窗口 |
+| **单手腕硬件边界** | 无法独立记录户外精准轨迹、球场热图与陀螺仪姿态 | 实机标定确认小米手环 11 标准版无独立 GNSS；Vela 仅开放 20Hz 3 轴加速度计（陀螺仪 0 样本、计步报 `code=203`），且无 90 分钟熄屏运动保活 | 已通过手机按需 Connected-GPS 解决手环系统运动轨迹；用 3 轴 20Hz 动态基线 + 向心门控做好拉伸/壶铃识别 | 户外实测 Connected-GPS 功耗与断连重连恢复；高阶足球数据按 [FOOTBALL_POD_HARDWARE_SPEC.md](docs/FOOTBALL_POD_HARDWARE_SPEC.md) 走独立 10Hz GNSS + 脚部 IMU 外设 |
+| **通信载荷上限** | 手环 `@system.interconnect` 单包硬上限约 2 KB | 超过 ~2,048 B 的 JSON 载荷会被固件静默丢弃（无报错回调），极易导致表盘停更 | 新增 `compact_summary_for_rpk()` 硬压在 `< 1,750 B`（实测 ~1.3 KB）并加单测门禁 | 若未来扩展周趋势/多任务卡片，拆分为 `get_summary` + `get_detail(page)` 按需分页协议，永不塞进单包 |
+| **行为时间轴精度** | 极短午睡、摘表静置与室内低步数走动仍可能出现边界抖动 | 历史部分 `DailyDetails v4` 曾因 `is_worn` 误判 0 污染置信度；且未佩戴手机出门时缺少在家/外出事件 | 已修复 `is_worn` 解析并回填历史数据、引入零权限 Home-LAN 与车载蓝牙上下文 | 收集 1 周真实标签（起床/办公/午睡/通勤/运动）做混淆矩阵复核，按需微调时间轴段合并阈值 |
+| **主站切换** | 手机桥与 NAS 守护进程目前需手动二选一 | RFCOMM Channel 5 同一时间仅允许一个主站建链，双开会互相抢链导致高频断连 | 生产固定手机为主站、停用 NAS `miband-ble-daemon.service` | 利用 `/api/mobile/band/heartbeat` 的 `lastSeenAt`：手机桥失联超过阈值（如 20 分钟）自动唤醒 NAS 备链，手机回归后平滑交还 |
 
 ---
 
@@ -87,37 +118,39 @@
 
 ```text
 miband11-personal-terminal/
-├── miband-sync/                  # Python 后端：MiWear SPPv2 协议栈、v6/v4 解析、DeskCoach、表盘编译器、守护进程
+├── miband-sync/                  # Python 后端：MiWear SPPv2 协议栈、v6/v4/Sports 解析、行为时间轴、DeskCoach、表盘编译器
 │   ├── miband_sync/
-│   │   ├── xiaomi_proto.py       # 零依赖 Protobuf2 编解码（Auth/System/Health/Notification/WatchFace/RPK/DataUpload）
-│   │   ├── xiaomi_v2.py          # BT Classic SPP RFCOMM Ch5 主链路 + 增量拉取/NACK重传/原生通知/应用显隐/压力配置
-│   │   ├── xiaomi_health.py      # SleepDetails v1..v6 / DailySummary v5 / DailyDetails v4 (g2/g6 微动与压力解码)
-│   │   ├── raw_store.py          # SQLite 原始库、4 态活动分类器、睡眠静默门控、近 8h HRV 压力分级
-│   │   ├── aggregator.py         # 睡眠多源重叠去重、主睡眠/午睡分类、防稀释 deepSleepPct 与幂等 Webhook 事件
-│   │   ├── daemon.py             # 变化驱动自动推送状态机（VOLATILE 防抖、睡眠门控、6s autoClose 围栏、跨应用脏标记）
-│   │   ├── desk_coach.py         # 多端久坐心流保护、高压提前放松提醒、NAS 息屏番茄钟与多模态相对专注评分
-│   │   ├── watchface_builder.py  # 纯 Python WatchFace V2 (0x5AA53412) 编译器 + 个人中枢 v4.15 Lua 源码
-│   │   ├── band_bridge.py        # 饮食热量/等价运动量/上次进食、三层自适应睡眠周期、喝水 ×8、压力轻提示桥接
-│   │   ├── workbench_bridge.py   # WorkBench 只读 SQLite 聚合 + 手腕精简拍板提炼引擎
-│   │   ├── football_store.py     # 足球状态 SQLite 存储、GPX 5 维解析、GCJ-02 纠偏与球场平行校准
-│   │   ├── football_bridge.py    # 足球状态快应用摘要与 NAS 看板统一数据桥接
-│   │   ├── football_web.py       # 零依赖晨雾瓷白浅色局域网看板（:8788，含足球校准与 /api/pc-presence 心跳入口）
-│   │   ├── cli.py                # 统一 CLI（ble-daemon / football-web / install-rpk / build-watchface / import-db）
+│   │   ├── xiaomi_proto.py       # 零依赖 Protobuf2 编解码（Auth/System/Health/Notification/WatchFace/RPK/DataUpload/GPS）
+│   │   ├── xiaomi_v2.py          # BT Classic SPP Ch5 链路、增量分页安全 ACK、原生通知、应用显隐、压力与血氧控制
+│   │   ├── xiaomi_health.py      # SleepDetails v1..v6 (hdr_len=17 & 10m HRV) / DailySummary v5 / DailyDetails v4 (is_worn) / Manual
+│   │   ├── xiaomi_sports.py      # 系统运动记录（TYPE_SPORTS）二进制解析与 Health Connect 映射
+│   │   ├── mobile_bridge.py      # 手机桥 API（Health Connect v2 导出、raw-bin 上传、RPK 代理、heartbeat 指令、7 源行为时间轴）
+│   │   ├── raw_store.py          # SQLite 原始库、4 态活动分类器、睡眠静默门控、HRV 压力分级、运动/正念表
+│   │   ├── aggregator.py         # 睡眠多源去重、主睡/午睡分类、防稀释 deepSleepPct、sleepEpisodes 与幂等 Webhook
+│   │   ├── daemon.py             # 变化驱动自动推送状态机、SmartSpo2Scheduler 自愈围栏、RPK 命令分发
+│   │   ├── desk_coach.py         # 久坐心流保护、午睡/离家/离线静默、高压提前放松提醒、息屏番茄钟与专注评分
+│   │   ├── watchface_builder.py  # 纯 Python WatchFace V2 (0x5AA53412) 编译器 + 个人中枢 v4.16 Lua 源码
+│   │   ├── band_bridge.py        # 睡眠生物日（补剂/饮水/饮食）联动、2KB RPK 硬压缩器、距睡/距餐计时
+│   │   ├── workbench_bridge.py   # WorkBench 只读聚合 + 手腕精简拍板提炼
+│   │   ├── football_store.py     # 足球状态 SQLite、GPX 5 维解析、GCJ-02 纠偏与球场平行校准
+│   │   ├── football_web.py       # 零依赖晨雾瓷白局域网看板 + Mobile Bridge HTTP 服务（:8788）
 │   │   └── wf_assets/            # 4× 超采样晨雾瓷白表盘 PNG 底图与预览图
-│   ├── tools/                    # Windows PC 轻量 60s 活跃心跳脚本与计划任务安装脚本
-│   ├── deploy/                   # 宿主机 systemd 用户服务与启动脚本模板（ble-daemon / football-web 运行边界）
-│   ├── compose.yaml              # Docker 编排（仅跑 HTTP serve + SMB inbox 兜底导入）
-│   ├── scripts/render_wf_assets.py
-│   └── tests/                    # 56 个单元测试（协议/v6&v4解码/4态分类/压力分级与防抖/智能血氧开窗/生物日饮食与2KB压缩/DeskCoach/专注评分/Lua门禁）
-├── band-health-rpk/              # Vela 快应用「个人健康 v0.5.10」（全瓷白浅色 / 饮食明细与距上次进食 / 喝水 ×8 / 150ms 自动回退）
+│   ├── tools/                    # Windows PC 60s 活跃心跳脚本与计划任务安装脚本
+│   ├── deploy/                   # systemd 用户服务模板（ble-daemon 备链 / football-web 主服务）
+│   ├── compose.yaml              # Docker 编排（HTTP serve + SMB inbox 兜底导入）
+│   └── tests/                    # 80 个单元测试（覆盖协议/v6 HRV/v4 is_worn/Sports/Mobile Bridge/时间轴/DeskCoach/血氧自愈/Lua 门禁）
+├── android-bridge/               # 零依赖 Kotlin SPPv2 手机无头桥（RFCOMM 探针、加密握手、RPK/OTA/通知/Connected-GPS + 协议单测）
+├── band-health-rpk/              # Vela 快应用「个人健康 v0.5.13」（主睡眠周期饮水与补给刷新修复 / 额外小睡钻取 / 150ms 自动回退）
 ├── band-workbench-rpk/           # Vela 快应用「WorkBench v0.1.10」（游标防重放 / 待我拍板 / NOW / 150ms 自动回退）
-├── band-focus-rpk/               # Vela 快应用「专注起身 v0.2.8」（全瓷白浅色 / 压力感知番茄钟 / 真机标定3轴20Hz步态核验拉伸 & 壶铃）
-├── band-football-rpk/            # Vela 快应用「足球状态 v0.2.1」（全瓷白浅色 / 50Hz IMU 15m 折返波形 / 赛后复盘）
-├── scripts/render_showcase.py    # 1:1 像素级手环 11 展示图渲染脚本（v1.6.0 全瓷白 12 屏）
+├── band-focus-rpk/               # Vela 快应用「专注起身 v0.2.9」（3 轴 20Hz 室内步态校准 / 公平分步评分 / 2m 未操作自动退出）
+├── band-football-rpk/            # Vela 快应用「足球状态 v0.2.1」（50Hz IMU 15m 折返波形 / 赛后复盘）
+├── scripts/render_showcase.py    # 1:1 像素级手环 11 展示图渲染脚本
 ├── docs/
-│   ├── screenshots/              # README 高保真展示图（hero-watchface / health-hub / quickapps-companion）
-│   └── BATTERY_OPTIMIZATION_REPORT.md  # 12.5h 实机续航审计与两轮省电优化报告（1.04%/h → ~0.12%/h）
-├── DEV_LOG.md                    # 从零接管到 v1.6.0 封版的全周期开发日志与 37 个实机踩坑/硬件卡点复盘
+│   ├── screenshots/              # README 高保真展示图
+│   ├── ANDROID_BRIDGE_SPEC.md    # Stage 2A & 2B 手机桥接、Health Connect v2 与 SPPv2 移植规范（已实机上线）
+│   ├── BATTERY_OPTIMIZATION_REPORT.md  # 多轮续航审计、血氧 mode=2 粘滞排障与省电优化报告
+│   └── FOOTBALL_POD_HARDWARE_SPEC.md   # Phase 3 便携 10Hz GNSS + 脚部 IMU 足球硬件规格书
+├── DEV_LOG.md                    # 从零接管到 v2.0.0 全 17 阶段开发日志、50 个实机踩坑复盘与改进路线
 └── LICENSE                       # MIT 开源许可证
 ```
 
@@ -143,37 +176,22 @@ cp miband-sync/.env.example miband-sync/.env
 # 切勿将 .env 或 authkey 文件提交到 Git！
 ```
 
-### 3. 部署边界与启动（Host `systemd` vs Docker `serve`）
+### 3. 运行形态与部署边界
 
-本仓库明确拆分运行形态，避免给容器过度授蓝牙特权：
-
-| 组件 | 运行形态 | 模板文件 | 职责边界 |
-| :--- | :--- | :--- | :--- |
-| **`ble-daemon`** | NAS 宿主机 `systemd --user` | [deploy/miband-ble-daemon.service.example](miband-sync/deploy/miband-ble-daemon.service.example) + [deploy/run-daemon.sh.example](miband-sync/deploy/run-daemon.sh.example) | 直连宿主机 `AF_BLUETOOTH` **BT Classic SPP RFCOMM Ch5**，执行 900s 增量健康拉取、120s 变化驱动 `150ms` 静默同步、`DeskCoach` 原生亮屏提醒、息屏番茄钟与 RPK 命令桥接 |
-| **`football-web`** | NAS 宿主机 `systemd --user` | [deploy/miband-football-web.service.example](miband-sync/deploy/miband-football-web.service.example) | 局域网晨雾瓷白浅色看板（`:8788`），提供足球 50Hz IMU/GPX 卫星校准与分享卡，并承接 PC 在线心跳 `POST /api/pc-presence` |
-| **`pc-presence`** | Windows 本机计划任务 | [tools/install_pc_heartbeat.ps1](miband-sync/tools/install_pc_heartbeat.ps1) + [tools/pc_presence_heartbeat.py](miband-sync/tools/pc_presence_heartbeat.py) | 静默 `pythonw` 每 60s 上报键鼠空闲秒数、锁屏状态与前台窗口进程名，驱动心流保护与专注评分 |
-| **`serve`** | Docker 容器 | [miband-sync/compose.yaml](miband-sync/compose.yaml) | 默认仅绑定 `127.0.0.1:8778`（非 loopback 且未配 `MIBAND_INGEST_TOKEN` 时强制 fail-closed 返回 401），提供 HTTP 查询/导入与 SMB/飞牛同步 `inbox/` 兜底入库 |
+| 组件 | 运行形态 | 职责边界 |
+| :--- | :--- | :--- |
+| **`android-bridge`**（主站） | Android 15 手机前台服务 (`connectedDevice\|location`) + CDM | 持有手环 BT Classic SPP Ch5 主链；负责 `raw-bin` 同步、RPK 透传、手机通知转发、无线 OTA、按需 Connected-GPS 及 Health Connect 双写 |
+| **`football-web`**（主服务） | NAS 宿主机 `systemd --user`（`:8788`） | 承载全部 `/api/mobile/*` 接口、7 源行为时间轴、睡眠生物日、DeskCoach、血氧自愈调度、足球看板与 PC 心跳 `/api/pc-presence` |
+| **`ble-daemon`**（冷备） | NAS 宿主机 `systemd --user` | 仅在手机桥停用时启用，直接用 NAS 蓝牙接管手环（**严禁与手机桥同时开启**） |
+| **`pc-presence`** | Windows 本机计划任务 | 每 60s 上报键鼠空闲、锁屏与前台进程名，驱动心流保护、久坐计时与专注评分 |
 
 ```bash
-# 1. 确保 AuthKey 文件仅本人可读（启动时若权限宽于 0600 会记录安全告警）
-chmod 600 /opt/personal-apps/data/miband/authkey.txt
+# 启动 NAS 统一接口与看板（默认 :8788）
+miband-sync football-web --host 127.0.0.1 --port 8788
 
-# 2. 持续后台省电采集 + 变化检测自动推送 + DeskCoach 办公护航
-miband-sync ble-daemon --health-interval 1200 --queue-sweep-interval 5400 --auto-push-interval 180 --auto-push-cooldown 300
-
-# 3. 编译并直接通过蓝牙 SPP OTA 安装「个人中枢 v4.15」表盘到小米手环 11
-miband-sync build-watchface --id 167299128 --name "个人中枢 v4.15" --install --activate
-
-# 4. 直接通过蓝牙 SPP OTA 安装自定义 Vela 快应用 (.rpk)
-miband-sync install-rpk path/to/com.jason.focus.debug.0.2.8.rpk
-```
-
-### 4. 编译 Vela 快应用（`.rpk`）
-
-```bash
-cd band-health-rpk
-npm install
-npm run build
+# （备用）当手机桥关闭、需用 NAS 蓝牙直连刷表盘/快应用时：
+miband-sync build-watchface --id 167299129 --name "个人中枢 v4.16" --install --activate
+miband-sync install-rpk path/to/com.jason.healthband.debug.0.5.13.rpk
 ```
 
 ---
@@ -184,24 +202,25 @@ npm run build
 
 | 验证层级 | 证据来源 | 覆盖内容 |
 | :--- | :--- | :--- |
-| **自动化单测（49 passed）** | `miband-sync/tests/`（`pytest -q`） | SPPv2 帧拼包/断帧/CRC 重同步、序号回绕、OTA NACK 3 次重传、HKDF/AES-CTR、SleepDetails v4/v6（含伪魔数/损坏过滤与幂等重解析）、无分期午睡防稀释 `deepSleepPct` 与多源去重、`DailyDetails v4` `g2/g6` 4 态分类、近 8h HRV 压力三档分级与 `VOLATILE_SLEEP_KEYS` 抗抖动、MiWear 原生通知编码、`DeskCoach` 心流保护与高压提前提醒、多模态相对专注评分、跨应用喝水脏标记、Lua 顶层 `local < 190` 门禁、三层自适应睡眠周期与喝水 ×8、HTTP fail-closed 鉴权、WatchFace V2 编译、足球 GPX/GCJ-02/平行校准 |
-| **实机硬件验证与已知卡点** | 物理小米手环 11 (`4.100.161`) + 家庭 NAS + Windows PC | BT Classic SPP Ch5 加密常连、1.85s 增量同步与 `~0.22%/h` 实测续航（9h 仅掉电 2%）、免手机 OTA 刷入 4 套瓷白 `.rpk` 与 `.face`、双轮 16 秒实机传感器标定（实测 Vela 仅开放 3 轴加速度计 20Hz、静态基线 `~9.27 m/s²`、陀螺仪 `0` 样本、计步报 `code=203`）、原生通知亮屏并直达 `com.jason.focus`、原生图标精简至 6 个且后台开启全天压力；**已实机确认的硬件/生态卡点**：① 小米手环 11 标准版 (`M2616B1`) 无独立 GNSS 芯片；② Gadgetbridge 暂不支持小米 V2 私有 Connected GPS 坐标回推；③ Vela 第三方 `.rpk` 无系统级 90 分钟熄屏运动保活权限，且未开放陀螺仪回调与实时计步传感器；④ `TYPE_SPORTS = 1` 系统运动二进制解析器待补齐（详见 [DEV_LOG.md](DEV_LOG.md)） |
+| **自动化单测（80 passed）** | `miband-sync/tests/`（`pytest -q`）+ `android-bridge/` 跨语言协议测试 | SPPv2 帧拼包/断帧/CRC 重同步、跨语言 HKDF/AES-CCM/CTR 黄金向量、`SleepDetails v6`（含 `hdr_len==17`、纳秒遥测与 10 分钟级 HRV RMSSD）、`DailyDetails v4`（`is_worn` 修复与 4 态分类）、`TYPE_SPORTS` 解析、Health Connect `schemaVersion: 2` 导出与步数对齐、7 源全天行为时间轴分类器、`DeskCoach` 午睡/离家/离线静默、`SmartSpo2Scheduler` 粘滞自愈、主睡眠周期补剂/饮水同步、`compact_summary_for_rpk < 1,750 B` 硬预算、WatchFace V2 编译与 Lua 门禁 |
+| **实机验证（Mi Band 11 + Android 15 + NAS + PC）** | 物理小米手环 11 (`4.100.161`) + vivo X Fold5 (Android 15 / OriginOS 5) + 家庭 NAS | 手机 SPPv2 稳定直连并退役 Gadgetbridge；手机通知亮屏转发、无头 RPK/表盘无线 OTA（实刷 `band-health-rpk v0.5.13`）、Health Connect 全字段同步入 Google Fit、主睡眠切换自动归零补给/饮水、`GET_SPO2` 现场排障关闭粘滞 `mode=2`、双轮 16s 3 轴 20Hz 步态标定 |
 
 ---
 
-## 完整开发日志与续航优化报告
+## 延伸阅读
 
-想了解从 **BLE 鉴权失败切换 BT Classic SPP**、**逆向 `SleepDetails v6` / `DailyDetails v4`**、**将日常耗电从 `1.04%/h` 压到 `~0.12%/h`**，到 **两轮 16 秒真机 3 轴 20Hz 步态标定与隐身全天 HRV 压力感知** 的全部细节，请阅读：
-
-- **[DEV_LOG.md](DEV_LOG.md)** — 从零接管至 `v1.5.5` 全 15 阶段迭代、双轮真机传感器标定与 32 个硬核踩坑全景复盘
-- **[docs/BATTERY_OPTIMIZATION_REPORT.md](docs/BATTERY_OPTIMIZATION_REPORT.md)** — 12.5h 实机电量时间线、事件账单、两轮省电优化明细与净周期验收计划
+- **[DEV_LOG.md](DEV_LOG.md)** — 从零接管至 `v2.0.0` 全 17 阶段开发日志、50 个硬核踩坑全景复盘、当前卡点与改进方案
+- **[docs/ANDROID_BRIDGE_SPEC.md](docs/ANDROID_BRIDGE_SPEC.md)** — Stage 2A & 2B 手机无头桥协议、Health Connect `schemaVersion: 2` 与 OriginOS 5 保活规范
+- **[docs/BATTERY_OPTIMIZATION_REPORT.md](docs/BATTERY_OPTIMIZATION_REPORT.md)** — 多轮实机续航审计、血氧 `mode=2` 粘滞异常耗电排障与省电优化报告
+- **[docs/FOOTBALL_POD_HARDWARE_SPEC.md](docs/FOOTBALL_POD_HARDWARE_SPEC.md)** — Phase 3 便携 10Hz GNSS + 脚部 IMU 足球硬件规格书
 
 ---
 
 ## 安全与使用须知
 
-1. **AuthKey 凭证变更与恢复说明**：在手环端执行「恢复出厂设置」或重装官方「小米运动健康」执行「解除绑定」**并不会永久锁死设备**，实际影响只是令当前本地保存的 32 位 AuthKey 失效、NAS 暂时断连。技术上完全可恢复——只需再次用官方 App 重新配对并走一遍新 AuthKey 提取流程、更新本地 `authkey.txt`（恢复出厂时再重推一遍自定义 `.rpk` 与 `.face`）即可重新运行；日常尽量避开这两项操作，主要是为了省去反复接触官方 App 和重复提取凭证的流程麻烦。
-2. **协议致谢**：蓝牙加密握手、Protobuf 字段号与活动数据分片机制参考了开源项目 [Gadgetbridge](https://codeberg.org/Freeyourgadget/Gadgetbridge) 及社区 WatchFace V2 格式研究，本项目所有代码均为纯 Python / Vela JS 独立实现，仅用于个人设备数据自主管理与学习研究。
+1. **AuthKey 凭证变更与恢复说明**：在手环端执行「恢复出厂设置」或重装官方「小米运动健康」执行「解除绑定」**并不会永久锁死设备**，只会令当前本地保存的 16 字节 AuthKey 失效。重新用官方 App 配对提取新 AuthKey 并更新配置（恢复出厂时再重刷自定义 `.rpk` 与 `.face`）即可完整恢复。
+2. **隐私与脱敏声明**：本公开仓库中的所有 MAC 地址、局域网 IP、用户标识、设备 ID 与示例健康数据均已脱敏替换为占位符，真实凭证仅通过本地 `.env` / 受限权限密钥文件注入。
+3. **协议致谢**：蓝牙加密握手、Protobuf 字段号与活动数据分片机制参考了开源项目 [Gadgetbridge](https://codeberg.org/Freeyourgadget/Gadgetbridge) 及社区 WatchFace V2 格式研究；本项目代码为纯 Python / Kotlin / Vela JS 独立实现，仅用于个人设备数据自主管理与学习研究。
 
 ---
 
