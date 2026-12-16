@@ -25,6 +25,9 @@ from .daemon import (
 from .desk_coach import DeskCoach, FocusSessionStore, load_pc_presence
 from .football_web import run_football_web
 from .gb_importer import import_gadgetbridge_file
+from .intervention_agent import run_proactive_health_cycle
+from .mcp_server import MiBandMcpServer
+from .memory_bridge import sync_days_to_mrmem, sync_days_to_statebar
 from .miwear_ble import load_auth_key, redact_auth_key
 from .raw_store import HealthRawStore
 from .server import IngestPipeline, run_server
@@ -75,7 +78,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ble = sub.add_parser("ble-probe", help="Phase 2: safe read-only BLE scan & GATT inspector on NAS hci0")
     p_ble.add_argument("--adapter", default="", help="BlueZ adapter (default from MIBAND_BLE_ADAPTER / hci0)")
     p_ble.add_argument("--mac", default="", help="Exact MAC address")
-    p_ble.add_argument("--mac-suffix", default="", help="Optional MAC suffix filter (e.g. AA:BB)")
+    p_ble.add_argument("--mac-suffix", default="", help="MAC suffix filter (default: EE:FF)")
     p_ble.add_argument("--timeout", type=float, default=12.0, help="Scan timeout seconds")
     p_ble.add_argument("--inspect-gatt", action="store_true", help="Connect read-only and list GATT characteristics")
 
@@ -193,6 +196,19 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("backfill-raw", help="Re-parse all archived raw_bin/*.bin files into health_raw.db (upgrades v4 g2/g6 fields)")
     sub.add_parser("desk-status", help="Show current 4-state wrist classifier, PC presence, and Desk Coach state")
+    sub.add_parser("mcp-serve", help="Run zero-dep Model Context Protocol (MCP JSON-RPC 2.0) server over stdio")
+
+    p_smem = sub.add_parser("sync-memory", help="Idempotently sync daily wearable digests to MR-Mem TrueSpan v4.1.1 & Statebar")
+    p_smem.add_argument("--target", choices=["mrmem", "statebar", "all"], default="all", help="Target service")
+    p_smem.add_argument("--since", default=None, help="Only consider dates >= YYYY-MM-DD")
+    p_smem.add_argument("--force", action="store_true", help="Re-send even if payload hash unchanged")
+    p_smem.add_argument("--dry-run", action="store_true", help="Preview episodes without HTTP POST")
+
+    p_agent = sub.add_parser("run-health-agent", help="Run proactive health intervention closed-loop (EWMA -> MR-Mem -> Guardrail -> Band)")
+    p_agent.add_argument("--date", default="", help="Optional YYYY-MM-DD anchor date")
+    p_agent.add_argument("--live", action="store_true", help="Live mode: enqueue wrist outbox alert & write back to MR-Mem (default: dry-run)")
+    p_agent.add_argument("--write-memory", action="store_true", help="Write episodic trace to MR-Mem/Statebar even in dry-run")
+    p_agent.add_argument("--force", action="store_true", help="Bypass cooldown/daily-budget guardrails for explicit operator runs")
 
     args = parser.parse_args(argv)
     config = Config.from_env(Path(args.data_dir) if args.data_dir else None)
@@ -945,6 +961,43 @@ def main(argv: list[str] | None = None) -> int:
                 indent=2,
             )
         )
+        return 0
+
+    if args.cmd == "mcp-serve":
+        # Keep stdout strictly reserved for JSON-RPC frames
+        logging.getLogger().handlers.clear()
+        logging.basicConfig(
+            stream=sys.stderr,
+            level=logging.WARNING,
+            format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+        )
+        MiBandMcpServer(store, config).serve_stdio()
+        return 0
+
+    if args.cmd == "sync-memory":
+        out: dict[str, object] = {"ok": True, "target": args.target, "dryRun": bool(args.dry_run)}
+        failed = 0
+        if args.target in ("mrmem", "all"):
+            mm_res = sync_days_to_mrmem(store, config, since=args.since, force=args.force, dry_run=args.dry_run)
+            out["mrmem"] = asdict(mm_res)
+            failed += mm_res.pushed_failed
+        if args.target in ("statebar", "all"):
+            sb_res = sync_days_to_statebar(store, config, since=args.since, force=args.force, dry_run=args.dry_run)
+            out["statebar"] = asdict(sb_res)
+            failed += sb_res.pushed_failed
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0 if failed == 0 else 1
+
+    if args.cmd == "run-health-agent":
+        res = run_proactive_health_cycle(
+            store,
+            config,
+            as_of_date=args.date.strip() or None,
+            dry_run=not bool(args.live),
+            write_memory=bool(args.write_memory),
+            force=bool(args.force),
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
 
     return 2

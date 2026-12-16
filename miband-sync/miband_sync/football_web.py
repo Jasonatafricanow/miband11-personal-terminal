@@ -13,6 +13,17 @@ from .config import Config
 from .desk_coach import DeskCoach, load_pc_presence, save_pc_presence
 from .football_bridge import build_football_dashboard_data, get_football_store
 from .football_store import analyze_gpx_bytes, build_quick_match_from_band_hr, generate_demo_gpx_bytes
+from .intervention_agent import (
+    detect_physiological_anomalies,
+    load_intervention_ledger,
+    run_proactive_health_cycle,
+)
+from .memory_bridge import (
+    MrMemClient,
+    StatebarClient,
+    sync_days_to_mrmem,
+    sync_days_to_statebar,
+)
 from .mobile_bridge import (
     append_mobile_timeline_events,
     build_day_activity_timeline,
@@ -1147,6 +1158,23 @@ def make_football_handler(config: Config, store: HealthRawStore):
                     },
                 )
                 return
+            if path == "/api/agent/status":
+                if not self._check_mobile_auth():
+                    self._send_json(401, {"ok": False, "error": "unauthorized"})
+                    return
+                day_str = (qs.get("date") or [""])[0].strip() or None
+                det = detect_physiological_anomalies(store, config, as_of_date=day_str)
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "detection": det,
+                        "mrmem": MrMemClient.from_config(config, timeout=3.0).health(),
+                        "statebar": StatebarClient.from_config(config, timeout=3.0).health(),
+                        "recentInterventions": load_intervention_ledger(config.data_dir, limit=10),
+                    },
+                )
+                return
             if path == "/api/mobile/health/export":
                 if not self._check_mobile_auth():
                     self._send_json(401, {"ok": False, "error": "unauthorized"})
@@ -1307,6 +1335,39 @@ def make_football_handler(config: Config, store: HealthRawStore):
                         return
                     evs = body.get("events") if isinstance(body.get("events"), list) else [body]
                     self._send_json(200, append_mobile_timeline_events(config, evs))
+                    return
+
+                if path == "/api/agent/evaluate":
+                    if not self._check_mobile_auth():
+                        self._send_json(401, {"ok": False, "error": "unauthorized"})
+                        return
+                    res = run_proactive_health_cycle(
+                        store,
+                        config,
+                        as_of_date=str(body.get("date") or "").strip() or None,
+                        dry_run=bool(body.get("dryRun", True)),
+                        write_memory=bool(body.get("writeMemory", False)),
+                        force=bool(body.get("force", False)),
+                    )
+                    self._send_json(200, res)
+                    return
+
+                if path == "/api/agent/sync-memory":
+                    if not self._check_mobile_auth():
+                        self._send_json(401, {"ok": False, "error": "unauthorized"})
+                        return
+                    from dataclasses import asdict as _asdict
+
+                    target = str(body.get("target") or "all").strip().lower()
+                    since = str(body.get("since") or "").strip() or None
+                    dry_run = bool(body.get("dryRun", False))
+                    force = bool(body.get("force", False))
+                    out: dict[str, Any] = {"ok": True, "target": target, "dryRun": dry_run}
+                    if target in ("mrmem", "all"):
+                        out["mrmem"] = _asdict(sync_days_to_mrmem(store, config, since=since, force=force, dry_run=dry_run))
+                    if target in ("statebar", "all"):
+                        out["statebar"] = _asdict(sync_days_to_statebar(store, config, since=since, force=force, dry_run=dry_run))
+                    self._send_json(200, out)
                     return
 
                 self._send_json(404, {"ok": False, "error": "not found"})

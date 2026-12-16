@@ -341,6 +341,24 @@
 
 ---
 
+## 阶段十八：v2.1.0 AI Agent 闭环落地（MCP Server + MR-Mem 长期记忆桥 + 纵深护栏主动健康干预，2026-12-16）
+
+补齐从「穿戴采集与看板前端」迈向「AI 系统架构闭环」的最后一段，将真实生理遥测通过标准 MCP 与长期记忆层连成可验证、可复现的自主干预闭环：
+
+1. **零依赖 MCP 服务端（`miband_sync/mcp_server.py` + `miband-sync mcp-serve`）**：
+   - 纯 Python stdlib 实现标准 JSON-RPC 2.0 (`protocolVersion: "2024-11-05"`) stdio 服务端，提供 7 个带读写注解与 JSON Schema 的工具（`miband.get_physiological_snapshot`、`miband.get_ewma_readiness`、`miband.detect_physiological_anomalies`、`miband.get_day_behavior_timeline`、`miband.sync_health_memory`、`miband.recall_health_memory`、`miband.run_proactive_intervention`）。
+2. **MR-Mem TrueSpan v4.1.1 & Statebar-MCP 幂等记忆桥（`miband_sync/memory_bridge.py`）**：
+   - 精确对齐 MR-Mem TrueSpan v4.1.1 (`/v1/memory/add`、`/v1/memory/search`，`source_kind="tool_log"`、`compile_profile="work"`、严格隔离在 `user_id=health:owner` / `scope=health:wearable`) 与 Statebar-MCP (`/v1/observe` 对象式 `source` 契约、`/v1/snapshot`、`/v1/state`)。
+   - 基于 SQLite `webhook_pushes` 与内容寻址 SHA-256 `request_id` 实现 100% 幂等同步与干预回执回写，避免重复写库或污染对话记忆。
+3. **28 天 EWMA 多信号检测 + 6 重纵深安全护栏主动干预引擎（`miband_sync/intervention_agent.py`）**：
+   - 实现 `hrv_drop`、`rhr_spike`、`sleep_debt`、`acute_stress_sedentary`、`spo2_dip`、`acute_load_mismatch` 6 类多信号异常检测（严格将目标日排除出个人基线防稀释）与可解释的 0–100 准备度拆解。
+   - 支持 OpenAI 兼容 JSON-Schema LLM 推理与离线确定性策略无损兜底；在推理之后执行 **睡眠/摘表、会议、离家驾车、冷却窗口、日预算上限与非诊断声明** 6 重硬护栏裁决（即便 LLM 请求腕端震动也会被强制降级），通过 `enqueue_mobile_outbox_command` 经手机 SPPv2 桥下发至手环并将完整轨迹回写 MR-Mem。
+4. **实机部署、一键复现演示与回归门禁**：
+   - 新增 NAS `:8788` `/api/agent/{status,evaluate,sync-memory}` 与 CLI `sync-memory` / `run-health-agent` / `mcp-serve`；在 NAS 实机基于真实体征库跑通 EWMA 检测、stdio MCP 握手、Statebar 实时召回与 MR-Mem `:8882` 探活（未配 Token 时按安全设计 fail-closed 降级）。
+   - 新增零凭证一键闭环演示脚本 `scripts/demo_agent_closed_loop.py` 与架构文档 `docs/AI_AGENT_CLOSED_LOOP.md`，全套 `pytest` 增至 **`86 passed`**。
+
+---
+
 ## 当前遗留卡点与后续改进路线
 
 ### 1. 已明确但待闭环的卡点
