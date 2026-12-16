@@ -366,7 +366,7 @@ def format_health_kv(summary: dict) -> str:
         f"last_sleep_ago={_clean_kv(s.get('lastSleepAgo') or '')}",
         f"extra_sleep_scope={_clean_kv(s.get('extraSleepsScope') or 'since_main')}",
         f"extra_sleep_count={len((s.get('extraSleeps') or [])[:5])}",
-        f"deep_pct={_v(s.get('deepPct'))}",
+        f"deep_pct={int(round(float(s['deepPct']))) if isinstance(s.get('deepPct'), (int, float)) else _v(s.get('deepPct'))}",
         f"rhr={_v(s.get('rhr'))}",
         f"stress={_v(s.get('stress'))}",
         f"stress_level={_clean_kv(s.get('stressLevel') or 'none')}",
@@ -1081,16 +1081,16 @@ local sleep_card = add_box(pane_body, {
     border_width = 1, border_color = 0xDDD6FE, border_opa = 220,
 })
 make_clickable(sleep_card, function() if MUI.open_sleep_more then MUI.open_sleep_more() end end)
-add_label(sleep_card, "主睡眠 ›", "#6D28D9", 17, { x = 14, y = 10 }, true)
-local b_weight = add_label(sleep_card, "--kg", "#64748B", 14, {
-    align = { type = lvgl.ALIGN.TOP_RIGHT, x_ofs = -14, y_ofs = 12 },
-}, true)
-local b_sleep_h = add_label(sleep_card, "待今晚同步", "#0F172A", 26, { x = 14, y = 38 }, true)
+add_label(sleep_card, "主睡眠 ›", "#6D28D9", 16, { x = 14, y = 10 }, true)
 MUI.b_sleep_ago = add_label(sleep_card, "", "#0284C7", 14, {
+    align = { type = lvgl.ALIGN.TOP_RIGHT, x_ofs = -12, y_ofs = 12 },
+}, true)
+local b_sleep_h = add_label(sleep_card, "待同步", "#0F172A", 22, { x = 14, y = 40 }, true)
+local b_weight = add_label(sleep_card, "--kg", "#64748B", 14, {
     align = { type = lvgl.ALIGN.TOP_RIGHT, x_ofs = -12, y_ofs = 46 },
 }, true)
-local b_sleep_sub = add_label(sleep_card, "深睡-- · 静息--", "#475569", 15, { x = 14, y = 76 }, false)
-MUI.b_sleep_hint = add_label(sleep_card, "点按查看额外小睡 ›", "#6D28D9", 14, { x = 14, y = 104 }, false)
+local b_sleep_sub = add_label(sleep_card, "深睡-- · 静息--", "#475569", 14, { x = 14, y = 76 }, false)
+MUI.b_sleep_hint = add_label(sleep_card, "点按查看额外小睡 ›", "#6D28D9", 13, { x = 14, y = 104 }, false)
 
 -- --- Health Tab 2 Sub-view: 上次主睡眠之间/之后的额外睡眠明细 (y=0..342 inside MUI.pane_sleep_more) ---
 do
@@ -1101,11 +1101,11 @@ do
         border_width = 1, border_color = 0xDDD6FE, border_opa = 220,
     })
     make_clickable(shdr, function() if MUI.close_sleep_more then MUI.close_sleep_more() end end)
-    MUI.s_hdr_title = add_label(shdr, "主睡眠 --h", "#6D28D9", 15, { x = 12, y = 8 }, true)
+    MUI.s_hdr_title = add_label(shdr, "主睡 --h", "#6D28D9", 15, { x = 12, y = 9 }, true)
     add_label(shdr, "‹ 返回", "#7C3AED", 14, {
-        align = { type = lvgl.ALIGN.TOP_RIGHT, x_ofs = -12, y_ofs = 9 },
+        align = { type = lvgl.ALIGN.TOP_RIGHT, x_ofs = -12, y_ofs = 10 },
     }, true)
-    MUI.s_hdr_sub = add_label(shdr, "距上次睡 --", "#0284C7", 14, { x = 12, y = 36, w = 168 }, true)
+    MUI.s_hdr_sub = add_label(shdr, "--:-- · 距--", "#0284C7", 13, { x = 12, y = 38 }, true)
 
     local semp = add_box(ps, {
         x = 10, y = 76, w = 192, h = 164, radius = 22,
@@ -1113,7 +1113,7 @@ do
         border_width = 1, border_color = 0xDDD6FE, border_opa = 210,
     })
     make_clickable(semp, function() if MUI.close_sleep_more then MUI.close_sleep_more() end end)
-    MUI.s_emp_title = add_label(semp, "主睡眠后暂无额外小睡", "#0F172A", 16, {
+    MUI.s_emp_title = add_label(semp, "暂无额外小睡", "#0F172A", 16, {
         align = { type = lvgl.ALIGN.TOP_MID, x_ofs = 0, y_ofs = 38 },
     }, true)
     MUI.s_emp_sub = add_label(semp, "如白天补觉或分段睡\n同步后会按时段列在这里", "#64748B", 14, {
@@ -1129,11 +1129,11 @@ do
             bg_color = 0xFFFFFF, bg_opa = 244,
             border_width = 1, border_color = 0xDDD6FE, border_opa = 210,
         })
-        local tag_l = add_label(card, "第1次小睡", "#6D28D9", 14, { x = 12, y = 9 }, true)
-        local dur_l = add_label(card, "2.5 小时", "#0F172A", 16, {
-            align = { type = lvgl.ALIGN.TOP_RIGHT, x_ofs = -12, y_ofs = 8 },
+        local tag_l = add_label(card, "第1次小睡", "#6D28D9", 14, { x = 12, y = 10 }, true)
+        local dur_l = add_label(card, "2.5h", "#0F172A", 16, {
+            align = { type = lvgl.ALIGN.TOP_RIGHT, x_ofs = -12, y_ofs = 9 },
         }, true)
-        local rng_l = add_label(card, "07:00 - 09:30", "#475569", 15, { x = 12, y = 36 }, false)
+        local rng_l = add_label(card, "07:00 - 09:30", "#475569", 15, { x = 12, y = 37 }, false)
         MUI.s_rows[i] = { card = card, tag = tag_l, dur = dur_l, rng = rng_l }
     end
 
@@ -2061,57 +2061,66 @@ local function render_health_detail()
         local es_list = MST.slist or {}
         local es_n = #es_list
         local sl_ago = MUI.fmt_sleep_ago_short()
+        local dp_n = tonumber(h_data.deep_pct or "")
+        local dp_s = dp_n and tostring(math.floor(dp_n + 0.5)) or (h_data.deep_pct or "--")
+        if #sl_ago > 0 then
+            MUI.b_sleep_ago:set({ text = "距睡" .. sl_ago })
+        else
+            MUI.b_sleep_ago:set({ text = "" })
+        end
+        if h_data.sleep_h and h_data.sleep_h ~= "--" then
+            b_sleep_h:set({ text = h_data.sleep_h .. " 小时" })
+        else
+            b_sleep_h:set({ text = "待同步" })
+        end
         if es_n > 0 then
-            b_weight:set({ text = "+" .. tostring(es_n) .. "次小睡", text_color = "#7C3AED" })
+            b_weight:set({ text = "+" .. tostring(es_n) .. "小睡", text_color = "#7C3AED" })
         else
             b_weight:set({
                 text = (h_data.weight_kg and h_data.weight_kg ~= "--") and (h_data.weight_kg .. "kg") or "",
                 text_color = "#64748B",
             })
         end
-        if h_data.sleep_h and h_data.sleep_h ~= "--" then
-            b_sleep_h:set({ text = h_data.sleep_h .. " 小时" })
-        else
-            b_sleep_h:set({ text = "待今晚同步" })
-        end
-        if #sl_ago > 0 then
-            MUI.b_sleep_ago:set({ text = "距睡" .. sl_ago })
-        else
-            MUI.b_sleep_ago:set({ text = "" })
-        end
-        local sv_b = tonumber(h_data.stress or "")
-        local st_s = (sv_b and sv_b > 0) and (" · 压" .. tostring(sv_b)) or ""
         b_sleep_sub:set({
-            text = "深睡" .. (h_data.deep_pct or "--") .. "% · 静息" .. (h_data.rhr or "--") .. st_s,
+            text = "深睡" .. dp_s .. "% · 静息" .. (h_data.rhr or "--"),
         })
         local rng_s = ""
         if h_data.sleep_start and #h_data.sleep_start > 0 and h_data.sleep_wake and #h_data.sleep_wake > 0 then
             rng_s = h_data.sleep_start .. "-" .. h_data.sleep_wake
         end
         if es_n > 0 then
-            local scope_tag = (h_data.extra_sleep_scope == "between_mains") and "上轮间" or "主睡后"
-            MUI.b_sleep_hint:set({ text = scope_tag .. tostring(es_n) .. "次睡眠 · 点按看 ›" })
+            if #rng_s > 0 then
+                MUI.b_sleep_hint:set({ text = rng_s .. " · +" .. tostring(es_n) .. "次 ›" })
+            else
+                MUI.b_sleep_hint:set({ text = "额外" .. tostring(es_n) .. "次小睡 · 点看 ›" })
+            end
         elseif #rng_s > 0 then
-            MUI.b_sleep_hint:set({ text = rng_s .. " · 点按详情 ›" })
+            MUI.b_sleep_hint:set({ text = rng_s .. " · 详情 ›" })
         else
-            MUI.b_sleep_hint:set({ text = "点按查看额外睡眠 ›" })
+            MUI.b_sleep_hint:set({ text = "点按查看睡眠详情 ›" })
         end
 
         if health_tab == 2 and MST.sview == 1 then
             local sh_txt = (h_data.sleep_h and h_data.sleep_h ~= "--") and (h_data.sleep_h .. "h") or "--h"
-            local hdr_t = (#rng_s > 0) and ("主睡 " .. sh_txt .. " (" .. rng_s .. ")") or ("主睡眠 " .. sh_txt)
-            MUI.s_hdr_title:set({ text = hdr_t })
-            local scope_lbl = (h_data.extra_sleep_scope == "between_mains") and "上轮主睡间" or "主睡后"
-            local sub_t = (#sl_ago > 0) and ("距上次睡 " .. sl_ago .. " · " .. scope_lbl .. tostring(es_n) .. "次")
-                or (scope_lbl .. "额外 " .. tostring(es_n) .. " 次")
+            MUI.s_hdr_title:set({ text = "主睡 " .. sh_txt })
+            local sub_t = ""
+            if #rng_s > 0 and #sl_ago > 0 then
+                sub_t = rng_s .. " · 距" .. sl_ago
+            elseif #sl_ago > 0 then
+                sub_t = "距上次睡 " .. sl_ago
+            elseif #rng_s > 0 then
+                sub_t = rng_s
+            else
+                sub_t = "额外 " .. tostring(es_n) .. " 次"
+            end
             MUI.s_hdr_sub:set({ text = sub_t })
 
             local has_es = (es_n > 0)
             set_hidden(MUI.s_empty, has_es)
             if not has_es then
-                local wt_s = (h_data.weight_kg and h_data.weight_kg ~= "--") and (" · 体重" .. h_data.weight_kg .. "kg") or ""
-                MUI.s_emp_title:set({ text = "暂无额外小睡记录" })
-                MUI.s_emp_sub:set({ text = "主睡眠 " .. ((#rng_s > 0) and rng_s or "--") .. "\n深睡" .. (h_data.deep_pct or "--") .. "% · 静息" .. (h_data.rhr or "--") .. wt_s })
+                local wt_s = (h_data.weight_kg and h_data.weight_kg ~= "--") and (" · " .. h_data.weight_kg .. "kg") or ""
+                MUI.s_emp_title:set({ text = "暂无额外小睡" })
+                MUI.s_emp_sub:set({ text = "主睡 " .. ((#rng_s > 0) and rng_s or "--") .. "\n深睡" .. dp_s .. "% · 静息" .. (h_data.rhr or "--") .. wt_s })
             end
             local max_spg = math.max(1, math.ceil(es_n / 3))
             if MST.spage > max_spg then MST.spage = 1 end
@@ -2123,14 +2132,14 @@ local function render_health_detail()
                 if it then
                     set_hidden(r.card, false)
                     local idx_g = base_s + i
-                    local d_tag = (it.d and #it.d > 0) and (it.d .. " 第" .. tostring(idx_g) .. "次") or ("第" .. tostring(idx_g) .. "次小睡")
+                    local d_tag = (it.d and #it.d > 0) and ("第" .. tostring(idx_g) .. "次 · " .. it.d) or ("第" .. tostring(idx_g) .. "次小睡")
                     r.tag:set({ text = d_tag })
                     if it.m >= 60 then
-                        r.dur:set({ text = string.format("%.1f 小时", it.m / 60.0) })
+                        r.dur:set({ text = string.format("%.1fh", it.m / 60.0) })
                     else
-                        r.dur:set({ text = tostring(it.m) .. " 分钟" })
+                        r.dur:set({ text = tostring(it.m) .. "分" })
                     end
-                    r.rng:set({ text = it.s .. " - " .. it.e .. " (" .. tostring(it.m) .. "分)" })
+                    r.rng:set({ text = it.s .. " - " .. it.e })
                 else
                     set_hidden(r.card, true)
                 end
@@ -2523,9 +2532,9 @@ function MUI.draw_home_apex(force)
         elseif sv and sv > 0 and (slv == "warn" or sv >= 60) then
             txt, col = "压" .. tostring(sv) .. " · 建议小休", "#D97706"
         elseif #sl_ago > 0 and #sh_v > 0 then
-            txt, col = "睡" .. sh_v .. " · 距睡" .. sl_ago, "#475569"
+            txt, col = "睡" .. sh_v .. " · 距" .. sl_ago, "#475569"
         elseif #sl_ago > 0 then
-            txt, col = "距上次睡 " .. sl_ago, "#475569"
+            txt, col = "距睡 " .. sl_ago, "#475569"
         elseif sv and sv > 0 then
             txt, col = "压" .. tostring(sv) .. " · " .. upd, "#64748B"
         else
