@@ -204,20 +204,28 @@ class DeskCoach:
         band_state: dict[str, Any] | None = None,
         now_ts: float | None = None,
     ) -> int:
-        """Return effective continuous seated minutes aligned with DeskCoach's own timer & lastBreakTs."""
+        """Return effective continuous seated minutes aligned with DeskCoach's timer, breaks & sleep."""
         self._reload_state()
         cur = float(time.time() if now_ts is None else now_ts)
+        if band_state and (
+            str(band_state.get("state") or "") in ("SLEEP", "SUSPECTED_SLEEP", "OFF_WRIST", "ACTIVE")
+            or bool(band_state.get("sleep_signal"))
+        ):
+            return 0
         last_break = float(self._state.get("lastBreakTs") or 0.0)
+        last_sleep = float(self._state.get("lastSleepTs") or 0.0)
+        band_sleep_end = float((band_state or {}).get("last_sleep_end_ts") or 0.0)
+        floor_ts = max(last_break, last_sleep, band_sleep_end)
         start_ts = self._state.get("sedentaryStartTs")
         if start_ts is not None:
-            eff_start = max(float(start_ts), last_break) if last_break > 0 else float(start_ts)
+            eff_start = max(float(start_ts), floor_ts) if floor_ts > 0 else float(start_ts)
             return max(0, int(round((cur - eff_start) / 60.0)))
         if band_state and str(band_state.get("state") or "") == "AWAKE_SEDENTARY":
             band_sed = int(band_state.get("sedentary_minutes") or 0)
             if band_sed > 0:
-                if last_break > 0:
-                    since_break = max(0.0, (cur - last_break) / 60.0)
-                    return int(round(min(float(band_sed), since_break)))
+                if floor_ts > 0:
+                    since_floor = max(0.0, (cur - floor_ts) / 60.0)
+                    return int(round(min(float(band_sed), since_floor)))
                 return band_sed
         return 0
 
@@ -250,30 +258,64 @@ class DeskCoach:
         pc_working = bool(pc and not pc.get("locked") and pc_idle_sec < 300)
         pc_away = bool(pc and (pc.get("locked") or pc_idle_sec >= 240))
 
-        # 1. Hard stop on sleep, off-wrist, or active walking
-        if bstate in ("SLEEP", "OFF_WRIST", "ACTIVE"):
-            if self._state.get("sedentaryStartTs") is not None or int(self._state.get("consecutiveAlerts") or 0) > 0:
+        # 1. Hard stop on sleep, suspected sleep, off-wrist, or active walking
+        is_sleep_state = bstate in ("SLEEP", "SUSPECTED_SLEEP") or bool(band_state.get("sleep_signal"))
+        if is_sleep_state or bstate in ("OFF_WRIST", "ACTIVE"):
+            dirty = (
+                self._state.get("sedentaryStartTs") is not None
+                or int(self._state.get("consecutiveAlerts") or 0) > 0
+            )
+            if is_sleep_state and not pc_working:
+                self._state["lastSleepTs"] = round(cur, 1)
+                dirty = True
+            if dirty:
                 self._state["sedentaryStartTs"] = None
                 self._state["consecutiveAlerts"] = 0
                 self._save_state()
             return None
 
         # 1b. Sleep/Rest Silence Guard: if PC is NOT actively used, never alert when the wrist
-        # shows sleep-kind ticks (>=10%) or near-zero micro-motion (<8%) — prevents buzzing during
-        # light/REM sleep or naps even if HR temporarily blips above resting threshold!
+        # shows sleep-kind ticks (>=10%), near-zero micro-motion (<8%), or quiet low-HR resting —
+        # prevents buzzing during light/REM sleep or naps even if HR temporarily blips above threshold!
         slp_ratio = band_state.get("sleep_kind_ratio")
         mot_ratio = band_state.get("motion_ratio")
+        hr_mean = band_state.get("hr_mean")
+        rhr_ref = band_state.get("rhr_ref")
+        steps_val = band_state.get("steps")
+        kcal_val = band_state.get("kcal")
         if not pc_working:
+            quiet_low_hr = (
+                (steps_val is None or int(steps_val) == 0)
+                and (kcal_val is None or int(kcal_val) <= 2)
+                and hr_mean is not None
+                and float(hr_mean) > 0
+                and float(hr_mean) <= float(rhr_ref if rhr_ref is not None else 68)
+            )
             likely_sleeping_or_resting = (
                 (slp_ratio is not None and float(slp_ratio) >= 0.10)
                 or (mot_ratio is not None and float(mot_ratio) < 0.08)
+                or quiet_low_hr
             )
             if likely_sleeping_or_resting:
                 if self._state.get("sedentaryStartTs") is not None or int(self._state.get("consecutiveAlerts") or 0) > 0:
                     self._state["sedentaryStartTs"] = None
                     self._state["consecutiveAlerts"] = 0
-                    self._save_state()
+                self._state["lastSleepTs"] = round(cur, 1)
+                self._save_state()
                 return None
+
+        # 1c. Extended PC away/locked guard: when PC heartbeat is online and explicitly reports
+        # locked or >=10 min idle, the user has left the desk (may be lying down / falling asleep),
+        # so DeskCoach must NOT fire desk-sitting alerts!
+        if pc is not None and (pc.get("locked") or pc_idle_sec >= 600):
+            if (pc.get("locked") or pc_idle_sec >= 900) and (
+                self._state.get("sedentaryStartTs") is not None
+                or int(self._state.get("consecutiveAlerts") or 0) > 0
+            ):
+                self._state["sedentaryStartTs"] = None
+                self._state["consecutiveAlerts"] = 0
+                self._save_state()
+            return None
 
         # 2. Must have awake-sedentary proof from either wrist or active PC
         band_awake_sed = bstate == "AWAKE_SEDENTARY"
@@ -286,30 +328,33 @@ class DeskCoach:
                 self._save_state()
             return None
 
-        # 3. Anchor or maintain continuous seated timer (NEVER back-date earlier than lastBreakTs!)
+        # 3. Anchor or maintain continuous seated timer (NEVER back-date earlier than lastBreakTs or lastSleepTs!)
         last_break_ts = float(self._state.get("lastBreakTs") or 0.0)
+        last_sleep_ts = float(self._state.get("lastSleepTs") or 0.0)
+        band_sleep_end_ts = float(band_state.get("last_sleep_end_ts") or 0.0)
+        floor_ts = max(last_break_ts, last_sleep_ts, band_sleep_end_ts)
         band_sed_min = int(band_state.get("sedentary_minutes") or 0)
         start_ts = self._state.get("sedentaryStartTs")
         if start_ts is None:
             seed_back = min(band_sed_min, self.sedentary_min) if band_awake_sed else 0
             cand = cur - seed_back * 60.0
-            if last_break_ts > 0 and cand < last_break_ts:
-                cand = last_break_ts
+            if floor_ts > 0 and cand < floor_ts:
+                cand = floor_ts
             start_ts = cand
             self._state["sedentaryStartTs"] = round(start_ts, 1)
             self._save_state()
         else:
             start_ts = float(start_ts)
             dirty = False
-            if last_break_ts > 0 and start_ts < last_break_ts:
-                start_ts = last_break_ts
+            if floor_ts > 0 and start_ts < floor_ts:
+                start_ts = floor_ts
                 self._state["sedentaryStartTs"] = round(start_ts, 1)
                 dirty = True
-            # If band history shows even longer unbroken seated streak, keep earlier anchor (bounded by lastBreakTs)
+            # If band history shows even longer unbroken seated streak, keep earlier anchor (bounded by floor_ts)
             if band_awake_sed and band_sed_min > 0:
                 hist_start = cur - band_sed_min * 60.0
-                if last_break_ts > 0 and hist_start < last_break_ts:
-                    hist_start = last_break_ts
+                if floor_ts > 0 and hist_start < floor_ts:
+                    hist_start = floor_ts
                 if hist_start < start_ts:
                     start_ts = hist_start
                     self._state["sedentaryStartTs"] = round(start_ts, 1)

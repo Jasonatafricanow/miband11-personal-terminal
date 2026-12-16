@@ -521,3 +521,157 @@ def test_desk_coach_stays_silent_during_light_rem_sleep_with_kind1_and_hr70(tmp_
         )
         is None
     )
+
+
+def test_low_rhr_sleep_hysteresis_and_pc_away_suppress_desk_coach(tmp_path: Path) -> None:
+    """Regression for 2026-12-16 (rhr=58): brief toss/turn or low-RHR sleep must stay SLEEP,
+    extended PC idle/locked must never fire desk alerts right after falling asleep, and waking up
+    must never back-date seated minutes across the sleep window."""
+    store = HealthRawStore(tmp_path / "health_raw.db")
+    base_ms = 1_797_391_800_000  # 2026-12-16 11:30 CST
+    store.upsert_daily_summaries(
+        [
+            DailySummaryRow(
+                "dev1", "2026-12-16", base_ms, 1998, 58, 81, 57, 154, 96, 95, 98, 31, 5, 44, 269, 263, 10, None, 20, "nas_ble"
+            )
+        ]
+    )
+
+    # 1. 60 min of real sleep with rhr=58, HR=61..67, alternating kind=7/1 -> MUST classify as SLEEP
+    rows = []
+    for i in range(60):
+        kind = 7 if (i % 4 != 0) else 1
+        hr = 61 + (i % 7)
+        rows.append(
+            ActivityMinuteRow("dev1", base_ms + i * 60_000, "2026-12-16", 0, hr, None, None, 0, 0, None, 0, kind, "nas_ble", is_worn=1)
+        )
+    # 2. Brief 25-min light-sleep / toss-and-turn segment (kind=1, steps=0, kcal=2, hr=64, 2 ticks of ri=1)
+    for i in range(60, 85):
+        ri = 1 if i in (65, 78) else 0
+        kcal = 1 if i in (65, 78) else 0
+        rows.append(
+            ActivityMinuteRow("dev1", base_ms + i * 60_000, "2026-12-16", 0, 64, None, None, 0, kcal, None, ri, 1, "nas_ble", is_worn=1)
+        )
+    store.upsert_activity_minutes(rows)
+
+    st_toss = store.classify_band_activity_state("dev1", now_ms=base_ms + 85 * 60_000)
+    assert st_toss["state"] == "SLEEP"
+    assert st_toss["sleep_signal"] is True
+    assert store.is_band_recently_idle("dev1", now_ms=base_ms + 85 * 60_000) is True
+
+    # 3. Genuine wake-up at +85..+115 min: HR rises to 80, active wrist motion & kcal -> exits SLEEP
+    wake_rows = [
+        ActivityMinuteRow(
+            "dev1", base_ms + i * 60_000, "2026-12-16", 0, 81, None, None, 0, 1 if i % 3 == 0 else 0, None, 1 if i % 3 == 0 else 0, 1, "nas_ble", is_worn=1
+        )
+        for i in range(85, 115)
+    ]
+    store.upsert_activity_minutes(wake_rows)
+    st_awake = store.classify_band_activity_state("dev1", now_ms=base_ms + 115 * 60_000)
+    assert st_awake["state"] == "AWAKE_SEDENTARY"
+
+    # 4. Extended PC idle (>=10m) right after falling asleep (sliding window still shows AWAKE_SEDENTARY) -> silent & resets at >=15m
+    coach = DeskCoach(tmp_path, sedentary_min=55, flow_max_min=70, cooldown_min=45)
+    t_fall = (base_ms + 5 * 60_000) / 1000.0
+    assert (
+        coach.evaluate(
+            {"state": "AWAKE_SEDENTARY", "sedentary_minutes": 60, "sleep_kind_ratio": 0.03, "motion_ratio": 0.22, "hr_mean": 73.5},
+            now_ts=t_fall,
+            pc_presence={"active": False, "locked": False, "idleSec": 3100},
+            local_day="2026-12-16",
+        )
+        is None
+    )
+    assert coach.snapshot()["sedentaryStartTs"] is None
+
+    # 5. After SLEEP is seen, waking up must NOT inherit 180m fake sedentary time from pre-wake history
+    t_slp = (base_ms + 85 * 60_000) / 1000.0
+    assert coach.evaluate(st_toss, now_ts=t_slp, pc_presence={"active": False, "locked": False, "idleSec": 9000}, local_day="2026-12-16") is None
+    assert coach.snapshot().get("lastSleepTs") == round(t_slp, 1)
+
+    t_just_woke = t_slp + 10 * 60
+    assert (
+        coach.evaluate(
+            {"state": "AWAKE_SEDENTARY", "sedentary_minutes": 180, "sleep_kind_ratio": 0.0, "motion_ratio": 0.25, "hr_mean": 80.0},
+            now_ts=t_just_woke,
+            pc_presence={"active": True, "locked": False, "idleSec": 5},
+            local_day="2026-12-16",
+        )
+        is None
+    )
+    assert coach.current_seated_minutes(now_ts=t_just_woke) == 10
+
+
+def test_calibrate_sleep_session_persists_and_blocks_auto_sync_overwrite(tmp_path: Path) -> None:
+    """Calibrating a truncated sleep session (e.g. 11:30..16:26 -> 11:30..17:08) must preserve HRV
+    and prevent subsequent automatic BLE syncs from reverting the calibrated record."""
+    from miband_sync.raw_store import SleepSessionRow
+
+    store = HealthRawStore(tmp_path / "health_raw.db")
+    st_ms = 1_797_391_800_000   # 2026-12-16 11:30:00+08
+    trunc_ms = 1_797_409_560_000  # 2026-12-16 16:26:00+08
+    real_ms = 1_797_412_080_000   # 2026-12-16 17:08:00+08
+
+    store.upsert_sleep_sessions(
+        [
+            SleepSessionRow(
+                device_id="dev1",
+                start_ts_ms=st_ms,
+                wakeup_ts_ms=trunc_ms,
+                into_bed_ts_ms=st_ms - 60_000,
+                wake_date="2026-12-16",
+                is_awake=1,
+                total_min=296,
+                deep_min=3,
+                light_min=148,
+                rem_min=32,
+                awake_min=113,
+                source="nas_ble",
+                hrv_avg=55,
+                hrv_min=21,
+                hrv_max=81,
+            )
+        ]
+    )
+
+    cal = store.calibrate_sleep_session(
+        "dev1",
+        start_ts_ms=st_ms,
+        wakeup_ts_ms=real_ms,
+        wake_date="2026-12-16",
+        total_min=338,
+        clear_stages=True,
+    )
+    assert cal["wakeup_ts_ms"] == real_ms
+    assert cal["total_min"] == 338
+    assert cal["source"] == "manual_calibrated"
+    assert cal["hrv_avg"] == 55
+    assert cal["deep_min"] is None
+
+    # Subsequent automatic BLE sync re-sending truncated 16:26 session MUST NOT overwrite calibration!
+    store.upsert_sleep_sessions(
+        [
+            SleepSessionRow(
+                device_id="dev1",
+                start_ts_ms=st_ms,
+                wakeup_ts_ms=trunc_ms,
+                into_bed_ts_ms=st_ms - 60_000,
+                wake_date="2026-12-16",
+                is_awake=1,
+                total_min=296,
+                deep_min=3,
+                light_min=148,
+                rem_min=32,
+                awake_min=113,
+                source="nas_ble",
+                hrv_avg=55,
+                hrv_min=21,
+                hrv_max=81,
+            )
+        ]
+    )
+    rows = store.query_sleep_sessions(since="2026-12-16", device_id="dev1")
+    assert len(rows) == 1
+    assert rows[0]["wakeup_ts_ms"] == real_ms
+    assert rows[0]["total_min"] == 338
+    assert rows[0]["source"] == "manual_calibrated"

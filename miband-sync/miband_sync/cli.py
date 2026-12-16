@@ -595,6 +595,19 @@ def main(argv: list[str] | None = None) -> int:
                                     binfo = await asyncio.to_thread(
                                         store.classify_band_activity_state, config.device_id
                                     )
+                                    is_now_idle = (
+                                        binfo.get("state") in ("SLEEP", "OFF_WRIST")
+                                        or bool(binfo.get("sleep_signal"))
+                                    )
+                                    if is_now_idle != band_idle:
+                                        band_idle = is_now_idle
+                                        log.info(
+                                            "Band activity state -> %s (%s: queue_sweep %s, health_interval=%ds)",
+                                            binfo.get("state"),
+                                            "IDLE/SLEEP" if band_idle else "ACTIVE/AWAKE",
+                                            "paused" if band_idle else "active",
+                                            max(args.health_interval, 2700) if band_idle else args.health_interval,
+                                        )
                                     sinfo = await asyncio.to_thread(
                                         store.get_latest_stress, config.device_id
                                     )
@@ -606,7 +619,7 @@ def main(argv: list[str] | None = None) -> int:
                                         stress_info=sinfo,
                                         local_day=local_day,
                                     )
-                                    if alert is not None:
+                                    if alert is not None and not band_idle:
                                         FocusSessionStore(config.data_dir).set_pending_alert(
                                             tab="break",
                                             title=alert.title,

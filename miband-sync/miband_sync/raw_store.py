@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import statistics
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -336,10 +337,92 @@ class HealthRawStore:
             hrv_max        = COALESCE(excluded.hrv_max, sleep_sessions.hrv_max),
             source         = excluded.source,
             updated_at     = excluded.updated_at
+        WHERE sleep_sessions.source != 'manual_calibrated'
+           OR excluded.source = 'manual_calibrated'
         """
         with self._connect() as conn:
             conn.executemany(sql, batch)
         return len(batch)
+
+    def calibrate_sleep_session(
+        self,
+        device_id: str,
+        *,
+        start_ts_ms: int,
+        wakeup_ts_ms: int,
+        wake_date: str,
+        total_min: int | None = None,
+        clear_stages: bool = True,
+    ) -> dict[str, Any]:
+        """Calibrate a truncated sleep session and protect it from automatic overwrite.
+
+        Marks the row with `source = 'manual_calibrated'`, preserving existing HRV / into-bed
+        metadata while preventing subsequent BLE syncs or raw_bin reparses from reverting it.
+        """
+        st_ms = int(start_ts_ms)
+        wk_ms = int(wakeup_ts_ms)
+        if wk_ms <= st_ms:
+            raise ValueError("wakeup_ts_ms must be greater than start_ts_ms")
+        eff_total = int(total_min) if total_min is not None else max(1, int(round((wk_ms - st_ms) / 60_000.0)))
+        now = utc_now_iso()
+        with self._connect() as conn:
+            prev = conn.execute(
+                "SELECT * FROM sleep_sessions WHERE device_id = ? AND start_ts_ms = ?",
+                (device_id, st_ms),
+            ).fetchone()
+            into_bed = int(prev["into_bed_ts_ms"]) if (prev and prev["into_bed_ts_ms"] is not None) else st_ms
+            hrv_avg = prev["hrv_avg"] if prev else None
+            hrv_min = prev["hrv_min"] if prev else None
+            hrv_max = prev["hrv_max"] if prev else None
+            deep_min = None if clear_stages else (prev["deep_min"] if prev else None)
+            light_min = None if clear_stages else (prev["light_min"] if prev else None)
+            rem_min = None if clear_stages else (prev["rem_min"] if prev else None)
+            awake_min = None if clear_stages else (prev["awake_min"] if prev else None)
+            conn.execute(
+                """
+                INSERT INTO sleep_sessions (
+                    device_id, start_ts_ms, wakeup_ts_ms, into_bed_ts_ms, wake_date,
+                    is_awake, total_min, deep_min, light_min, rem_min, awake_min,
+                    hrv_avg, hrv_min, hrv_max, source, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, 'manual_calibrated', ?)
+                ON CONFLICT(device_id, start_ts_ms) DO UPDATE SET
+                    wakeup_ts_ms   = excluded.wakeup_ts_ms,
+                    into_bed_ts_ms = excluded.into_bed_ts_ms,
+                    wake_date      = excluded.wake_date,
+                    is_awake       = 1,
+                    total_min      = excluded.total_min,
+                    deep_min       = excluded.deep_min,
+                    light_min      = excluded.light_min,
+                    rem_min        = excluded.rem_min,
+                    awake_min      = excluded.awake_min,
+                    hrv_avg        = excluded.hrv_avg,
+                    hrv_min        = excluded.hrv_min,
+                    hrv_max        = excluded.hrv_max,
+                    source         = 'manual_calibrated',
+                    updated_at     = excluded.updated_at
+                """,
+                (
+                    device_id,
+                    st_ms,
+                    wk_ms,
+                    into_bed,
+                    wake_date,
+                    eff_total,
+                    deep_min,
+                    light_min,
+                    rem_min,
+                    awake_min,
+                    hrv_avg,
+                    hrv_min,
+                    hrv_max,
+                    now,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM sleep_sessions WHERE device_id = ? AND start_ts_ms = ?",
+                (device_id, st_ms),
+            ).fetchone()
+            return dict(row) if row else {}
 
     def upsert_sleep_stages(self, rows: Iterable[SleepStageRow]) -> int:
         now = utc_now_iso()
@@ -1019,17 +1102,47 @@ class HealthRawStore:
                 """,
                 (device_id, lookback_cutoff, cur_ms + 300_000),
             ).fetchall()
-            rhr_row = conn.execute(
+            rhr_rows = conn.execute(
                 """
                 SELECT hr_resting FROM daily_summaries
                 WHERE device_id = ? AND hr_resting IS NOT NULL AND hr_resting > 35
-                ORDER BY day_date DESC LIMIT 1
+                ORDER BY day_date DESC LIMIT 7
                 """,
                 (device_id,),
+            ).fetchall()
+            recent_sleep_row = conn.execute(
+                """
+                SELECT start_ts_ms, wakeup_ts_ms, total_min
+                FROM sleep_sessions
+                WHERE device_id = ?
+                  AND (is_awake = 0 OR COALESCE(total_min, 0) > 0)
+                  AND wakeup_ts_ms IS NOT NULL
+                  AND wakeup_ts_ms <= ?
+                  AND wakeup_ts_ms >= ?
+                ORDER BY wakeup_ts_ms DESC
+                LIMIT 1
+                """,
+                (device_id, cur_ms + 300_000, cur_ms - 12 * 3600_000),
+            ).fetchone()
+            covering_sleep_row = conn.execute(
+                """
+                SELECT start_ts_ms, wakeup_ts_ms
+                FROM sleep_sessions
+                WHERE device_id = ?
+                  AND start_ts_ms <= ?
+                  AND (wakeup_ts_ms IS NULL OR wakeup_ts_ms >= ?)
+                ORDER BY start_ts_ms DESC
+                LIMIT 1
+                """,
+                (device_id, cur_ms, cur_ms - 5 * 60_000),
             ).fetchone()
 
-        rhr = int(rhr_row["hr_resting"]) if rhr_row else 66
-        sleep_hr_thresh = min(max(rhr - 1, 60), 72)
+        rhr_vals = [int(r["hr_resting"]) for r in rhr_rows if r["hr_resting"] is not None]
+        rhr = int(round(statistics.median(rhr_vals))) if rhr_vals else 66
+        # Resting HR is the daily floor; real Band 11 light/REM sleep HR averages ~rhr+4..+12 bpm
+        # while awake desk sitting averages ~75..100 bpm.
+        sleep_hr_thresh = min(max(rhr + 6, 66), 72)
+        sleep_hr_cap = min(max(rhr + 12, 72), 76)
 
         def _classify_slice(grp: list[sqlite3.Row]) -> tuple[str, dict[str, Any]]:
             n = len(grp)
@@ -1065,24 +1178,24 @@ class HealthRawStore:
             if steps_sum >= 25 or (active_kind_ratio is not None and active_kind_ratio >= 0.2):
                 return "ACTIVE", metrics
 
-            # True Sleep signature (calibrated on Mi Band 11 v4 live sleep traces 2026-12-16):
+            # True Sleep signature (calibrated on Mi Band 11 v4 live sleep traces 2026-12-15/16):
             # During light/REM sleep Band 11 alternates raw_kind=7 (sleep/still) and raw_kind=1
-            # with slp_kind >= 0.20 (vs ~0.00 during awake desk work), steps=0, kcal<=3, and HR<=72
-            # (even when tossing/turning causes brief motion_ratio 0.10..0.18).
-            sleep_hr_cap = max(rhr + 12, 72)
+            # with slp_kind >= 0.15 (vs ~0.00 during awake desk work), steps=0, and HR <= sleep_hr_cap
+            # (even when tossing/turning causes brief motion_ratio 0.10..0.20).
             if (
                 steps_sum == 0
                 and kcal_sum <= 10
                 and sleep_kind_ratio is not None
-                and sleep_kind_ratio >= 0.20
+                and sleep_kind_ratio >= 0.15
+                and (motion_ratio is None or motion_ratio <= 0.20)
                 and (hr_mean == 0 or hr_mean <= sleep_hr_cap)
             ):
                 return "SLEEP", metrics
 
             still_no_burn = (
                 steps_sum == 0
-                and kcal_sum <= 1
-                and (motion_ratio is None or motion_ratio < 0.08)
+                and kcal_sum <= 2
+                and (motion_ratio is None or motion_ratio <= 0.10)
             )
             if still_no_burn and (hr_mean == 0 or hr_mean <= sleep_hr_thresh):
                 return "SLEEP", metrics
@@ -1093,7 +1206,7 @@ class HealthRawStore:
                 or (hr_mean > sleep_hr_thresh + 2)
             )
             if not strong_awake and kcal_sum <= 2 and (hr_mean == 0 or hr_mean <= sleep_hr_thresh):
-                if sleep_kind_ratio is None or sleep_kind_ratio >= 0.15 or hr_mean <= sleep_hr_thresh - 3:
+                if sleep_kind_ratio is None or sleep_kind_ratio >= 0.10 or hr_mean <= sleep_hr_thresh - 4:
                     return "SLEEP", metrics
             return "AWAKE_SEDENTARY", metrics
 
@@ -1112,26 +1225,91 @@ class HealthRawStore:
 
         state, metrics = _classify_slice(recent)
 
+        # Build 15-minute historical buckets once for both sleep-exit hysteresis and sedentary streak
+        buckets: dict[int, list[sqlite3.Row]] = {}
+        for r in rows:
+            b = int(r["ts_ms"]) // (15 * 60_000)
+            buckets.setdefault(b, []).append(r)
+
+        last_sleep_end_ms = int(recent_sleep_row["wakeup_ts_ms"]) if recent_sleep_row else None
+        sleep_hysteresis = False
+
+        # Sleep-exit hysteresis: avoid breaking an active sleep window on a single brief toss/turn
+        # or reminder blip when the last 90 minutes had clear sleep evidence and current biometrics
+        # still show no real wake-up (steps < 10, low burn, resting HR, low wrist motion).
+        if state == "AWAKE_SEDENTARY":
+            hist_cut_ms = latest_ts - 90 * 60_000
+            prior_sleep_evidence = covering_sleep_row is not None
+            if not prior_sleep_evidence and last_sleep_end_ms is not None and (cur_ms - last_sleep_end_ms) <= 30 * 60_000:
+                prior_sleep_evidence = True
+            if not prior_sleep_evidence:
+                recent_slp_ticks = 0
+                for b, grp in buckets.items():
+                    if (b + 1) * 15 * 60_000 < hist_cut_ms or len(grp) < 3:
+                        continue
+                    b_st, _ = _classify_slice(grp)
+                    if b_st == "SLEEP":
+                        prior_sleep_evidence = True
+                        break
+                    recent_slp_ticks += sum(1 for r in grp if r["raw_kind"] == 7)
+                if recent_slp_ticks >= 5:
+                    prior_sleep_evidence = True
+
+            if prior_sleep_evidence:
+                r_steps = int(metrics.get("steps") or 0)
+                r_kcal = int(metrics.get("kcal") or 0)
+                r_hr = float(metrics.get("hr_mean") or 0.0)
+                r_mot = metrics.get("motion_ratio")
+                still_not_awake = (
+                    r_steps < 10
+                    and r_kcal <= 6
+                    and (r_hr == 0.0 or r_hr <= sleep_hr_cap)
+                    and (r_mot is None or float(r_mot) < 0.22)
+                )
+                if still_not_awake:
+                    state = "SLEEP"
+                    sleep_hysteresis = True
+
         sedentary_minutes = 0
         if state == "AWAKE_SEDENTARY":
-            buckets: dict[int, list[sqlite3.Row]] = {}
-            for r in rows:
-                b = int(r["ts_ms"]) // (15 * 60_000)
-                buckets.setdefault(b, []).append(r)
             for b in sorted(buckets.keys(), reverse=True):
                 grp = buckets[b]
                 if len(grp) < 3:
                     continue
+                b_end_ms = int(grp[-1]["ts_ms"])
+                if last_sleep_end_ms is not None and b_end_ms <= last_sleep_end_ms:
+                    break
                 b_steps = sum(int(r["steps"] or 0) for r in grp)
                 b_state, _ = _classify_slice(grp)
                 if b_steps >= 20 or b_state in ("ACTIVE", "SLEEP", "OFF_WRIST"):
                     break
                 sedentary_minutes += max(len(grp), 15) if len(grp) >= 10 else len(grp)
 
+        sleep_signal = (
+            state == "SLEEP"
+            or sleep_hysteresis
+            or covering_sleep_row is not None
+            or (
+                int(metrics.get("steps") or 0) == 0
+                and int(metrics.get("kcal") or 0) <= 2
+                and (
+                    (metrics.get("sleep_kind_ratio") is not None and float(metrics["sleep_kind_ratio"]) >= 0.10)
+                    or (
+                        metrics.get("motion_ratio") is not None
+                        and float(metrics["motion_ratio"]) < 0.08
+                        and float(metrics.get("hr_mean") or 0.0) <= sleep_hr_cap
+                    )
+                )
+            )
+        )
+
         return {
             "state": state,
             "sedentary_minutes": sedentary_minutes,
             "latest_ts_ms": latest_ts,
+            "sleep_signal": sleep_signal,
+            "sleep_hysteresis": sleep_hysteresis,
+            "last_sleep_end_ts": round(last_sleep_end_ms / 1000.0, 1) if last_sleep_end_ms is not None else None,
             **metrics,
         }
 
