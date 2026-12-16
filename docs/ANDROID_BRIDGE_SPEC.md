@@ -24,22 +24,24 @@ MIBAND_TARGET = os.environ.get("HUB_MIBAND_TARGET", "127.0.0.1:8788")
 
 ## 二、NAS Mobile Bridge HTTP API 契约（Stage 2A 已部署上线）
 
-### 1. `GET /api/mobile/health/export`（Health Connect 增量同步 + 手机健康看板）
+### 1. `GET /api/mobile/health/export`（Health Connect 增量同步，`schemaVersion: 2`）
 Query 参数：
 - `since_ms`（默认 `0`）：上次同步的 `nextSinceMs` 游标（毫秒时间戳）
 - `sleep_since_ms`（可选）：上次睡眠游标 `nextSleepSinceMs`
+- `hrv_since_ms`（可选）：上次 HRV 游标 `nextHrvSinceMs`
 - `limit`（默认 `1440`，上限 `2880`）：单页分钟数上限
-- `include_diet`（默认 `1`）：是否附带生物日饮食/补剂/主睡眠摘要
+- `include_diet`（默认 `1`）：是否附带 7 天饮食明细、身体档案及生物日摘要
 
-响应结构：
+响应结构（`schemaVersion: 2`，100% 向后兼容 `v1`）：
 ```json
 {
   "ok": true,
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "deviceId": "miband11-xxxx",
   "serverTimeMs": 1797380000000,
   "nextSinceMs": 1797376080000,
   "nextSleepSinceMs": 1797334620000,
+  "nextHrvSinceMs": 1797298859000,
   "hasMore": false,
   "activityMinutes": [
     {
@@ -58,6 +60,16 @@ Query 参数：
       "isWorn": 1
     }
   ],
+  "heartRateBuckets": [
+    {
+      "recordId": "miband11:hr:1797375600000",
+      "bucketStartMs": 1797375600000,
+      "startTsMs": 1797375600000,
+      "endTsMs": 1797376441000,
+      "version": 1797376440000,
+      "samples": [{ "tsMs": 1797375600000, "bpm": 74 }]
+    }
+  ],
   "sleepSessions": [
     {
       "recordId": "miband11:sleep:1797287340000",
@@ -69,25 +81,90 @@ Query 参数：
       "lightMin": 110,
       "remMin": 6,
       "awakeMin": 27,
+      "hrvAvg": 53,
+      "hrvMin": 29,
+      "hrvMax": 96,
       "stages": [
-        { "tsMs": 1797287400000, "stageCode": 1, "stageName": "light" }
+        { "tsMs": 1797287400000, "stageCode": 3, "stageName": "LIGHT" }
       ]
     }
   ],
-  "dailySummaries": [
-    { "recordId": "miband11:daily:2026-12-16", "dayDate": "2026-12-16", "steps": 212, "hrResting": 74, "spo2Avg": 98 }
+  "hrvSamples": [
+    { "recordId": "miband11:hrv:1797288059000", "tsMs": 1797288059000, "localDate": "2026-12-15", "hrvMs": 96, "metric": "rmssd" }
   ],
-  "hydration": {
-    "recordId": "miband11:water:sleep:...",
-    "cycleKey": "sleep:...",
-    "count": 6,
-    "target": 8,
-    "remaining": 2,
-    "volumeMl": 1500
+  "dailySummaries": [
+    {
+      "recordId": "miband11:daily:2026-12-16",
+      "dayDate": "2026-12-16",
+      "tsMs": 1797388200000,
+      "steps": 1998,
+      "minuteStepsSum": 1602,
+      "bandSteps": 1998,
+      "stepsReconcileDelta": 396,
+      "stepsReconcileId": "miband11:steps-reconcile:2026-12-16",
+      "hrResting": 73,
+      "spo2Avg": 98,
+      "calories": 217,
+      "activeCalories": 213
+    }
+  ],
+  "manualSamples": [
+    { "recordId": "miband11:manual:18:1797102765000", "tsMs": 1797102765000, "sampleType": 18, "kind": "spo2", "value": 96 }
+  ],
+  "hydrationDaily": [
+    {
+      "recordId": "miband11:water:day:2026-12-16",
+      "dayDate": "2026-12-16",
+      "count": 7,
+      "volumeMl": 1750,
+      "startTsMs": 1797350400000,
+      "endTsMs": 1797389521000,
+      "updatedAtMs": 1797389521000
+    }
+  ],
+  "nutritionMeals": [
+    {
+      "recordId": "miband11:meal:m_uuid",
+      "mealId": "m_uuid",
+      "date": "2026-12-16",
+      "slot": "早餐",
+      "name": "红汤肉丝青菜面（一碗）",
+      "kcal": 475,
+      "proteinG": 20.0,
+      "carbsG": 74.0,
+      "fatG": 11.0,
+      "createdAtMs": 1797381722011,
+      "revision": 0
+    }
+  ],
+  "bodyProfile": {
+    "heightCm": 168.0,
+    "bmr": 1644,
+    "weightKg": 73.85,
+    "weightIsActual": false,
+    "ewmaWeightKg": 73.85,
+    "weightMeasuredAtMs": 1797149732068,
+    "profileUpdatedAtMs": 1797149732068
   },
-  "bandState": { "state": "ACTIVE", "sedentary_minutes": 0 },
-  "seatedMin": 0,
-  "summary": { "updatedAt": "09:42", "cycle": {}, "diet": {}, "sleep": {}, "supplements": [] }
+  "workouts": [
+    {
+      "recordId": "miband11:kb:1797371800000",
+      "exerciseType": "strength_training",
+      "title": "壶铃力量训练 (16kg)",
+      "notes": "40次 · 16kg · 总容量 640kg",
+      "startTsMs": 1797371800000,
+      "endTsMs": 1797371920000
+    }
+  ],
+  "mindfulnessSessions": [
+    {
+      "recordId": "miband11:mindfulness:1797372000000",
+      "startTsMs": 1797372000000,
+      "endTsMs": 1797372120000,
+      "durationSec": 120,
+      "sessionType": "breathing"
+    }
+  ]
 }
 ```
 
@@ -135,18 +212,25 @@ Gradle 依赖：
 implementation("androidx.health.connect:connect-client:1.1.0-alpha11")
 ```
 
-所有写入必须设置 **`Metadata(clientRecordId = recordId, clientRecordVersion = 1L)`**（或增量版本号），确保 `WorkManager` 重复跑也 100% 幂等去重：
+所有写入必须设置 **`Metadata(clientRecordId = recordId, clientRecordVersion = <单调递增时间戳>)`**（严禁用业务指标数值如 `rhr`/`kcal`/`count` 当版本号，防止数值下降时被 Health Connect 静默拒写！），确保 `WorkManager` 重复跑也 100% 幂等去重：
 
-| 来源字段 | Health Connect Record 类型 | `clientRecordId` | 映射细节 |
+| 来源字段 | Health Connect Record 类型 | `clientRecordId` | `clientRecordVersion` 与映射细节 |
 | :--- | :--- | :--- | :--- |
-| `activityMinutes[].steps > 0` | `StepsRecord` | `miband11:steps:<tsMs>` | `startTime=tsMs`, `endTime=tsMs+60s`, `count=steps` |
-| `activityMinutes[].hr > 0` | `HeartRateRecord` | `miband11:hr:<tsMs>` | 单分钟样本或按 15 分钟合批 `samples` |
-| `activityMinutes[].spo2 in 50..100` | `OxygenSaturationRecord` | `miband11:spo2:<tsMs>` | `percentage = Percentage(spo2.toDouble())` |
+| `activityMinutes[].steps > 0` | `StepsRecord` | `miband11:steps:<tsMs>` | `version = 1L`，`count = steps` |
+| `dailySummaries[].stepsReconcileDelta` | `StepsRecord`（手环步数对齐差额） | `miband11:steps-reconcile:<dayDate>` | `delta > 0` 写尾部补齐条（`version = serverTimeMs`）；`delta == 0` 调用 `deleteRecords` 删掉补齐条，保证总步数与手环 1:1 一致 |
+| `activityMinutes[].distanceCm > 0` | `DistanceRecord` | `miband11:dist:<tsMs>` | `distance = Length.meters(distanceCm / 100.0)` |
+| `heartRateBuckets[]`（优先于 `activityMinutes`） | `HeartRateRecord` | `miband11:hr:<bucketStartMs>` | NAS 每次返回完整 15 分钟桶，`version = bucket.version`（防分页边界截断） |
+| `activityMinutes[].spo2` + `manualSamples[kind="spo2"]` | `OxygenSaturationRecord` | `miband11:spo2:<tsMs>` | `percentage = Percentage(spo2.toDouble())` |
 | `activityMinutes[].activeKcal > 0` | `ActiveCaloriesBurnedRecord` | `miband11:kcal:<tsMs>` | `energy = Energy.kilocalories(activeKcal.toDouble())` |
-| `dailySummaries[].hrResting > 0` | `RestingHeartRateRecord` | `miband11:rhr:<dayDate>` | `beatsPerMinute = hrResting` |
-| `sleepSessions[]` | `SleepSessionRecord` | `miband11:sleep:<startTsMs>` | `stages` 映射：`1/light→STAGE_TYPE_LIGHT`, `2/deep→STAGE_TYPE_DEEP`, `3/rem→STAGE_TYPE_REM`, `0/awake→STAGE_TYPE_AWAKE` |
-| `hydration.volumeMl > 0` | `HydrationRecord` | `miband11:water:<cycleKey>` | `volume = Volume.milliliters(volumeMl)`（`clientRecordVersion = count.toLong()` 原位更新） |
-| `summary.diet.meals[]` | `NutritionRecord` | `miband11:diet:<date>:<idx>` | `energy`, `protein`, `totalCarbohydrate`, `totalFat`, `name` |
+| `dailySummaries[].calories > 0` | `TotalCaloriesBurnedRecord` | `miband11:totalkcal:<dayDate>` | 当日区间 `[00:00, min(23:59, now)]`，`version = d.tsMs` |
+| `dailySummaries[].hrResting > 0` | `RestingHeartRateRecord` | `miband11:rhr:<dayDate>` | **`version = d.tsMs`**（绝不用 `rhr` 数值） |
+| `sleepSessions[]` | `SleepSessionRecord` | `miband11:sleep:<startTsMs>` | 已在 NAS 去重；`stages` 优先匹配 `stageName`（`DEEP/LIGHT/REM/AWAKE`）；`notes` 附带 `hrvAvg/Min/Max`；`version = wakeupTsMs` |
+| `hrvSamples[]`（手环 11 原生睡眠 HRV） | `HeartRateVariabilityRmssdRecord` | `miband11:hrv:<tsMs>` | `heartRateVariabilityMillis = hrvMs.toDouble()`（10 分钟级 RMSSD，直接来自 `SleepDetails v6`） |
+| `hydrationDaily[]` | `HydrationRecord` | `miband11:water:day:<dayDate>` | 自然日区间 `[startTsMs, endTsMs]`，`volume = Volume.milliliters(volumeMl)`，**`version = updatedAtMs`**（支持 `-1` 撤回生效） |
+| `nutritionMeals[]`（近 7 天） | `NutritionRecord` | `miband11:meal:<mealId>` | 稳定 `mealId` + 精确 `createdAtMs` + 完整 `protein`/`totalCarbohydrate`/`totalFat`/`energy`，`version = max(createdAtMs, serverTimeMs)` |
+| `bodyProfile` | `WeightRecord` / `HeightRecord` / `BasalMetabolicRateRecord` | `miband11:weight:<weightDate>` / `miband11:height:profile` / `miband11:bmr:profile` | `Mass.kilograms(weightKg)`、`Length.meters(heightCm / 100.0)`、`Power.kilocaloriesPerDay(bmr.toDouble())` |
+| `workouts[]` | `ExerciseSessionRecord` | `miband11:kb:<startTsMs>` / `miband11:football:<sid>` | `strength_training → EXERCISE_TYPE_STRENGTH_TRAINING`、`soccer → EXERCISE_TYPE_SOCCER` |
+| `mindfulnessSessions[]` | `MindfulnessSessionRecord` | `miband11:mindfulness:<startTsMs>` | `breathing → MINDFULNESS_SESSION_TYPE_BREATHING`（走官方呼吸字段） |
 
 > **兼容性红线**：启动时先查 `HealthConnectClient.getSdkStatus(context) == SDK_AVAILABLE`，未装/未授权时静默跳过写入、绝不崩溃；已装时每 30 分钟 `WorkManager` 自动拉取并双写。
 

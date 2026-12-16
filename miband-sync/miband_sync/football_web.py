@@ -1152,6 +1152,8 @@ def make_football_handler(config: Config, store: HealthRawStore):
                 since_ms = int((qs.get("since_ms") or ["0"])[0] or "0")
                 sl_raw = (qs.get("sleep_since_ms") or [""])[0]
                 sleep_since_ms = int(sl_raw) if sl_raw.strip().isdigit() else None
+                hrv_raw = (qs.get("hrv_since_ms") or [""])[0]
+                hrv_since_ms = int(hrv_raw) if hrv_raw.strip().isdigit() else None
                 limit = int((qs.get("limit") or ["1440"])[0] or "1440")
                 inc_diet = (qs.get("include_diet") or ["1"])[0] not in ("0", "false", "False")
                 self._send_json(
@@ -1161,6 +1163,7 @@ def make_football_handler(config: Config, store: HealthRawStore):
                         config,
                         since_ms=since_ms,
                         sleep_since_ms=sleep_since_ms,
+                        hrv_since_ms=hrv_since_ms,
                         limit=limit,
                         include_diet=inc_diet,
                     ),
