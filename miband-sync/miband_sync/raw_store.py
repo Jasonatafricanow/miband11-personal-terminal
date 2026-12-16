@@ -572,6 +572,33 @@ class HealthRawStore:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def get_day_sleep_hrv_avg(self, device_id: str, day_date: str) -> int | None:
+        """Return authoritative Sleep HRV (RMSSD, ms) for `day_date` (prefers main sleep header avg)."""
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT hrv_avg
+                FROM sleep_sessions
+                WHERE device_id = ? AND wake_date = ? AND hrv_avg IS NOT NULL AND hrv_avg BETWEEN 1 AND 250
+                ORDER BY COALESCE(total_min, 0) DESC, wakeup_ts_ms DESC
+                LIMIT 1
+                """,
+                (device_id, day_date),
+            ).fetchone()
+            if row and row["hrv_avg"] is not None:
+                return int(row["hrv_avg"])
+            srow = conn.execute(
+                """
+                SELECT ROUND(AVG(hrv_ms)) AS avg_ms, COUNT(*) AS cnt
+                FROM hrv_samples
+                WHERE device_id = ? AND local_date = ? AND hrv_ms BETWEEN 1 AND 250
+                """,
+                (device_id, day_date),
+            ).fetchone()
+            if srow and int(srow["cnt"] or 0) >= 3 and srow["avg_ms"] is not None:
+                return int(round(float(srow["avg_ms"])))
+        return None
+
     def list_mindfulness_sessions(
         self,
         device_id: str,
@@ -1002,7 +1029,7 @@ class HealthRawStore:
             ).fetchone()
 
         rhr = int(rhr_row["hr_resting"]) if rhr_row else 66
-        sleep_hr_thresh = min(max(rhr - 2, 58), 68)
+        sleep_hr_thresh = min(max(rhr - 1, 60), 72)
 
         def _classify_slice(grp: list[sqlite3.Row]) -> tuple[str, dict[str, Any]]:
             n = len(grp)
@@ -1038,14 +1065,35 @@ class HealthRawStore:
             if steps_sum >= 25 or (active_kind_ratio is not None and active_kind_ratio >= 0.2):
                 return "ACTIVE", metrics
 
+            # True Sleep signature (calibrated on Mi Band 11 v4 live sleep traces 2026-12-16):
+            # During light/REM sleep Band 11 alternates raw_kind=7 (sleep/still) and raw_kind=1
+            # with slp_kind >= 0.20 (vs ~0.00 during awake desk work), steps=0, kcal<=3, and HR<=72
+            # (even when tossing/turning causes brief motion_ratio 0.10..0.18).
+            sleep_hr_cap = max(rhr + 12, 72)
+            if (
+                steps_sum == 0
+                and kcal_sum <= 10
+                and sleep_kind_ratio is not None
+                and sleep_kind_ratio >= 0.20
+                and (hr_mean == 0 or hr_mean <= sleep_hr_cap)
+            ):
+                return "SLEEP", metrics
+
+            still_no_burn = (
+                steps_sum == 0
+                and kcal_sum <= 1
+                and (motion_ratio is None or motion_ratio < 0.08)
+            )
+            if still_no_burn and (hr_mean == 0 or hr_mean <= sleep_hr_thresh):
+                return "SLEEP", metrics
+
             strong_awake = (
                 kcal_sum >= 3
                 or (motion_ratio is not None and motion_ratio >= 0.14)
-                or (hr_mean > sleep_hr_thresh)
-                or (awake_kind_ratio is not None and awake_kind_ratio >= 0.55 and hr_mean >= sleep_hr_thresh - 2)
+                or (hr_mean > sleep_hr_thresh + 2)
             )
             if not strong_awake and kcal_sum <= 2 and (hr_mean == 0 or hr_mean <= sleep_hr_thresh):
-                if sleep_kind_ratio is None or sleep_kind_ratio >= 0.35 or hr_mean <= sleep_hr_thresh - 4:
+                if sleep_kind_ratio is None or sleep_kind_ratio >= 0.15 or hr_mean <= sleep_hr_thresh - 3:
                     return "SLEEP", metrics
             return "AWAKE_SEDENTARY", metrics
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import urllib.error
 import urllib.request
@@ -80,6 +81,20 @@ def push_days_to_nutrition(
             skipped_empty += 1
             continue
         event, payload_hash = built
+        # Attach native Mi Band 11 Sleep HRV (RMSSD, ms) when available so Nutrition computes readinessScore & CNS status
+        hrv_avg = store.get_day_sleep_hrv_avg(config.device_id, day)
+        if hrv_avg is not None and 1 <= hrv_avg <= 250:
+            event = dict(event)
+            event["hrvMs"] = int(hrv_avg)
+            event["hrvMetric"] = "RMSSD"
+            metrics_for_hash = {k: v for k, v in event.items() if k not in ("sourceEventId", "measuredAt")}
+            canonical = json.dumps(
+                {"date": day, "metrics": metrics_for_hash},
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            payload_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+            event["sourceEventId"] = f"{config.nutrition_source}:{day}:{payload_hash[:12]}"
         if not force and store.has_pushed_payload(NUTRITION_TARGET, day, payload_hash):
             skipped_unchanged += 1
             continue
