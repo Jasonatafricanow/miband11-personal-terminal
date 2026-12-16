@@ -1,9 +1,12 @@
 """Zero-dependency Model Context Protocol (MCP, JSON-RPC 2.0 over stdio) server for Mi Band 11.
 
-Exposes wearable physiological telemetry, 28-day EWMA readiness modeling, anomaly detection,
-7-source all-day behavior timelines, MR-Mem TrueSpan v4.1.1 / Statebar-MCP memory sync & recall,
-and the guarded proactive health intervention closed-loop to any MCP host (Claude, Antigravity,
-Mind-Runtime / companion agents).
+Exposes a compact 3-tool surface (`Observe -> Remember/Govern -> Act`) to prevent LLM tool-schema
+attention pollution while preserving full telemetry, EWMA readiness, anomaly detection, 7-source
+behavior timelines, governed MR-Mem TrueSpan v4.1.1 / Statebar-MCP memory, and guarded intervention:
+
+1. `miband.query`     — Read-only physiological snapshot, 28d EWMA readiness, anomalies & 7-source timeline
+2. `miband.memory`    — Long-term health memory recall, Daily Action Record proposal/certification/rollback & sync
+3. `miband.intervene` — 6-layer safety-guarded proactive health intervention closed-loop
 """
 
 from __future__ import annotations
@@ -44,14 +47,17 @@ from .raw_store import HealthRawStore
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "miband-mcp"
-SERVER_VERSION = "2.1.0"
+SERVER_VERSION = "2.2.0"
 
 TOOLS: list[dict[str, Any]] = [
     {
-        "name": "miband.get_physiological_snapshot",
+        "name": "miband.query",
         "description": (
-            "Return the current Mi Band 11 physiological snapshot: daily sleep, native Sleep HRV (RMSSD), "
-            "resting heart rate, SpO2, stress, steps, 4-state wrist classifier, PC presence, and readiness score."
+            "Read-only Mi Band 11 telemetry & behavior query. Choose `view`: "
+            "'overview' (default: snapshot + 28d EWMA readiness + anomalies in 1 call), "
+            "'snapshot' (vitals/sleep/HRV/4-state/PC), 'readiness' (28d EWMA baselines & score), "
+            "'anomalies' (6 multi-signal alerts with SQLite evidence), or "
+            "'timeline' (7-source fused all-day behavior segments)."
         ),
         "annotations": {
             "readOnlyHint": True,
@@ -62,140 +68,27 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "date": {"type": "string", "description": "Optional YYYY-MM-DD date override (default: latest)"},
-            },
-        },
-    },
-    {
-        "name": "miband.get_ewma_readiness",
-        "description": (
-            "Compute 28-day EWMA physiological baselines (Sleep HRV, RHR, Sleep duration, Football ACWR), "
-            "composite readiness score (0-100), score breakdown, and 14-day trend history."
-        ),
-        "annotations": {
-            "readOnlyHint": True,
-            "destructiveHint": False,
-            "idempotentHint": True,
-            "openWorldHint": False,
-        },
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "date": {"type": "string", "description": "Optional YYYY-MM-DD anchor date"},
-                "lookback_days": {"type": "integer", "description": "Baseline lookback days (default 28, range 7..60)"},
-            },
-        },
-    },
-    {
-        "name": "miband.detect_physiological_anomalies",
-        "description": (
-            "Detect multi-signal physiological anomalies (HRV drop, RHR spike, sleep debt, "
-            "high stress + sedentary, SpO2 dip, ACWR load mismatch) with SQLite evidence citations."
-        ),
-        "annotations": {
-            "readOnlyHint": True,
-            "destructiveHint": False,
-            "idempotentHint": True,
-            "openWorldHint": False,
-        },
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "date": {"type": "string", "description": "Optional YYYY-MM-DD anchor date"},
-            },
-        },
-    },
-    {
-        "name": "miband.get_day_behavior_timeline",
-        "description": (
-            "Return the 7-source fused all-day behavior timeline (Sleep, Meals, Workouts, Breathing, "
-            "Outings, Driving, Walking, PC Desk Work) for a given local date."
-        ),
-        "annotations": {
-            "readOnlyHint": True,
-            "destructiveHint": False,
-            "idempotentHint": True,
-            "openWorldHint": False,
-        },
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "date": {"type": "string", "description": "Optional YYYY-MM-DD date (default: today)"},
-            },
-        },
-    },
-    {
-        "name": "miband.sync_health_memory",
-        "description": (
-            "Idempotently ingest changed daily wearable physiological digests into MR-Mem TrueSpan v4.1.1 "
-            "(isolated health:wearable scope) and/or Statebar-MCP."
-        ),
-        "annotations": {
-            "readOnlyHint": False,
-            "destructiveHint": False,
-            "idempotentHint": True,
-            "openWorldHint": True,
-        },
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "target": {
+                "view": {
                     "type": "string",
-                    "enum": ["mrmem", "statebar", "all"],
-                    "description": "Destination memory/state service (default: all)",
+                    "enum": ["overview", "snapshot", "readiness", "anomalies", "timeline"],
+                    "description": "Data view to return (default: overview)",
                 },
-                "since": {"type": "string", "description": "Optional YYYY-MM-DD start date filter"},
-                "dry_run": {"type": "boolean", "description": "Preview episodes without HTTP POST (default: false)"},
-                "force": {"type": "boolean", "description": "Re-push even if identical payload hash was already sent"},
+                "date": {"type": "string", "description": "Optional YYYY-MM-DD local date override"},
+                "lookback_days": {
+                    "type": "integer",
+                    "description": "EWMA baseline window in days (default 28, range 7..60)",
+                },
             },
         },
     },
     {
-        "name": "miband.recall_health_memory",
+        "name": "miband.memory",
         "description": (
-            "Search MR-Mem TrueSpan v4.1.1 long-term health memory (isolated health:wearable scope) and "
-            "Statebar-MCP live state for prior physiological patterns, personal preferences, and intervention history."
-        ),
-        "annotations": {
-            "readOnlyHint": True,
-            "destructiveHint": False,
-            "idempotentHint": True,
-            "openWorldHint": True,
-        },
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "query": {"type": "string", "description": "Semantic search query (auto-built from current anomalies if omitted)"},
-                "date": {"type": "string", "description": "Optional YYYY-MM-DD context date"},
-            },
-        },
-    },
-    {
-        "name": "miband.propose_daily_action_record",
-        "description": (
-            "Generate a structured Daily Action Record draft (7-source behavior segments + vitals + "
-            "algorithm warnings) staged locally in SQLite for owner review. NEVER writes directly to MR-Mem."
-        ),
-        "annotations": {
-            "readOnlyHint": False,
-            "destructiveHint": False,
-            "idempotentHint": True,
-            "openWorldHint": False,
-        },
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "date": {"type": "string", "description": "Optional YYYY-MM-DD date (default: today)"},
-                "force_new": {"type": "boolean", "description": "Create a new revision even if unchanged"},
-            },
-        },
-    },
-    {
-        "name": "miband.manage_memory_proposal",
-        "description": (
-            "List, inspect, edit, owner-approve/commit, reject, physically rollback (via MR-Mem "
-            "POST /v1/memory/purge), or amend a Daily Action Record proposal. Mutating certification "
-            "and rollback actions require `approver_token` whenever `MRMEM_APPROVER_TOKEN` is configured."
+            "Long-term health memory (MR-Mem TrueSpan v4.1.1 & Statebar-MCP) and Daily Action Record "
+            "admission/rollback governance. Actions: 'recall' (search memory/state), 'propose' (stage local "
+            "action-record draft, never writes raw to MR-Mem), 'list'/'get' (inspect proposals), "
+            "'edit'/'approve'/'reject'/'rollback'/'amend' (owner-certified governance; requires `approver_token` "
+            "when MRMEM_APPROVER_TOKEN is configured), or 'sync' (sync digests to Statebar/MR-Mem)."
         ),
         "annotations": {
             "readOnlyHint": False,
@@ -208,16 +101,23 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["list", "get", "edit", "approve", "reject", "rollback", "amend"],
+                    "enum": ["recall", "propose", "list", "get", "edit", "approve", "reject", "rollback", "amend", "sync"],
+                    "description": "Memory or governance operation to execute",
                 },
-                "proposal_id": {"type": "string"},
-                "status": {"type": "string"},
-                "date": {"type": "string"},
+                "date": {"type": "string", "description": "Optional YYYY-MM-DD date"},
+                "query": {"type": "string", "description": "Semantic search query (for action='recall')"},
+                "proposal_id": {"type": "string", "description": "Target proposal ID (for get/edit/approve/reject/rollback/amend)"},
+                "status": {"type": "string", "description": "Optional status filter (for action='list')"},
                 "actor": {"type": "string", "description": "Certifying actor (e.g. 'owner')"},
-                "approver_token": {"type": "string", "description": "Required when MRMEM_APPROVER_TOKEN is configured"},
+                "approver_token": {"type": "string", "description": "Required for mutating governance actions when configured"},
                 "reason": {"type": "string"},
                 "note": {"type": "string"},
-                "edits": {"type": "object"},
+                "edits": {"type": "object", "description": "Edited fields/segments (for edit/amend)"},
+                "target": {"type": "string", "enum": ["mrmem", "statebar", "all"], "description": "Target for action='sync'"},
+                "since": {"type": "string", "description": "Optional YYYY-MM-DD start date (for action='sync')"},
+                "dry_run": {"type": "boolean"},
+                "force": {"type": "boolean"},
+                "force_new": {"type": "boolean"},
                 "commit": {"type": "boolean"},
                 "auto_approve": {"type": "boolean"},
                 "auto_commit": {"type": "boolean"},
@@ -226,11 +126,11 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "miband.run_proactive_intervention",
+        "name": "miband.intervene",
         "description": (
-            "Run the complete closed-loop proactive health intervention pipeline: "
-            "Detect EWMA anomalies -> Recall MR-Mem & Statebar -> Enforce safety guardrails -> "
-            "Reason (LLM/Policy) -> Dispatch wrist alert/webhook (unless dry_run) -> Writeback to MR-Mem."
+            "Run the 6-layer safety-guarded proactive health intervention closed-loop: "
+            "Detect EWMA anomalies -> Recall MR-Mem & Statebar -> Enforce sleep/meeting/away/cooldown/budget "
+            "guardrails -> Synthesize advice -> Dispatch wrist alert (only when dry_run=false) -> Writeback receipt."
         ),
         "annotations": {
             "readOnlyHint": False,
@@ -252,7 +152,7 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "force": {
                     "type": "boolean",
-                    "description": "Bypass cooldown/daily-budget guardrails for explicit operator tests (sleep/meeting guards still apply)",
+                    "description": "Bypass cooldown/daily-budget for explicit tests (sleep/meeting guards still apply)",
                 },
                 "include_recent_ledger": {
                     "type": "boolean",
@@ -262,6 +162,19 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
 ]
+
+# Backward-compatible dispatch aliases (NOT advertised in `tools/list` so LLM context stays minimal)
+_LEGACY_TOOL_ALIASES: dict[str, tuple[str, dict[str, Any]]] = {
+    "miband.get_physiological_snapshot": ("miband.query", {"view": "snapshot"}),
+    "miband.get_ewma_readiness": ("miband.query", {"view": "readiness"}),
+    "miband.detect_physiological_anomalies": ("miband.query", {"view": "anomalies"}),
+    "miband.get_day_behavior_timeline": ("miband.query", {"view": "timeline"}),
+    "miband.sync_health_memory": ("miband.memory", {"action": "sync"}),
+    "miband.recall_health_memory": ("miband.memory", {"action": "recall"}),
+    "miband.propose_daily_action_record": ("miband.memory", {"action": "propose"}),
+    "miband.manage_memory_proposal": ("miband.memory", {}),
+    "miband.run_proactive_intervention": ("miband.intervene", {}),
+}
 
 
 class MiBandMcpServer:
@@ -287,38 +200,57 @@ class MiBandMcpServer:
     def _now_ts(self) -> float | None:
         return self.now_ts_fn() if self.now_ts_fn is not None else None
 
-    def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
-        args = arguments if isinstance(arguments, dict) else {}
-        if name == "miband.get_physiological_snapshot":
-            return build_physiological_snapshot(
+    def _handle_query(self, args: dict[str, Any]) -> dict[str, Any]:
+        view = str(args.get("view") or "overview").strip().lower()
+        date_arg = str(args.get("date") or "").strip() or None
+        lb = max(7, min(60, int(args.get("lookback_days") or 28)))
+        if view == "snapshot":
+            return build_physiological_snapshot(self.store, self.config, as_of_date=date_arg, now_ts=self._now_ts())
+        if view == "readiness":
+            return compute_ewma_readiness(self.store, self.config, as_of_date=date_arg, lookback_days=lb)
+        if view == "anomalies":
+            return detect_physiological_anomalies(self.store, self.config, as_of_date=date_arg, now_ts=self._now_ts())
+        if view == "timeline":
+            return build_day_activity_timeline(self.store, self.config, date_str=date_arg or "")
+        if view == "overview":
+            snap = build_physiological_snapshot(self.store, self.config, as_of_date=date_arg, now_ts=self._now_ts())
+            readiness = compute_ewma_readiness(self.store, self.config, as_of_date=date_arg, lookback_days=lb)
+            anomalies = detect_physiological_anomalies(
+                self.store, self.config, as_of_date=date_arg, now_ts=self._now_ts()
+            )
+            return {
+                "ok": True,
+                "view": "overview",
+                "date": anomalies.get("date") or snap.get("date"),
+                "readinessScore": anomalies.get("readinessScore"),
+                "ewmaBaseline": anomalies.get("ewmaBaseline"),
+                "anomalies": anomalies.get("anomalies", []),
+                "snapshot": snap,
+                "readiness": readiness,
+            }
+        return {"ok": False, "error": f"unsupported query view: {view}"}
+
+    def _handle_memory(self, args: dict[str, Any]) -> dict[str, Any]:
+        action = str(args.get("action") or "").strip().lower()
+        if action == "recall":
+            det = detect_physiological_anomalies(
                 self.store,
                 self.config,
                 as_of_date=str(args.get("date") or "").strip() or None,
                 now_ts=self._now_ts(),
             )
-        if name == "miband.get_ewma_readiness":
-            lb = int(args.get("lookback_days") or 28)
-            lb = max(7, min(60, lb))
-            return compute_ewma_readiness(
-                self.store,
-                self.config,
-                as_of_date=str(args.get("date") or "").strip() or None,
-                lookback_days=lb,
-            )
-        if name == "miband.detect_physiological_anomalies":
-            return detect_physiological_anomalies(
-                self.store,
-                self.config,
-                as_of_date=str(args.get("date") or "").strip() or None,
-                now_ts=self._now_ts(),
-            )
-        if name == "miband.get_day_behavior_timeline":
-            return build_day_activity_timeline(
-                self.store,
-                self.config,
-                date_str=str(args.get("date") or "").strip(),
-            )
-        if name == "miband.sync_health_memory":
+            return {
+                "ok": True,
+                **recall_long_term_context(
+                    det["anomalies"],
+                    det,
+                    self.config,
+                    query_override=str(args.get("query") or "").strip() or None,
+                    mrmem_client=self.mrmem_client,
+                    statebar_client=self.statebar_client,
+                ),
+            }
+        if action == "sync":
             target = str(args.get("target") or "all").strip().lower()
             since = str(args.get("since") or "").strip() or None
             dry_run = bool(args.get("dry_run", False))
@@ -348,25 +280,7 @@ class MiBandMcpServer:
                     )
                 )
             return out
-        if name == "miband.recall_health_memory":
-            det = detect_physiological_anomalies(
-                self.store,
-                self.config,
-                as_of_date=str(args.get("date") or "").strip() or None,
-                now_ts=self._now_ts(),
-            )
-            return {
-                "ok": True,
-                **recall_long_term_context(
-                    det["anomalies"],
-                    det,
-                    self.config,
-                    query_override=str(args.get("query") or "").strip() or None,
-                    mrmem_client=self.mrmem_client,
-                    statebar_client=self.statebar_client,
-                ),
-            }
-        if name == "miband.propose_daily_action_record":
+        if action == "propose":
             return generate_action_record_proposal(
                 self.store,
                 self.config,
@@ -374,26 +288,24 @@ class MiBandMcpServer:
                 actor="mcp_algorithm",
                 force_new=bool(args.get("force_new", False)),
             )
-        if name == "miband.manage_memory_proposal":
-            action = str(args.get("action") or "").strip().lower()
-            if action == "list":
-                return list_action_proposals(
-                    self.store,
-                    status=str(args.get("status") or "").strip() or None,
-                    day_date=str(args.get("date") or "").strip() or None,
-                    limit=int(args.get("limit") or 30),
-                )
-            pid = str(args.get("proposal_id") or "").strip()
-            if action == "get":
-                return get_action_proposal(self.store, pid)
+        if action == "list":
+            return list_action_proposals(
+                self.store,
+                status=str(args.get("status") or "").strip() or None,
+                day_date=str(args.get("date") or "").strip() or None,
+                limit=int(args.get("limit") or 30),
+            )
+        pid = str(args.get("proposal_id") or "").strip()
+        if action == "get":
+            return get_action_proposal(self.store, pid)
 
-            # Mutating governance actions enforce approver_token when configured
+        # Mutating governance actions enforce approver_token when configured
+        if action in ("edit", "approve", "reject", "rollback", "amend"):
             expected_tok = str(self.config.mrmem_approver_token or "").strip()
             if expected_tok:
                 got_tok = str(args.get("approver_token") or "").strip()
                 if not got_tok or not hmac.compare_digest(got_tok, expected_tok):
                     return {"ok": False, "error": "approver_token_required"}
-
             actor = str(args.get("actor") or "owner").strip() or "owner"
             if action == "edit":
                 return edit_action_proposal(
@@ -443,28 +355,42 @@ class MiBandMcpServer:
                     mrmem_client=self.mrmem_client,
                     statebar_client=self.statebar_client,
                 )
-            return {"ok": False, "error": f"unsupported governance action: {action}"}
-        if name == "miband.run_proactive_intervention":
-            res = run_proactive_health_cycle(
-                self.store,
-                self.config,
-                as_of_date=str(args.get("date") or "").strip() or None,
-                now_ts=self._now_ts(),
-                dry_run=bool(args.get("dry_run", True)),
-                write_memory=bool(args.get("write_memory", False)),
-                force=bool(args.get("force", False)),
-                mrmem_client=self.mrmem_client,
-                statebar_client=self.statebar_client,
-                llm_fn=self.llm_fn,
-                band_state_override=args.get("_band_state_override") if isinstance(args.get("_band_state_override"), dict) else None,
-                pc_presence_override=args.get("_pc_presence_override") if isinstance(args.get("_pc_presence_override"), dict) else None,
-                stress_override=args.get("_stress_override") if isinstance(args.get("_stress_override"), dict) else None,
-                seated_min_override=int(args["_seated_min_override"]) if args.get("_seated_min_override") is not None else None,
-                away_override=bool(args["_away_override"]) if args.get("_away_override") is not None else None,
-            )
-            if args.get("include_recent_ledger"):
-                res["recentLedger"] = load_intervention_ledger(self.config.data_dir, limit=5)
-            return res
+        return {"ok": False, "error": f"unsupported memory action: {action}"}
+
+    def _handle_intervene(self, args: dict[str, Any]) -> dict[str, Any]:
+        res = run_proactive_health_cycle(
+            self.store,
+            self.config,
+            as_of_date=str(args.get("date") or "").strip() or None,
+            now_ts=self._now_ts(),
+            dry_run=bool(args.get("dry_run", True)),
+            write_memory=bool(args.get("write_memory", False)),
+            force=bool(args.get("force", False)),
+            mrmem_client=self.mrmem_client,
+            statebar_client=self.statebar_client,
+            llm_fn=self.llm_fn,
+            band_state_override=args.get("_band_state_override") if isinstance(args.get("_band_state_override"), dict) else None,
+            pc_presence_override=args.get("_pc_presence_override") if isinstance(args.get("_pc_presence_override"), dict) else None,
+            stress_override=args.get("_stress_override") if isinstance(args.get("_stress_override"), dict) else None,
+            seated_min_override=int(args["_seated_min_override"]) if args.get("_seated_min_override") is not None else None,
+            away_override=bool(args["_away_override"]) if args.get("_away_override") is not None else None,
+        )
+        if args.get("include_recent_ledger"):
+            res["recentLedger"] = load_intervention_ledger(self.config.data_dir, limit=5)
+        return res
+
+    def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+        args = dict(arguments) if isinstance(arguments, dict) else {}
+        if name in _LEGACY_TOOL_ALIASES:
+            canonical_name, defaults = _LEGACY_TOOL_ALIASES[name]
+            merged = {**defaults, **args}
+            name, args = canonical_name, merged
+        if name == "miband.query":
+            return self._handle_query(args)
+        if name == "miband.memory":
+            return self._handle_memory(args)
+        if name == "miband.intervene":
+            return self._handle_intervene(args)
         raise KeyError(f"Unknown MCP tool: {name}")
 
     def handle_request(self, req: dict[str, Any]) -> dict[str, Any] | None:

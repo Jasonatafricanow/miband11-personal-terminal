@@ -373,7 +373,9 @@
    - **书房办公内确定性久坐活动全量纳入时间轴与行动记录**：`FocusSessionStore.record_break_done` 新增 `breakHistory[]`、`DeskCoach.mark_break_taken` 新增 `breakLog[]`；`build_day_activity_timeline` 抽取引导拉伸（`focus_break`）、打卡起身（`desk_coach`）以及书房办公块内确定性 `>=20` 步起身活动（`band_steps+pc`）作为一等 `desk_break` 分段切分 `书房办公` 并汇总 `deskBreakCount/Min/Steps`；同步修复 `memory_governance.py` 读取 `title` 与移除 24 段截断上限，全套单测增至 **`93 passed`**。
 8. **睡眠分期入库冻结修复、HRV 退化兜底与 Health Connect 同步加固（2026-12-17）**：
    - **修复 NAS 睡眠分期反向覆盖与单点 HRV 覆盖 Bug**：定位 `raw_store.upsert_sleep_sessions` 中 `COALESCE(old, excluded)` 将 12-13/12-14 主睡眠分期冻死在中途快照，改为在尊重 `manual_calibrated` 的前提下优先升级更完整分期、禁止 `0/0/0/0` 无分期包覆写有分期记录，且不让单点 HRV 覆盖多点范围；`xiaomi_health.py` 修复无分期多段午睡时长回退，`mobile_bridge.py` 在导出时用 `hrv_samples` 补全睡中真实 HRV 均值/范围；重跑 7 份 v6 睡眠 `.bin` 完成全量历史回填（93/93 pytest 全绿）。
-   - **中枢 Android 端 Health Connect 加固（`v1.4.11`）**：改为按已授权限过滤写入（缺一项可选权限不再拖死睡眠/步数/心率同步）、按记录类型隔离写入并透出具体报错，对分期发生变更或手动同步的睡眠记录先 `deleteRecords` 再写入以强制 Google Health 重绘深/浅/REM/清醒分层图；同时将手机桥离线 `raw-bin` 单轮翻页上限从 3 页扩至 8 页。
+   - **中枢 Android 端 Health Connect 加固（`v1.4.11` → `v1.4.12`）**：改为按已授权限过滤写入（缺一项可选权限不再拖死睡眠/步数/心率同步）、按记录类型隔离写入并透出具体报错，对分期发生变更或手动同步的睡眠记录先 `deleteRecords` 再写入以强制 Google Health 重绘深/浅/REM/清醒分层图；补齐 `TotalCaloriesBurnedRecord` 按 `已过时段 BMR + 活动热量` 对齐、新增手机端本地原始 `.bin` 留存保险箱与断网待传箱（`BandLocalRawVault`），并将手机桥离线 `raw-bin` 单轮翻页上限从 3 页扩至 8 页。
+9. **MCP 工具收束防注意力污染（9 工具 → 3 正交工具，`miband-mcp v2.2.0`）**：
+   - 将原有 9 个碎片化 MCP 工具收束为 **`miband.query`（只读观测：`overview/snapshot/readiness/anomalies/timeline`）**、**`miband.memory`（长期记忆检索与鉴权/回滚治理）**、**`miband.intervene`（6 重护栏主动干预）** 3 个正交工具，大幅压减传给 Agent 的工具 Schema Token 占用，消除同类只读/治理工具间的选择歧义与注意力污染；旧工具名仅作为内部静默分发别名保留兼容，不再在 `tools/list` 中暴露。
 
 ---
 

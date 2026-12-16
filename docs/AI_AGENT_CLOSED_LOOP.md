@@ -47,19 +47,15 @@ flowchart LR
 
 ---
 
-## 2. MCP 工具清单（`miband-mcp v2.1.0`）
+## 2. MCP 极简三工具清单（`miband-mcp v2.2.0` · Observe / Memory / Act）
+
+为避免过多碎片化工具造成 LLM 上下文膨胀与注意力污染，MCP 协议层将原有 9 个工具收束为 **3 个职责正交的核心工具**（旧工具名仅保留静默内部兼容别名，不再向宿主暴露 Schema）：
 
 | 工具名 | 读写属性 | 功能说明 |
 | :--- | :--- | :--- |
-| `miband.get_physiological_snapshot` | 只读 / 幂等 | 读取当前体征快照（睡眠、10 分钟睡眠 HRV RMSSD、静息心率、血氧、压力、步数、4 态分类、PC 在席、准备度评分） |
-| `miband.get_ewma_readiness` | 只读 / 幂等 | 计算 28 天 EWMA 个人生理基线（HRV / RHR / 睡眠时长 / 足球 ACWR 负荷比）、0–100 综合准备度评分与逐项扣分拆解 |
-| `miband.detect_physiological_anomalies` | 只读 / 幂等 | 检测 6 类多信号体征异常（`hrv_drop`、`rhr_spike`、`sleep_debt`、`acute_stress_sedentary`、`spo2_dip`、`acute_load_mismatch`）并输出 SQLite 证据链 |
-| `miband.get_day_behavior_timeline` | 只读 / 幂等 | 返回 7 源融合全天行为时间轴（睡眠、办公、外出、驾车、步行、运动、饮食与饮水） |
-| `miband.sync_health_memory` | 幂等写入 | 将变化的每日穿戴遥测摘要幂等写入 MR-Mem TrueSpan v4.1.1（`health:wearable`）与/或 Statebar-MCP（`/v1/observe`） |
-| `miband.recall_health_memory` | 只读 / 幂等 | 从 MR-Mem 长期记忆与 Statebar 实时状态检索相似历史波动、个人偏好与过往干预效果 |
-| `miband.propose_daily_action_record` | 本地草稿写入 | 由 7 源全天行为算法 + 体征库生成结构化「每日行动记录」草稿（`DRAFT`），**绝不直接写入 MR-Mem** |
-| `miband.manage_memory_proposal` | 鉴权治理写入 | 审阅、修改行动分段、经主人独立 `approver_token` 认定后入库 MR-Mem、拒绝草稿，或对已入库记录执行物理级联回滚（`POST /v1/memory/purge`）与原子修订（`r+1`） |
-| `miband.run_proactive_intervention` | 护栏写入（默认 `dry_run=true`） | 执行完整闭环：异常检测 → 记忆召回 → 护栏裁决 → 推理决策 → 腕端指令入队（`mobile_outbox.json`）→ 干预回执写回 MR-Mem |
+| `miband.query` | 只读 / 幂等 | 统一观测入口，按 `view` 参数返回：`overview`（默认，一次返回快照+准备度+异常）、`snapshot`（体征/睡眠/HRV/4 态/PC）、`readiness`（28 天 EWMA 基线与评分）、`anomalies`（6 类多信号异常与 SQLite 证据链）、`timeline`（7 源全天行为时间轴） |
+| `miband.memory` | 记忆与鉴权治理 | 统一长期记忆入口，按 `action` 参数执行：`recall`（检索 MR-Mem 与 Statebar）、`propose`（生成每日行动记录草稿，绝不裸写 MR-Mem）、`list`/`get`（查草稿）、`edit`/`approve`/`reject`/`rollback`/`amend`（经主人独立 `approver_token` 认定入库、物理 `/v1/memory/purge` 回滚或原子修订 `r+1`）、`sync`（同步 Statebar/受控摘要） |
+| `miband.intervene` | 护栏写入（默认 `dry_run=true`） | 执行完整闭环：异常检测 → 记忆召回 → 6 重安全护栏裁决 → 推理决策 → 腕端指令入队（`mobile_outbox.json`）→ 干预回执写回 MR-Mem |
 
 ### 生产级防记忆污染治理：行动记录准入 + 鉴权认定 + 物理回滚（`memory_governance.py`）
 

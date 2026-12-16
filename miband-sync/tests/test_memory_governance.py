@@ -403,11 +403,11 @@ def test_http_and_mcp_enforce_approver_token_preventing_self_certification(tmp_p
 
         # --- MCP gate: Agent can propose DRAFT, CANNOT self-approve without approver_token ---
         mcp = MiBandMcpServer(store, cfg)
-        draft_res = mcp.call_tool("miband.propose_daily_action_record", {"date": day})
+        draft_res = mcp.call_tool("miband.memory", {"action": "propose", "date": day})
         pid = draft_res["proposal"]["proposalId"]
         assert draft_res["proposal"]["status"] == "DRAFT"
 
-        unauth_mcp = mcp.call_tool("miband.manage_memory_proposal", {"action": "approve", "proposal_id": pid, "actor": "agent"})
+        unauth_mcp = mcp.call_tool("miband.memory", {"action": "approve", "proposal_id": pid, "actor": "agent"})
         assert unauth_mcp["ok"] is False
         assert unauth_mcp["error"] == "approver_token_required"
         assert len(mm.adds) == 0

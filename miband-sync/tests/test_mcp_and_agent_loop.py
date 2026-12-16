@@ -617,7 +617,7 @@ def test_mcp_server_jsonrpc_and_stdio_roundtrip(tmp_path: Path) -> None:
                         "jsonrpc": "2.0",
                         "id": 3,
                         "method": "tools/call",
-                        "params": {"name": "miband.sync_health_memory", "arguments": {"target": "all"}},
+                        "params": {"name": "miband.memory", "arguments": {"action": "sync", "target": "all"}},
                     }
                 ),
                 json.dumps(
@@ -626,7 +626,7 @@ def test_mcp_server_jsonrpc_and_stdio_roundtrip(tmp_path: Path) -> None:
                         "id": 4,
                         "method": "tools/call",
                         "params": {
-                            "name": "miband.run_proactive_intervention",
+                            "name": "miband.intervene",
                             "arguments": {
                                 "date": dip_day,
                                 "dry_run": False,
@@ -637,21 +637,26 @@ def test_mcp_server_jsonrpc_and_stdio_roundtrip(tmp_path: Path) -> None:
                         },
                     }
                 ),
-                json.dumps({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "miband.unknown"}}),
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 5,
+                        "method": "tools/call",
+                        "params": {"name": "miband.query", "arguments": {"view": "overview", "date": dip_day}},
+                    }
+                ),
+                json.dumps({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "miband.unknown"}}),
             ]
         )
         out_buf = io.StringIO()
         srv.serve_stdio(stdin=io.StringIO(in_lines + "\n"), stdout=out_buf)
         responses = [json.loads(line) for line in out_buf.getvalue().splitlines() if line.strip()]
 
-        # Notification produced no response -> 5 responses for 5 requests
-        assert len(responses) == 5
+        # Notification produced no response -> 6 responses for 6 requests
+        assert len(responses) == 6
         assert responses[0]["result"]["protocolVersion"] == MCP_PROTOCOL_VERSION
         tools = responses[1]["result"]["tools"]
-        assert len(tools) == 9
-        assert any(t["name"] == "miband.run_proactive_intervention" for t in tools)
-        assert any(t["name"] == "miband.propose_daily_action_record" for t in tools)
-        assert any(t["name"] == "miband.manage_memory_proposal" for t in tools)
+        assert [t["name"] for t in tools] == ["miband.query", "miband.memory", "miband.intervene"]
 
         sync_res = responses[2]["result"]["structuredContent"]
         assert sync_res["mrmem"]["pushed_ok"] == 11
@@ -661,8 +666,14 @@ def test_mcp_server_jsonrpc_and_stdio_roundtrip(tmp_path: Path) -> None:
         assert agent_res["dispatch"]["wristQueued"] is True
         assert agent_res["memoryWriteback"]["mrmem"]["ok"] is True
 
+        ov_res = responses[4]["result"]["structuredContent"]
+        assert ov_res["ok"] is True
+        assert ov_res["view"] == "overview"
+        assert ov_res["readinessScore"] is not None
+        assert len(ov_res["anomalies"]) >= 3
+
         # Unknown tool -> JSON-RPC -32602
-        assert responses[4]["error"]["code"] == -32602
+        assert responses[5]["error"]["code"] == -32602
     finally:
         mocks.stop()
 
