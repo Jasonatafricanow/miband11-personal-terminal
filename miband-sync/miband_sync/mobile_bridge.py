@@ -463,6 +463,29 @@ def export_health_connect_delta(
                 """,
                 (config.device_id, st, wk),
             ).fetchall()
+            hrv_avg = int(ep["hrv_avg"]) if ep.get("hrv_avg") is not None else None
+            hrv_min = int(ep["hrv_min"]) if ep.get("hrv_min") is not None else None
+            hrv_max = int(ep["hrv_max"]) if ep.get("hrv_max") is not None else None
+            # Enrich collapsed single-sample or missing HRV summary from persisted in-sleep hrv_samples
+            if hrv_avg is None or hrv_min is None or hrv_max is None or hrv_min == hrv_max:
+                in_sleep_hrvs = [
+                    int(h["hrv_ms"])
+                    for h in conn.execute(
+                        """
+                        SELECT hrv_ms FROM hrv_samples
+                        WHERE device_id = ? AND ts_ms >= ? AND ts_ms <= ?
+                          AND hrv_ms BETWEEN 1 AND 250
+                        ORDER BY ts_ms ASC
+                        """,
+                        (config.device_id, st, wk),
+                    ).fetchall()
+                ]
+                if len(in_sleep_hrvs) >= 2:
+                    hrv_avg = int(round(sum(in_sleep_hrvs) / len(in_sleep_hrvs)))
+                    hrv_min = min(in_sleep_hrvs)
+                    hrv_max = max(in_sleep_hrvs)
+                elif len(in_sleep_hrvs) == 1 and hrv_avg is None:
+                    hrv_avg = hrv_min = hrv_max = in_sleep_hrvs[0]
             sleeps_out.append(
                 {
                     "recordId": f"miband11:sleep:{st}",
@@ -475,9 +498,9 @@ def export_health_connect_delta(
                     "lightMin": int(ep["light_min"]) if ep.get("light_min") else None,
                     "remMin": int(ep["rem_min"]) if ep.get("rem_min") else None,
                     "awakeMin": int(ep["awake_min"]) if ep.get("awake_min") else None,
-                    "hrvAvg": int(ep["hrv_avg"]) if ep.get("hrv_avg") is not None else None,
-                    "hrvMin": int(ep["hrv_min"]) if ep.get("hrv_min") is not None else None,
-                    "hrvMax": int(ep["hrv_max"]) if ep.get("hrv_max") is not None else None,
+                    "hrvAvg": hrv_avg,
+                    "hrvMin": hrv_min,
+                    "hrvMax": hrv_max,
                     "stages": [
                         {"tsMs": int(x["ts_ms"]), "stageCode": int(x["stage_code"]), "stageName": str(x["stage_name"])}
                         for x in st_rows

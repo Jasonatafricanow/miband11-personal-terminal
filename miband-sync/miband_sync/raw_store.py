@@ -405,13 +405,59 @@ class HealthRawStore:
                                THEN sleep_sessions.total_min
                                ELSE COALESCE(excluded.total_min, sleep_sessions.total_min)
                              END,
-            deep_min       = COALESCE(sleep_sessions.deep_min, excluded.deep_min),
-            light_min      = COALESCE(sleep_sessions.light_min, excluded.light_min),
-            rem_min        = COALESCE(sleep_sessions.rem_min, excluded.rem_min),
-            awake_min      = COALESCE(sleep_sessions.awake_min, excluded.awake_min),
-            hrv_avg        = COALESCE(excluded.hrv_avg, sleep_sessions.hrv_avg),
-            hrv_min        = COALESCE(excluded.hrv_min, sleep_sessions.hrv_min),
-            hrv_max        = COALESCE(excluded.hrv_max, sleep_sessions.hrv_max),
+            deep_min       = CASE
+                               WHEN sleep_sessions.source = 'manual_calibrated' AND excluded.source != 'manual_calibrated'
+                               THEN sleep_sessions.deep_min
+                               WHEN (COALESCE(excluded.deep_min, 0) + COALESCE(excluded.light_min, 0) + COALESCE(excluded.rem_min, 0)) > 0
+                                 AND (COALESCE(excluded.deep_min, 0) + COALESCE(excluded.light_min, 0) + COALESCE(excluded.rem_min, 0))
+                                     >= (COALESCE(sleep_sessions.deep_min, 0) + COALESCE(sleep_sessions.light_min, 0) + COALESCE(sleep_sessions.rem_min, 0))
+                               THEN excluded.deep_min
+                               ELSE COALESCE(sleep_sessions.deep_min, excluded.deep_min)
+                             END,
+            light_min      = CASE
+                               WHEN sleep_sessions.source = 'manual_calibrated' AND excluded.source != 'manual_calibrated'
+                               THEN sleep_sessions.light_min
+                               WHEN (COALESCE(excluded.deep_min, 0) + COALESCE(excluded.light_min, 0) + COALESCE(excluded.rem_min, 0)) > 0
+                                 AND (COALESCE(excluded.deep_min, 0) + COALESCE(excluded.light_min, 0) + COALESCE(excluded.rem_min, 0))
+                                     >= (COALESCE(sleep_sessions.deep_min, 0) + COALESCE(sleep_sessions.light_min, 0) + COALESCE(sleep_sessions.rem_min, 0))
+                               THEN excluded.light_min
+                               ELSE COALESCE(sleep_sessions.light_min, excluded.light_min)
+                             END,
+            rem_min        = CASE
+                               WHEN sleep_sessions.source = 'manual_calibrated' AND excluded.source != 'manual_calibrated'
+                               THEN sleep_sessions.rem_min
+                               WHEN (COALESCE(excluded.deep_min, 0) + COALESCE(excluded.light_min, 0) + COALESCE(excluded.rem_min, 0)) > 0
+                                 AND (COALESCE(excluded.deep_min, 0) + COALESCE(excluded.light_min, 0) + COALESCE(excluded.rem_min, 0))
+                                     >= (COALESCE(sleep_sessions.deep_min, 0) + COALESCE(sleep_sessions.light_min, 0) + COALESCE(sleep_sessions.rem_min, 0))
+                               THEN excluded.rem_min
+                               ELSE COALESCE(sleep_sessions.rem_min, excluded.rem_min)
+                             END,
+            awake_min      = CASE
+                               WHEN sleep_sessions.source = 'manual_calibrated' AND excluded.source != 'manual_calibrated'
+                               THEN sleep_sessions.awake_min
+                               WHEN (COALESCE(excluded.deep_min, 0) + COALESCE(excluded.light_min, 0) + COALESCE(excluded.rem_min, 0)) > 0
+                                 AND (COALESCE(excluded.deep_min, 0) + COALESCE(excluded.light_min, 0) + COALESCE(excluded.rem_min, 0))
+                                     >= (COALESCE(sleep_sessions.deep_min, 0) + COALESCE(sleep_sessions.light_min, 0) + COALESCE(sleep_sessions.rem_min, 0))
+                               THEN excluded.awake_min
+                               ELSE COALESCE(sleep_sessions.awake_min, excluded.awake_min)
+                             END,
+            hrv_avg        = CASE
+                               WHEN sleep_sessions.hrv_min IS NOT NULL AND sleep_sessions.hrv_max IS NOT NULL
+                                 AND sleep_sessions.hrv_max > sleep_sessions.hrv_min
+                                 AND (excluded.hrv_min IS NULL OR excluded.hrv_max IS NULL OR excluded.hrv_max <= excluded.hrv_min)
+                               THEN sleep_sessions.hrv_avg
+                               ELSE COALESCE(excluded.hrv_avg, sleep_sessions.hrv_avg)
+                             END,
+            hrv_min        = CASE
+                               WHEN sleep_sessions.hrv_min IS NOT NULL AND excluded.hrv_min IS NOT NULL
+                               THEN MIN(sleep_sessions.hrv_min, excluded.hrv_min)
+                               ELSE COALESCE(excluded.hrv_min, sleep_sessions.hrv_min)
+                             END,
+            hrv_max        = CASE
+                               WHEN sleep_sessions.hrv_max IS NOT NULL AND excluded.hrv_max IS NOT NULL
+                               THEN MAX(sleep_sessions.hrv_max, excluded.hrv_max)
+                               ELSE COALESCE(excluded.hrv_max, sleep_sessions.hrv_max)
+                             END,
             source         = CASE
                                WHEN sleep_sessions.source = 'manual_calibrated' AND excluded.source != 'manual_calibrated'
                                THEN sleep_sessions.source
