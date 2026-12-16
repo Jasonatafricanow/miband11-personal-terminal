@@ -1,6 +1,10 @@
 # 小米手环 11 去云端个人终端 — 完整开发与踩坑日志
 
-> 本文档完整记录从零接管 **Xiaomi Smart Band 11（`miwear.watch.q66cn` / 固件 `4.100.161`）** 到演进至 **`v1.6.0`（阶段性封版）**（「NAS 蓝牙静默采集 + 4 套晨雾瓷白旗舰图标 Vela 快应用 + 个人中枢表盘 v4.15 + 两轮深度续航优化 + 智能静息血氧开窗 + 睡眠生物日饮食与 <1.8KB RPK 压缩 + 实机标定 3 轴 20Hz 拉伸步态/壶铃 + 隐身全天 HRV 压力感知」）的全周期迭代与 **37 个实机踩坑/硬件卡点复盘**（所有个人隐私标识已脱敏）。
+> 本文档完整记录从零接管 **Xiaomi Smart Band 11（`miwear.watch.q66cn` / 固件 `4.100.161`）** 到演进至 **项目主版本 `v2.2.0`（2026-12-17，全 19 个开发阶段，单测 `95 passed`）** 的全周期迭代、硬核踩坑全景复盘与后续路线（所有个人隐私标识已脱敏）。
+>
+> **版本口径说明**：
+> - **项目与后端主版本**：`v1.0.0 → v1.6.x`（NAS 蓝牙与腕端闭环）→ `v2.0.0`（手机无头 SPPv2 接管与 7 源时间轴）→ `v2.1.0`（AI Agent / MR-Mem 准入回滚治理闭环与工程清债）→ **`v2.2.0`**（Health Connect 全链路加固、MCP 3 工具收束与生理证据睡眠校准引擎）
+> - **子组件版本**：MCP 协议服务端 **`miband-mcp v2.2.0`**（与项目主版本同步）；Android 宿主端 **`中枢 v1.4.12`**；腕端表盘 **`个人中枢 v4.16`**；快应用 **`个人健康 v0.5.13` / `WorkBench v0.1.10` / `专注起身 v0.2.9` / `足球状态 v0.2.1`**。
 
 ---
 
@@ -15,6 +19,21 @@
 ---
 
 ## 二、全周期开发与迭代时间线
+
+### 版本与 19 阶段快速索引
+
+| 阶段 | 项目版本 | 日期 | 核心里程碑 | 单测基线 |
+| :--- | :--- | :--- | :--- | :--- |
+| **Phase 0–8** | `v0.1 – v1.0.0` | 2026-12-12 | 本地免登录提取 AuthKey、NAS SPP Ch5 加密建链、双 Vela 快应用、`WatchFace V2` 纯 Python 编译器上线 | — |
+| **阶段九–十** | `v1.1.0 – v1.2.0` | 2026-12-13 | 代码级审计加固、足球竞技状态模块（快应用 + GPX 5 维 + NAS 瓷白看板）与硬件边界调研 | `35 passed` |
+| **阶段十一–十二** | `v1.3.0 – v1.3.4` | 2026-12-14 ~ 15 | 饮食/运动换算、自适应主睡眠周期、常驻喝水 ×8 与 5× 深度续航/性能大优化 | — |
+| **阶段十三–十五** | `v1.4.0 – v1.5.4` | 2026-12-15 | 4 态活动分类器、`DeskCoach` 办公护航、隐身全天 HRV 压力与真机 16s 3 轴 20Hz 拉伸/壶铃标定 | — |
+| **阶段十六** | `v1.6.0 – v1.6.2` | 2026-12-16 | 旗舰视觉与原生应用折叠、智能静息血氧开窗、2KB RPK 硬预算、10 文件分页安全 ACK、表盘 `v4.16` 距睡计时 | `56 passed` |
+| **阶段十七** | `v1.7.0 → v2.0.0` | 2026-12-16 | Android 纯 Kotlin `android-bridge` SPPv2 接管并退役 Gadgetbridge、Health Connect v2 + 睡眠 HRV + 原生「呼吸」正念拆包、7 源全天时间轴与血氧粘滞排障 | `80 passed` |
+| **阶段十八** | `v2.1.0` | 2026-12-16 | AI Agent 主动干预闭环、MR-Mem 准入/物理 `/v1/memory/purge` 回滚治理、全仓工程清债（`http_utils`/`web_console`/`rpk-shared`）、久坐防静默与 `desk_break` 微活动切分 | `93 passed` |
+| **阶段十九** | **`v2.2.0`** | **2026-12-17** | 睡眠分期防覆写修复 & 手机 `中枢 v1.4.12` 本地 `.bin` 保险箱、**`miband-mcp v2.2.0` 9→3 正交工具收束**、**生理证据睡眠边界校准 / 去微觉醒滞回 / 4 阶段重建引擎（`sleep_calibrator.py`）与防重叠回滚护栏** | **`95 passed`** |
+
+---
 
 ### Phase 0：本地免登录接管基线
 - 纯本地免登录提取 32 位 AuthKey 并做好离线备份，在不重置手环、不解绑前提下卸载官方 `com.mi.health`。
@@ -371,14 +390,25 @@
 7. **久坐防误静默修复 & 书房办公确定性久坐微活动切分**：
    - **修复久坐「睡觉不抢了但清醒也不提示」双根因**：① `DeskCoach.evaluate` 此前对未锁屏 PC `idleSec=300..599s`（5–9 分钟看文档/停顿）误触发无 PC 午睡保护并反复写入 `lastSleepTs` 清空久坐计时；改为引入 `pc_at_desk`（未锁屏 `<10m`），仅在离席/锁屏/关机时触发午睡保护；② `raw_store.classify_band_activity_state` 此前 30 分钟窗口内走 25 步（如接杯水）会让 `ACTIVE` 粘滞整整 30 分钟清空久坐计时；改为要求尾部 10 分钟有步数或 30 分钟累计 `>=120` 步才维持 `ACTIVE`，其余回落 `AWAKE_SEDENTARY` 并计入静坐尾段。
    - **书房办公内确定性久坐活动全量纳入时间轴与行动记录**：`FocusSessionStore.record_break_done` 新增 `breakHistory[]`、`DeskCoach.mark_break_taken` 新增 `breakLog[]`；`build_day_activity_timeline` 抽取引导拉伸（`focus_break`）、打卡起身（`desk_coach`）以及书房办公块内确定性 `>=20` 步起身活动（`band_steps+pc`）作为一等 `desk_break` 分段切分 `书房办公` 并汇总 `deskBreakCount/Min/Steps`；同步修复 `memory_governance.py` 读取 `title` 与移除 24 段截断上限，全套单测增至 **`93 passed`**。
-8. **睡眠分期入库冻结修复、HRV 退化兜底与 Health Connect 同步加固（2026-12-17）**：
-   - **修复 NAS 睡眠分期反向覆盖与单点 HRV 覆盖 Bug**：定位 `raw_store.upsert_sleep_sessions` 中 `COALESCE(old, excluded)` 将 12-13/12-14 主睡眠分期冻死在中途快照，改为在尊重 `manual_calibrated` 的前提下优先升级更完整分期、禁止 `0/0/0/0` 无分期包覆写有分期记录，且不让单点 HRV 覆盖多点范围；`xiaomi_health.py` 修复无分期多段午睡时长回退，`mobile_bridge.py` 在导出时用 `hrv_samples` 补全睡中真实 HRV 均值/范围；重跑 7 份 v6 睡眠 `.bin` 完成全量历史回填（93/93 pytest 全绿）。
-   - **中枢 Android 端 Health Connect 加固（`v1.4.11` → `v1.4.12`）**：改为按已授权限过滤写入（缺一项可选权限不再拖死睡眠/步数/心率同步）、按记录类型隔离写入并透出具体报错，对分期发生变更或手动同步的睡眠记录先 `deleteRecords` 再写入以强制 Google Health 重绘深/浅/REM/清醒分层图；补齐 `TotalCaloriesBurnedRecord` 按 `已过时段 BMR + 活动热量` 对齐、新增手机端本地原始 `.bin` 留存保险箱与断网待传箱（`BandLocalRawVault`），并将手机桥离线 `raw-bin` 单轮翻页上限从 3 页扩至 8 页。
-9. **MCP 工具收束防注意力污染（9 工具 → 3 正交工具，`miband-mcp v2.2.0`）**：
-   - 将原有 9 个碎片化 MCP 工具收束为 **`miband.query`（只读观测：`overview/snapshot/readiness/anomalies/timeline`）**、**`miband.memory`（长期记忆检索与鉴权/回滚治理）**、**`miband.intervene`（6 重护栏主动干预）** 3 个正交工具，大幅压减传给 Agent 的工具 Schema Token 占用，消除同类只读/治理工具间的选择歧义与注意力污染；旧工具名仅作为内部静默分发别名保留兼容，不再在 `tools/list` 中暴露。
-10. **基于生理遥测证据的睡眠边界校准、去微觉醒滞回与 4 阶段睡眠重建引擎（`sleep_calibrator.py`）**：
-   - **针对原厂固件两类典型算法缺陷落地透明可溯源校准**：① **去微觉醒滞回（`dehysteresis`）**：针对手环偶发震动/翻身后长达 18–33 分钟的假性 `AWAKE` 粘滞，逐分钟核查步数、腕动强度与心率，保留真实起身/微觉醒片段，将其余零步低心率静卧段恢复为 `LIGHT`（实测 12-16 睡眠表观清醒由 `113m / 33.4%` 校准回真实 `6m / 1.8%`）；② **边界补齐与 4 阶段生理重建（`detect_calibrated_boundaries` + `reconstruct`）**：结合睡前呼吸正念结束时刻、分钟级心率/运动/压力、`raw_kind=7` 及 10 分钟级睡眠 HRV RMSSD，自动前后扫回被固件漏记的入睡/醒来窗口并重建 `DEEP / LIGHT / REM / AWAKE` 分期（实测 12-17 由固件截断的 `02:48→05:34 / 166m 无分期` 校准为 `01:53→05:57 / 244m`，深睡 `49m (20.1%)`、浅睡 `130m (53.3%)`、REM `65m (26.6%)`、完整 13 点 HRV `46ms (21–78)`，顺利跨过 3 小时主睡眠周期阈值）。
-   - **防回滚、防重叠重复与 Health Connect 原位替换**：`raw_store.py` 新增 `manual_calibrated` 时间区间重叠护栏与 `algo_calibrated` 分期保护（后续手环再次同步旧截断原始包返回 0 行不产生幽灵重复），并持久化保留原 `client_record_id` 使手机端 `中枢 v1.4.12` 自动先删后插完成 Google Health 原位更新；提供 CLI `calibrate-sleep` 与 HTTP `POST /api/mobile/sleep/calibrate`，全套单测增至 **`95 passed`**。
+
+---
+
+## 阶段十九：v2.2.0 Health Connect 全链路加固、MCP 3 工具收束与生理证据睡眠校准引擎（2026-12-17）
+
+本阶段聚焦于「生产数据可靠性与端到端闭环可用性」，同步解决 Google Health 睡眠分层展示异常、MCP 工具过多引发的 Agent 注意力污染，以及原厂固件睡眠误判与截断问题：
+
+1. **睡眠分期入库冻结修复、HRV 退化兜底与 Health Connect 同步加固（`中枢 v1.4.11 → v1.4.12`）**：
+   - **修复 NAS 睡眠分期反向覆盖与单点 HRV 覆盖 Bug**：定位 `raw_store.upsert_sleep_sessions` 中 `COALESCE(old, excluded)` 将 12-13/12-14 主睡眠分期冻死在中途快照，改为在尊重 `manual_calibrated` 的前提下优先升级更完整分期、禁止 `0/0/0/0` 无分期包覆写有分期记录，且不让单点 HRV 覆盖多点范围；`xiaomi_health.py` 修复无分期多段午睡时长回退，`mobile_bridge.py` 在导出时用 `hrv_samples` 补全睡中真实 HRV 均值/范围；重跑 7 份 v6 睡眠 `.bin` 完成全量历史回填。
+   - **中枢 Android 端双端留存与 Health Connect 加固（`v1.4.11` → `v1.4.12`）**：改为按已授权限过滤写入（缺一项可选权限不再拖死睡眠/步数/心率同步）、按记录类型隔离写入并透出具体报错，对分期发生变更或手动同步的睡眠记录先 `deleteRecords` 再写入以强制 Google Health 重绘深/浅/REM/清醒分层图；补齐 `TotalCaloriesBurnedRecord` 按 `已过时段 BMR + 活动热量` 对齐、新增手机端本地 30 天 `.bin` 留存保险箱与断网待传箱（`BandLocalRawVault`），并将手机桥离线 `raw-bin` 单轮翻页上限从 3 页扩至 8 页。
+2. **MCP 协议层工具收束防注意力污染（`miband-mcp v2.2.0`：9 工具 → 3 正交工具）**：
+   - 将阶段十八累积的 9 个碎片化 MCP 工具收束为 **`miband.query`（只读观测：`overview/snapshot/readiness/anomalies/timeline`）**、**`miband.memory`（长期记忆检索与鉴权/回滚治理）**、**`miband.intervene`（6 重护栏主动干预）** 3 个职责正交的核心工具，大幅压减传给 Agent 的工具 Schema Token 占用，消除同类工具间的选择歧义与注意力污染；9 个旧工具名仅作为内部静默分发别名保留兼容，不再在 `tools/list` 中暴露。
+3. **基于生理遥测证据的睡眠边界校准、去微觉醒滞回与 4 阶段睡眠重建引擎（`sleep_calibrator.py`）**：
+   - **针对原厂固件两类典型算法缺陷落地透明可溯源校准**：
+     - **去微觉醒滞回（`dehysteresis`）**：针对手环偶发震动/翻身后长达 18–33 分钟的假性 `AWAKE` 粘滞，逐分钟核查步数、腕动强度与心率，保留真实起身/翻身微醒片段，将其余零步低心率静卧段恢复为 `LIGHT`（实测 12-16 睡眠表观清醒由 `113m / 33.4%` 校准回真实 `6m / 1.8%`，净睡 `332m` 并完整保留全段 HRV `55ms [21–81]`）；
+     - **边界补齐与 4 阶段生理重建（`detect_calibrated_boundaries` + `reconstruct`）**：结合睡前呼吸正念结束时刻、分钟级心率/运动/压力、`raw_kind=7` 及 10 分钟级睡眠 HRV RMSSD，自动前后扫回被固件漏记的入睡/醒来窗口并重建 `DEEP / LIGHT / REM / AWAKE` 分期（实测 12-17 由固件截断的 `02:48→05:34 / 166m 无分期` 校准为 `01:53→05:57 / 244m`，深睡 `49m (20.1%)`、浅睡 `130m (53.3%)`、REM `65m (26.6%)`、完整 13 点 HRV `46ms (21–78)`，顺利跨过 3 小时主睡眠周期阈值并安全保留当日已打卡饮水记录）。
+   - **防回滚、防重叠重复与 Health Connect 原位替换**：`raw_store.py` 新增 `manual_calibrated` 时间区间重叠护栏与 `algo_calibrated` 分期保护（实机模拟重新同步旧截断包 `02:48→05:34` 返回 `0` 行不产生幽灵重复），并持久化保留原 `client_record_id` 使手机端 `中枢 v1.4.12` 自动先删后插完成 Google Health 原位更新；提供 CLI `calibrate-sleep` 与 HTTP `POST /api/mobile/sleep/calibrate`，新增 `tests/test_sleep_calibrator.py`，全套单测增至 **`95 passed`**。
+4. **文档与契约全面收口（非破坏性声明 + 一致性对齐）**：
+   - 在 README 顶部补充双语「非破坏性、100% 可逆与原厂边界声明」（零硬刷固件、重装官方 App 即可恢复出厂）；统一 `README.md`、`DEV_LOG.md` 与 `docs/AI_AGENT_CLOSED_LOOP.md` 的项目主版本（`v2.2.0`）、MCP 协议版本（`miband-mcp v2.2.0` / 3 工具）、测试基线（`95 passed`）与已闭环卡点状态。
 
 ---
 
@@ -393,7 +423,7 @@
 
 ### 2. 下一阶段改进方案
 - **短期（1 周内）**：
-  1. 实机验证中枢 `v1.4.11` 手动同步强制重建后，Google Health 对 12-13～12-16 完整睡眠分期与正念呼吸记录的展示；
+  1. 实机验证中枢 `v1.4.12` 手动同步原位重建后，Google Health 对 12-13～12-17（含已校准的 12-16/12-17）完整睡眠分层图、正念呼吸与总热量记录的展示；
   2. 在手机桥每次重连握手后增加主动 `GET_SPO2` 巡检：非授权开窗期若读到 `mode=2` 立即强关 `mode=0`；
   3. 跑完 48h 零 OTA 手机主站续航基线，如重连射频占比偏高，将 `heartbeat` 与 20m `raw-bin` 合并同一唤醒窗口；
   4. 实跑一次户外 Connected-GPS 运动，验证轨迹与 Health Connect 运动记录完整度。
