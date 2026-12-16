@@ -9,6 +9,15 @@
 >
 > **English Tagline:** Edge-native **wearable physiological telemetry & out-of-hospital health digital twin pipeline**—bridging BLE/binary protocol ingestion, 28-day EWMA physiological load modeling, and MCP long-term memory workflows.
 
+> [!IMPORTANT]
+> **非破坏性、100% 可逆与原厂边界声明 / Non-Destructive & 100% Reversible Scope Notice**
+> - **零破坏、零硬刷破解：** 本项目的全部逆向分析与协议联调**未采用任何破坏性操作，不修改、不硬刷、不破解原厂固件或系统分区**，所有能力均建立在小米手环 11 现有原厂固件（`4.100.161`）的可逆交互边界之上。
+> - **随时一键恢复官方初始状态：** 只要重新下载并安装官方「小米运动健康」App 重新配对，手环即可完全恢复原厂初始状态，不存在变砖或永久锁定风险。
+> - **原厂可获取数据内的极限探索：** 全部体征采集、本地存储与算法建模均严格基于原厂固件实际可拿到的数据（部分硬件/固件原生限制如 `<3h` 短睡无分期、熄屏高频 IMU 等如实保留为系统边界）；若迁移至开源原生开发板或具备更高底层权限的穿戴设备，整套边缘管线与算法闭环可以做到更加完善。
+> - **定位声明：** 本项目是一次以**个人健康数据自主可控（Data Ownership）与系统工程学习研究**为目的的尝试性开发，仅供个人学习与非商业研究交流。
+>
+> *English Summary:* **Strictly non-destructive and 100% reversible.** Zero firmware flashing, patching, or hardware/bootloader exploits are used—everything runs on top of the stock Mi Band 11 firmware (`4.100.161`) using only data accessible from the factory OS. Re-installing and pairing with the official Mi Fitness app completely restores the band to factory state. This repository is an experimental engineering project built for **personal health data ownership and systems learning**; on open hardware or higher-privilege wearables, the same telemetry-to-agent pipeline can go even further.
+
 ## Core Architecture & Capabilities
 
 - **Wearable Protocol & OS Boundary Engineering (穿戴协议解析与底层边界验证):** Verified Xiaomi V2 `SPORTS` binary parsing (`WorkoutSummaryParser`, `WorkoutDetailsParser`, `WorkoutGpsParser`) via Gadgetbridge and mapped Vela `.rpk` background sensor whitelist constraints on Mi Band 11 (`M2616B1`), pairing native BLE Heart Rate Broadcast (`0x180D/0x2A37`) with an offline ESP32-C3 10Hz GNSS pod architecture for high-frequency outdoor telemetry.
@@ -17,7 +26,7 @@
 
 ---
 
-> **当前版本状态（`v2.1.0` · AI Agent + MCP + MR-Mem 闭环上线）**：在 `v2.0.0` 手机纯 Kotlin 无头 SPPv2 接管 **Xiaomi Smart Band 11（`miwear.watch.q66cn` / 固件 `4.100.161`）** 与 Health Connect `schemaVersion: 2`（含睡眠 HRV RMSSD）的基础上，正式补齐最后一段 **AI 与 Agent 闭环**——内置 `miband-sync mcp-serve`（7 个标准 MCP 工具）、MR-Mem TrueSpan v4.1.1 / Statebar-MCP 幂等记忆桥及 6 重安全护栏保护的主动健康干预引擎，实现「体征波动 → 长期记忆召回 → 护栏裁决与决策 → 腕端震动干预 → 记忆回写」可复现闭环（详见 [docs/AI_AGENT_CLOSED_LOOP.md](docs/AI_AGENT_CLOSED_LOOP.md)）。
+> **当前版本状态（`v2.1.0` · AI Agent + MCP + MR-Mem 闭环上线）**：在 `v2.0.0` 手机纯 Kotlin 无头 SPPv2 接管 **Xiaomi Smart Band 11（`miwear.watch.q66cn` / 固件 `4.100.161`）** 与 Health Connect `schemaVersion: 2`（含睡眠 HRV RMSSD 与原生「呼吸」正念）的基础上，正式补齐最后一段 **AI 与 Agent 闭环**——内置 `miband-sync mcp-serve`（9 个标准 MCP 工具）、MR-Mem TrueSpan v4.1.1 / Statebar-MCP 幂等治理记忆桥及 6 重安全护栏保护的主动健康干预引擎，实现「体征波动 → 长期记忆召回 → 护栏裁决与决策 → 腕端震动干预 → 审定后回写与可回滚」可复现闭环（详见 [docs/AI_AGENT_CLOSED_LOOP.md](docs/AI_AGENT_CLOSED_LOOP.md)）。
 
 ---
 
@@ -69,7 +78,7 @@
 ```mermaid
 flowchart LR
     Band["Mi Band 11 (SPPv2)"] -->|"HRV / HR / Sleep / Stress"| DB["NAS SQLite (health_raw.db)"]
-    DB -->|"28d EWMA & Anomaly Detector"| MCP["miband-mcp v2.1.0 (7 MCP Tools)"]
+    DB -->|"28d EWMA & Anomaly Detector"| MCP["miband-mcp v2.1.0 (9 MCP Tools)"]
     MCP -->|"Scoped Add & Search"| MRMem["MR-Mem TrueSpan v4.1.1"]
     MCP -->|"Observe & Snapshot"| Statebar["Statebar-MCP"]
     MRMem -->|"Long-Term Recall"| Agent["LLM / Policy Reasoner"]
