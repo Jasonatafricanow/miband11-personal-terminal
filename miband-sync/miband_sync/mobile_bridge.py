@@ -486,21 +486,27 @@ def export_health_connect_delta(
                     hrv_max = max(in_sleep_hrvs)
                 elif len(in_sleep_hrvs) == 1 and hrv_avg is None:
                     hrv_avg = hrv_min = hrv_max = in_sleep_hrvs[0]
+            has_breakdown = (
+                int(ep.get("deep_min") or 0)
+                + int(ep.get("light_min") or 0)
+                + int(ep.get("rem_min") or 0)
+            ) > 0
             sleeps_out.append(
                 {
-                    "recordId": f"miband11:sleep:{st}",
+                    "recordId": str(ep.get("client_record_id") or f"miband11:sleep:{st}"),
                     "startTsMs": st,
                     "wakeupTsMs": wk,
                     "intoBedTsMs": int(ep.get("into_bed_ts_ms") or st),
                     "wakeDate": str(ep.get("wake_date") or ""),
                     "totalMin": int(ep.get("total_min") or 0),
-                    "deepMin": int(ep["deep_min"]) if ep.get("deep_min") else None,
-                    "lightMin": int(ep["light_min"]) if ep.get("light_min") else None,
-                    "remMin": int(ep["rem_min"]) if ep.get("rem_min") else None,
-                    "awakeMin": int(ep["awake_min"]) if ep.get("awake_min") else None,
+                    "deepMin": int(ep["deep_min"]) if (has_breakdown or ep.get("deep_min")) else None,
+                    "lightMin": int(ep["light_min"]) if (has_breakdown or ep.get("light_min")) else None,
+                    "remMin": int(ep["rem_min"]) if (has_breakdown or ep.get("rem_min")) else None,
+                    "awakeMin": int(ep["awake_min"]) if (has_breakdown or ep.get("awake_min")) else None,
                     "hrvAvg": hrv_avg,
                     "hrvMin": hrv_min,
                     "hrvMax": hrv_max,
+                    "source": str(ep.get("source") or ""),
                     "stages": [
                         {"tsMs": int(x["ts_ms"]), "stageCode": int(x["stage_code"]), "stageName": str(x["stage_name"])}
                         for x in st_rows

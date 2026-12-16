@@ -58,6 +58,7 @@ from .mobile_bridge import (
     record_mobile_heartbeat_and_poll_outbox,
 )
 from .raw_store import HealthRawStore
+from .sleep_calibrator import apply_sleep_calibration, find_sleep_start_for_date
 
 logger = logging.getLogger("miband_sync.web_console")
 
@@ -339,6 +340,28 @@ def make_console_handler(config: Config, store: HealthRawStore):
                 if path == "/api/mobile/timeline/events":
                     evs = body.get("events") if isinstance(body.get("events"), list) else [body]
                     self._send_json(200, append_mobile_timeline_events(config, evs))
+                    return
+
+                if path == "/api/mobile/sleep/calibrate":
+                    raw_st = int(body.get("rawStartTsMs") or body.get("startTsMs") or 0)
+                    if raw_st <= 0 and body.get("date"):
+                        raw_st = find_sleep_start_for_date(store, config.device_id, str(body["date"]).strip())
+                    if raw_st <= 0:
+                        self._send_json(400, {"ok": False, "error": "rawStartTsMs or date is required"})
+                        return
+                    new_st = int(body["newStartTsMs"]) if body.get("newStartTsMs") else None
+                    new_wk = int(body["newWakeupTsMs"]) if body.get("newWakeupTsMs") else None
+                    cal_mode = str(body.get("mode") or "auto").strip() or "auto"
+                    res = apply_sleep_calibration(
+                        store,
+                        config.device_id,
+                        tz=config.tzinfo,
+                        raw_start_ts_ms=raw_st,
+                        new_start_ts_ms=new_st,
+                        new_wakeup_ts_ms=new_wk,
+                        mode=cal_mode,
+                    )
+                    self._send_json(200, res)
                     return
 
                 if path == "/api/agent/evaluate":

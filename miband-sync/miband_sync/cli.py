@@ -36,6 +36,7 @@ from .memory_governance import (
 from .miwear_ble import load_auth_key, redact_auth_key
 from .raw_store import HealthRawStore
 from .server import IngestPipeline, run_server
+from .sleep_calibrator import apply_sleep_calibration, find_sleep_start_for_date
 from .web_console import run_web_console
 from .webhook_pusher import push_days_to_nutrition
 from .watchface_builder import build_dashboard_watchface
@@ -239,6 +240,18 @@ def main(argv: list[str] | None = None) -> int:
     p_agent.add_argument("--live", action="store_true", help="Live mode: enqueue wrist outbox alert & write back to MR-Mem (default: dry-run)")
     p_agent.add_argument("--write-memory", action="store_true", help="Write episodic trace to MR-Mem/Statebar even in dry-run")
     p_agent.add_argument("--force", action="store_true", help="Bypass cooldown/daily-budget guardrails for explicit operator runs")
+
+    p_cs = sub.add_parser("calibrate-sleep", help="Evidence-based sleep boundary calibration & physiological stage reconstruction")
+    p_cs.add_argument("--start-ts-ms", type=int, default=0, help="Existing sleep session start_ts_ms")
+    p_cs.add_argument("--date", default="", help="Select longest sleep session on wake_date (YYYY-MM-DD) when --start-ts-ms omitted")
+    p_cs.add_argument("--new-start-ms", type=int, default=0, help="Explicit calibrated start_ts_ms (default: auto-detect)")
+    p_cs.add_argument("--new-wake-ms", type=int, default=0, help="Explicit calibrated wakeup_ts_ms (default: auto-detect)")
+    p_cs.add_argument(
+        "--mode",
+        choices=["auto", "dehysteresis", "reconstruct", "boundaries_only"],
+        default="auto",
+        help="Calibration mode (default: auto)",
+    )
 
     args = parser.parse_args(argv)
     config = Config.from_env(Path(args.data_dir) if args.data_dir else None)
@@ -1070,6 +1083,25 @@ def main(argv: list[str] | None = None) -> int:
             dry_run=not bool(args.live),
             write_memory=bool(args.write_memory),
             force=bool(args.force),
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "calibrate-sleep":
+        raw_st = int(args.start_ts_ms or 0)
+        if raw_st <= 0:
+            if not args.date.strip():
+                print(json.dumps({"ok": False, "error": "Provide --start-ts-ms or --date YYYY-MM-DD"}, ensure_ascii=False), file=sys.stderr)
+                return 1
+            raw_st = find_sleep_start_for_date(store, config.device_id, args.date.strip())
+        res = apply_sleep_calibration(
+            store,
+            config.device_id,
+            tz=config.tzinfo,
+            raw_start_ts_ms=raw_st,
+            new_start_ts_ms=int(args.new_start_ms) if int(args.new_start_ms or 0) > 0 else None,
+            new_wakeup_ts_ms=int(args.new_wake_ms) if int(args.new_wake_ms or 0) > 0 else None,
+            mode=args.mode,
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0

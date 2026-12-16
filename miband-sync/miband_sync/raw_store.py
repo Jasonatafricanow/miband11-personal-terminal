@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS sleep_sessions (
     hrv_avg             INTEGER,
     hrv_min             INTEGER,
     hrv_max             INTEGER,
+    client_record_id    TEXT,
     source              TEXT NOT NULL,
     updated_at          TEXT NOT NULL,
     PRIMARY KEY (device_id, start_ts_ms)
@@ -348,9 +349,14 @@ class HealthRawStore:
             if "is_worn" not in cols:
                 conn.execute("ALTER TABLE activity_minutes ADD COLUMN is_worn INTEGER")
             sl_cols = {r[1] for r in conn.execute("PRAGMA table_info(sleep_sessions)").fetchall()}
-            for cname in ("hrv_avg", "hrv_min", "hrv_max"):
+            for cname, ctype in (
+                ("hrv_avg", "INTEGER"),
+                ("hrv_min", "INTEGER"),
+                ("hrv_max", "INTEGER"),
+                ("client_record_id", "TEXT"),
+            ):
                 if cname not in sl_cols:
-                    conn.execute(f"ALTER TABLE sleep_sessions ADD COLUMN {cname} INTEGER")
+                    conn.execute(f"ALTER TABLE sleep_sessions ADD COLUMN {cname} {ctype}")
 
     def upsert_sleep_sessions(self, rows: Iterable[SleepSessionRow]) -> int:
         now = utc_now_iso()
@@ -442,6 +448,9 @@ class HealthRawStore:
                                ELSE COALESCE(sleep_sessions.awake_min, excluded.awake_min)
                              END,
             hrv_avg        = CASE
+                               WHEN sleep_sessions.source = 'manual_calibrated' AND excluded.source != 'manual_calibrated'
+                                 AND sleep_sessions.hrv_avg IS NOT NULL
+                               THEN sleep_sessions.hrv_avg
                                WHEN sleep_sessions.hrv_min IS NOT NULL AND sleep_sessions.hrv_max IS NOT NULL
                                  AND sleep_sessions.hrv_max > sleep_sessions.hrv_min
                                  AND (excluded.hrv_min IS NULL OR excluded.hrv_max IS NULL OR excluded.hrv_max <= excluded.hrv_min)
@@ -449,11 +458,17 @@ class HealthRawStore:
                                ELSE COALESCE(excluded.hrv_avg, sleep_sessions.hrv_avg)
                              END,
             hrv_min        = CASE
+                               WHEN sleep_sessions.source = 'manual_calibrated' AND excluded.source != 'manual_calibrated'
+                                 AND sleep_sessions.hrv_min IS NOT NULL
+                               THEN sleep_sessions.hrv_min
                                WHEN sleep_sessions.hrv_min IS NOT NULL AND excluded.hrv_min IS NOT NULL
                                THEN MIN(sleep_sessions.hrv_min, excluded.hrv_min)
                                ELSE COALESCE(excluded.hrv_min, sleep_sessions.hrv_min)
                              END,
             hrv_max        = CASE
+                               WHEN sleep_sessions.source = 'manual_calibrated' AND excluded.source != 'manual_calibrated'
+                                 AND sleep_sessions.hrv_max IS NOT NULL
+                               THEN sleep_sessions.hrv_max
                                WHEN sleep_sessions.hrv_max IS NOT NULL AND excluded.hrv_max IS NOT NULL
                                THEN MAX(sleep_sessions.hrv_max, excluded.hrv_max)
                                ELSE COALESCE(excluded.hrv_max, sleep_sessions.hrv_max)
@@ -466,8 +481,43 @@ class HealthRawStore:
             updated_at     = excluded.updated_at
         """
         with self._connect() as conn:
-            conn.executemany(sql, batch)
-        return len(batch)
+            # Guard against incoming raw BLE/SPP rows whose start_ts_ms shifted relative to an
+            # existing manual_calibrated session (e.g. band re-syncs truncated 02:48->05:34 after
+            # we calibrated it to 01:55->05:57). Skipping overlapping non-calibrated rows prevents
+            # ghost duplicate rows from reappearing in sleep_sessions.
+            dev_ids = sorted({item[0] for item in batch})
+            cal_ranges: dict[str, list[tuple[int, int]]] = {}
+            for dev in dev_ids:
+                crows = conn.execute(
+                    """
+                    SELECT start_ts_ms, wakeup_ts_ms, total_min
+                    FROM sleep_sessions
+                    WHERE device_id = ? AND source = 'manual_calibrated'
+                    """,
+                    (dev,),
+                ).fetchall()
+                cal_ranges[dev] = [
+                    (
+                        int(cr["start_ts_ms"]),
+                        int(cr["wakeup_ts_ms"] or (int(cr["start_ts_ms"]) + max(1, int(cr["total_min"] or 60)) * 60_000)),
+                    )
+                    for cr in crows
+                ]
+            filtered_batch = []
+            for item in batch:
+                dev, st_ms, wk_ms = item[0], int(item[1]), item[2]
+                t_min, src = item[6], item[14]
+                if src != "manual_calibrated" and cal_ranges.get(dev):
+                    eff_wk = int(wk_ms) if wk_ms is not None else (st_ms + max(1, int(t_min or 60)) * 60_000)
+                    overlaps_cal = any(
+                        st_ms < c_wk and eff_wk > c_st for c_st, c_wk in cal_ranges[dev]
+                    )
+                    if overlaps_cal:
+                        continue
+                filtered_batch.append(item)
+            if filtered_batch:
+                conn.executemany(sql, filtered_batch)
+        return len(filtered_batch)
 
     def calibrate_sleep_session(
         self,
@@ -478,11 +528,22 @@ class HealthRawStore:
         wake_date: str,
         total_min: int | None = None,
         clear_stages: bool = False,
+        deep_min: int | None = None,
+        light_min: int | None = None,
+        rem_min: int | None = None,
+        awake_min: int | None = None,
+        hrv_avg: int | None = None,
+        hrv_min: int | None = None,
+        hrv_max: int | None = None,
+        stages: Iterable[SleepStageRow] | None = None,
+        client_record_id: str | None = None,
     ) -> dict[str, Any]:
-        """Calibrate a truncated sleep session and protect it from automatic overwrite.
+        """Calibrate a sleep session's boundaries/stages and protect it from automatic overwrite.
 
-        Marks the row with `source = 'manual_calibrated'`, preserving existing HRV / into-bed
-        metadata while preventing subsequent BLE syncs or raw_bin reparses from reverting it.
+        Marks the row with `source = 'manual_calibrated'`, deletes any superseded overlapping raw
+        rows (e.g. when onset is shifted earlier), preserves the original Health Connect
+        `client_record_id` so phone sync replaces in-place without duplicates, and optionally
+        replaces `sleep_stages` inside the calibrated window with `algo_calibrated` transitions.
         """
         st_ms = int(start_ts_ms)
         wk_ms = int(wakeup_ts_ms)
@@ -490,41 +551,92 @@ class HealthRawStore:
             raise ValueError("wakeup_ts_ms must be greater than start_ts_ms")
         eff_total = int(total_min) if total_min is not None else max(1, int(round((wk_ms - st_ms) / 60_000.0)))
         now = utc_now_iso()
+        stage_list = list(stages) if stages is not None else None
         with self._connect() as conn:
             prev = conn.execute(
                 "SELECT * FROM sleep_sessions WHERE device_id = ? AND start_ts_ms = ?",
                 (device_id, st_ms),
             ).fetchone()
-            into_bed = int(prev["into_bed_ts_ms"]) if (prev and prev["into_bed_ts_ms"] is not None) else st_ms
-            hrv_avg = prev["hrv_avg"] if prev else None
-            hrv_min = prev["hrv_min"] if prev else None
-            hrv_max = prev["hrv_max"] if prev else None
-            deep_min = None if clear_stages else (prev["deep_min"] if prev else None)
-            light_min = None if clear_stages else (prev["light_min"] if prev else None)
-            rem_min = None if clear_stages else (prev["rem_min"] if prev else None)
-            awake_min = None if clear_stages else (prev["awake_min"] if prev else None)
+            overlaps = conn.execute(
+                """
+                SELECT * FROM sleep_sessions
+                WHERE device_id = ?
+                  AND start_ts_ms != ?
+                  AND start_ts_ms < ?
+                  AND COALESCE(wakeup_ts_ms, start_ts_ms + COALESCE(total_min, 60) * 60000) > ?
+                ORDER BY start_ts_ms ASC
+                """,
+                (device_id, st_ms, wk_ms, st_ms),
+            ).fetchall()
+
+            anchor = prev if prev is not None else (overlaps[0] if overlaps else None)
+            into_bed = int(anchor["into_bed_ts_ms"]) if (anchor and anchor["into_bed_ts_ms"] is not None) else st_ms
+            eff_hrv_avg = hrv_avg if hrv_avg is not None else (anchor["hrv_avg"] if anchor else None)
+            eff_hrv_min = hrv_min if hrv_min is not None else (anchor["hrv_min"] if anchor else None)
+            eff_hrv_max = hrv_max if hrv_max is not None else (anchor["hrv_max"] if anchor else None)
+
+            if clear_stages and stage_list is None:
+                eff_deep = deep_min
+                eff_light = light_min
+                eff_rem = rem_min
+                eff_awake = awake_min
+            else:
+                eff_deep = deep_min if deep_min is not None else (anchor["deep_min"] if anchor else None)
+                eff_light = light_min if light_min is not None else (anchor["light_min"] if anchor else None)
+                eff_rem = rem_min if rem_min is not None else (anchor["rem_min"] if anchor else None)
+                eff_awake = awake_min if awake_min is not None else (anchor["awake_min"] if anchor else None)
+
+            # Preserve Health Connect client_record_id across onset boundary shifts so Android
+            # deleteRecords(clientRecordIdsList) replaces the previous session with zero duplicates.
+            eff_client_id = (client_record_id or "").strip() or None
+            if eff_client_id is None and prev is not None and prev["client_record_id"]:
+                eff_client_id = str(prev["client_record_id"])
+            if eff_client_id is None and overlaps:
+                for ov in overlaps:
+                    if ov["client_record_id"]:
+                        eff_client_id = str(ov["client_record_id"])
+                        break
+                if eff_client_id is None:
+                    eff_client_id = f"miband11:sleep:{int(overlaps[0]['start_ts_ms'])}"
+            if eff_client_id is None:
+                eff_client_id = f"miband11:sleep:{st_ms}"
+
+            # Remove superseded overlapping rows before inserting calibrated row
+            stage_lo = st_ms
+            stage_hi = wk_ms
+            for ov in overlaps:
+                ov_st = int(ov["start_ts_ms"])
+                ov_wk = int(ov["wakeup_ts_ms"] or (ov_st + int(ov["total_min"] or 60) * 60_000))
+                stage_lo = min(stage_lo, ov_st)
+                stage_hi = max(stage_hi, ov_wk)
+                conn.execute(
+                    "DELETE FROM sleep_sessions WHERE device_id = ? AND start_ts_ms = ?",
+                    (device_id, ov_st),
+                )
+
             conn.execute(
                 """
                 INSERT INTO sleep_sessions (
                     device_id, start_ts_ms, wakeup_ts_ms, into_bed_ts_ms, wake_date,
                     is_awake, total_min, deep_min, light_min, rem_min, awake_min,
-                    hrv_avg, hrv_min, hrv_max, source, updated_at
-                ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, 'manual_calibrated', ?)
+                    hrv_avg, hrv_min, hrv_max, client_record_id, source, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual_calibrated', ?)
                 ON CONFLICT(device_id, start_ts_ms) DO UPDATE SET
-                    wakeup_ts_ms   = excluded.wakeup_ts_ms,
-                    into_bed_ts_ms = excluded.into_bed_ts_ms,
-                    wake_date      = excluded.wake_date,
-                    is_awake       = 1,
-                    total_min      = excluded.total_min,
-                    deep_min       = excluded.deep_min,
-                    light_min      = excluded.light_min,
-                    rem_min        = excluded.rem_min,
-                    awake_min      = excluded.awake_min,
-                    hrv_avg        = excluded.hrv_avg,
-                    hrv_min        = excluded.hrv_min,
-                    hrv_max        = excluded.hrv_max,
-                    source         = 'manual_calibrated',
-                    updated_at     = excluded.updated_at
+                    wakeup_ts_ms     = excluded.wakeup_ts_ms,
+                    into_bed_ts_ms   = excluded.into_bed_ts_ms,
+                    wake_date        = excluded.wake_date,
+                    is_awake         = 1,
+                    total_min        = excluded.total_min,
+                    deep_min         = excluded.deep_min,
+                    light_min        = excluded.light_min,
+                    rem_min          = excluded.rem_min,
+                    awake_min        = excluded.awake_min,
+                    hrv_avg          = excluded.hrv_avg,
+                    hrv_min          = excluded.hrv_min,
+                    hrv_max          = excluded.hrv_max,
+                    client_record_id = excluded.client_record_id,
+                    source           = 'manual_calibrated',
+                    updated_at       = excluded.updated_at
                 """,
                 (
                     device_id,
@@ -533,16 +645,52 @@ class HealthRawStore:
                     into_bed,
                     wake_date,
                     eff_total,
-                    deep_min,
-                    light_min,
-                    rem_min,
-                    awake_min,
-                    hrv_avg,
-                    hrv_min,
-                    hrv_max,
+                    eff_deep,
+                    eff_light,
+                    eff_rem,
+                    eff_awake,
+                    eff_hrv_avg,
+                    eff_hrv_min,
+                    eff_hrv_max,
+                    eff_client_id,
                     now,
                 ),
             )
+
+            if stage_list is not None:
+                conn.execute(
+                    "DELETE FROM sleep_stages WHERE device_id = ? AND ts_ms >= ? AND ts_ms <= ?",
+                    (device_id, stage_lo, stage_hi),
+                )
+                if stage_list:
+                    conn.executemany(
+                        """
+                        INSERT INTO sleep_stages (device_id, ts_ms, stage_code, stage_name, source, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(device_id, ts_ms) DO UPDATE SET
+                            stage_code = excluded.stage_code,
+                            stage_name = excluded.stage_name,
+                            source     = excluded.source,
+                            updated_at = excluded.updated_at
+                        """,
+                        [
+                            (
+                                s.device_id,
+                                int(s.ts_ms),
+                                int(s.stage_code),
+                                str(s.stage_name),
+                                str(s.source or "algo_calibrated"),
+                                now,
+                            )
+                            for s in stage_list
+                        ],
+                    )
+            elif clear_stages:
+                conn.execute(
+                    "DELETE FROM sleep_stages WHERE device_id = ? AND ts_ms >= ? AND ts_ms <= ?",
+                    (device_id, stage_lo, stage_hi),
+                )
+
             row = conn.execute(
                 "SELECT * FROM sleep_sessions WHERE device_id = ? AND start_ts_ms = ?",
                 (device_id, st_ms),
@@ -552,7 +700,7 @@ class HealthRawStore:
     def upsert_sleep_stages(self, rows: Iterable[SleepStageRow]) -> int:
         now = utc_now_iso()
         batch = [
-            (r.device_id, r.ts_ms, r.stage_code, r.stage_name, r.source, now)
+            (r.device_id, int(r.ts_ms), int(r.stage_code), r.stage_name, r.source, now)
             for r in rows
         ]
         if not batch:
@@ -561,14 +709,52 @@ class HealthRawStore:
         INSERT INTO sleep_stages (device_id, ts_ms, stage_code, stage_name, source, updated_at)
         VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT(device_id, ts_ms) DO UPDATE SET
-            stage_code = excluded.stage_code,
-            stage_name = excluded.stage_name,
-            source     = excluded.source,
+            stage_code = CASE
+                           WHEN sleep_stages.source = 'algo_calibrated' AND excluded.source != 'algo_calibrated'
+                           THEN sleep_stages.stage_code
+                           ELSE excluded.stage_code
+                         END,
+            stage_name = CASE
+                           WHEN sleep_stages.source = 'algo_calibrated' AND excluded.source != 'algo_calibrated'
+                           THEN sleep_stages.stage_name
+                           ELSE excluded.stage_name
+                         END,
+            source     = CASE
+                           WHEN sleep_stages.source = 'algo_calibrated' AND excluded.source != 'algo_calibrated'
+                           THEN sleep_stages.source
+                           ELSE excluded.source
+                         END,
             updated_at = excluded.updated_at
         """
         with self._connect() as conn:
-            conn.executemany(sql, batch)
-        return len(batch)
+            dev_ids = sorted({item[0] for item in batch})
+            cal_ranges: dict[str, list[tuple[int, int]]] = {}
+            for dev in dev_ids:
+                crows = conn.execute(
+                    """
+                    SELECT start_ts_ms, wakeup_ts_ms, total_min
+                    FROM sleep_sessions
+                    WHERE device_id = ? AND source = 'manual_calibrated'
+                    """,
+                    (dev,),
+                ).fetchall()
+                cal_ranges[dev] = [
+                    (
+                        int(cr["start_ts_ms"]),
+                        int(cr["wakeup_ts_ms"] or (int(cr["start_ts_ms"]) + max(1, int(cr["total_min"] or 60)) * 60_000)),
+                    )
+                    for cr in crows
+                ]
+            filtered = []
+            for item in batch:
+                dev, ts_ms, src = item[0], item[1], item[4]
+                if src != "algo_calibrated" and cal_ranges.get(dev):
+                    if any(c_st <= ts_ms <= c_wk for c_st, c_wk in cal_ranges[dev]):
+                        continue
+                filtered.append(item)
+            if filtered:
+                conn.executemany(sql, filtered)
+        return len(filtered)
 
     def upsert_activity_minutes(self, rows: Iterable[ActivityMinuteRow]) -> int:
         now = utc_now_iso()
@@ -1190,7 +1376,8 @@ class HealthRawStore:
                     """
                     SELECT start_ts_ms, wakeup_ts_ms, into_bed_ts_ms, total_min,
                            deep_min, light_min, rem_min, awake_min,
-                           hrv_avg, hrv_min, hrv_max, wake_date
+                           hrv_avg, hrv_min, hrv_max, wake_date,
+                           client_record_id, source
                     FROM sleep_sessions
                     WHERE device_id = ?
                       AND (is_awake = 0 OR COALESCE(total_min, 0) > 0)
@@ -1205,7 +1392,8 @@ class HealthRawStore:
                     """
                     SELECT start_ts_ms, wakeup_ts_ms, into_bed_ts_ms, total_min,
                            deep_min, light_min, rem_min, awake_min,
-                           hrv_avg, hrv_min, hrv_max, wake_date
+                           hrv_avg, hrv_min, hrv_max, wake_date,
+                           client_record_id, source
                     FROM sleep_sessions
                     WHERE (is_awake = 0 OR COALESCE(total_min, 0) > 0)
                       AND wakeup_ts_ms IS NOT NULL
@@ -1259,6 +1447,10 @@ class HealthRawStore:
                     prev["hrv_min"] = min(prev["hrv_min"], int(h_min)) if prev.get("hrv_min") is not None else int(h_min)
                 if h_max is not None:
                     prev["hrv_max"] = max(prev["hrv_max"], int(h_max)) if prev.get("hrv_max") is not None else int(h_max)
+                if not prev.get("client_record_id") and r.get("client_record_id"):
+                    prev["client_record_id"] = str(r["client_record_id"])
+                if r.get("source") == "manual_calibrated":
+                    prev["source"] = "manual_calibrated"
                 prev["wake_date"] = r.get("wake_date") or prev["wake_date"]
             else:
                 merged.append(
@@ -1275,6 +1467,8 @@ class HealthRawStore:
                         "hrv_min": int(h_min) if h_min is not None else None,
                         "hrv_max": int(h_max) if h_max is not None else None,
                         "wake_date": r.get("wake_date") or "",
+                        "client_record_id": str(r["client_record_id"]) if r.get("client_record_id") else None,
+                        "source": str(r.get("source") or ""),
                     }
                 )
         return merged
