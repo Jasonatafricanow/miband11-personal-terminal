@@ -134,9 +134,25 @@ def _load_water_state(data_dir: Path) -> dict[str, Any]:
         return {}
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-        return raw if isinstance(raw, dict) else {}
+        if not isinstance(raw, dict):
+            return {}
     except Exception:
         return {}
+
+    # Cross-check persisted biological sleep cycle so stale water_state.json from a prior
+    # sleep cycle never leaks outdated cup counts into DeskCoach alerts.
+    cyc_path = Path(data_dir) / "sleep_cycle_state.json"
+    if cyc_path.is_file():
+        try:
+            cyc = json.loads(cyc_path.read_text(encoding="utf-8"))
+            active_key = str((cyc or {}).get("key") or "").strip() if isinstance(cyc, dict) else ""
+            raw_key = str(raw.get("cycleKey") or "").strip()
+            if active_key and raw_key and raw_key != active_key:
+                tgt = max(1, int(raw.get("target") or 8))
+                return {"cycleKey": active_key, "count": 0, "target": tgt, "remaining": tgt}
+        except Exception:
+            pass
+    return raw
 
 
 @dataclass(frozen=True)
@@ -146,6 +162,7 @@ class DeskAlert:
     app_name: str
     reason: str
     seated_min: int
+    launch_focus: bool = True
 
 
 class DeskCoach:
@@ -239,6 +256,7 @@ class DeskCoach:
         water_state: dict[str, Any] | None = None,
         stress_info: dict[str, Any] | None = None,
         local_day: str = "",
+        away_from_home: bool = False,
     ) -> DeskAlert | None:
         """Evaluate fused Band + PC + WorkBench + Water state; return a DeskAlert when due."""
         # Always reload disk state first so mark_break_taken() from another instance/process is respected.
@@ -274,26 +292,40 @@ class DeskCoach:
                 self._save_state()
             return None
 
-        # 1b. Sleep/Rest Silence Guard: if PC is NOT actively used, never alert when the wrist
-        # shows sleep-kind ticks (>=10%), near-zero micro-motion (<8%), or quiet low-HR resting —
-        # prevents buzzing during light/REM sleep or naps even if HR temporarily blips above threshold!
+        # 1b. Sleep/Rest Silence Guard: if PC is NOT actively used, never alert when the user is
+        # away from home/driving, or when the wrist shows sleep-kind ticks (>=8%), low micro-motion
+        # (<12%), or quiet resting HR (<= sleep_hr_cap) — prevents buzzing during daytime/afternoon
+        # sleep even if the PC is powered off/asleep (`pc is None`)!
+        if away_from_home and not pc_working:
+            if self._state.get("sedentaryStartTs") is not None or int(self._state.get("consecutiveAlerts") or 0) > 0:
+                self._state["sedentaryStartTs"] = None
+                self._state["consecutiveAlerts"] = 0
+                self._save_state()
+            return None
+
         slp_ratio = band_state.get("sleep_kind_ratio")
         mot_ratio = band_state.get("motion_ratio")
         hr_mean = band_state.get("hr_mean")
         rhr_ref = band_state.get("rhr_ref")
+        sleep_cap_ref = band_state.get("sleep_hr_cap")
+        eff_rest_hr_cap = float(
+            sleep_cap_ref
+            if sleep_cap_ref is not None
+            else (min(76.0, float(rhr_ref) + 5.0) if rhr_ref is not None else 73.0)
+        )
         steps_val = band_state.get("steps")
         kcal_val = band_state.get("kcal")
         if not pc_working:
             quiet_low_hr = (
                 (steps_val is None or int(steps_val) == 0)
-                and (kcal_val is None or int(kcal_val) <= 2)
+                and (kcal_val is None or int(kcal_val) <= 3)
                 and hr_mean is not None
                 and float(hr_mean) > 0
-                and float(hr_mean) <= float(rhr_ref if rhr_ref is not None else 68)
+                and float(hr_mean) <= eff_rest_hr_cap
             )
             likely_sleeping_or_resting = (
-                (slp_ratio is not None and float(slp_ratio) >= 0.10)
-                or (mot_ratio is not None and float(mot_ratio) < 0.08)
+                (slp_ratio is not None and float(slp_ratio) >= 0.08)
+                or (mot_ratio is not None and float(mot_ratio) < 0.12)
                 or quiet_low_hr
             )
             if likely_sleeping_or_resting:
@@ -369,7 +401,14 @@ class DeskCoach:
             return None
 
         consec = int(self._state.get("consecutiveAlerts") or 0)
-        cooldown_mult = 1.0 if consec <= 1 else (1.5 if consec == 2 else 2.0)
+        # When PC is offline/asleep (no desk proof), cap unacknowledged band-only alerts at 2
+        # so an overlooked alert during rest/nap/offline can never drain the watch battery all day.
+        if not pc_working and consec >= 2:
+            return None
+        if not pc_working and consec >= 1:
+            cooldown_mult = 2.0
+        else:
+            cooldown_mult = 1.0 if consec <= 1 else (1.5 if consec == 2 else 2.0)
         eff_cooldown_sec = self.cooldown_min * 60.0 * cooldown_mult
         last_alert = self._state.get("lastAlertTs")
         if last_alert is not None and (cur - float(last_alert)) < eff_cooldown_sec:
@@ -416,7 +455,8 @@ class DeskCoach:
 
         self._state["lastAlertTs"] = round(cur, 1)
         self._state["alertsToday"] = int(self._state.get("alertsToday") or 0) + 1
-        self._state["consecutiveAlerts"] = int(self._state.get("consecutiveAlerts") or 0) + 1
+        new_consec = int(self._state.get("consecutiveAlerts") or 0) + 1
+        self._state["consecutiveAlerts"] = new_consec
         self._save_state()
 
         reason = "high_stress" if high_stress else ("flow_cap" if in_deep_flow else ("pc_band_fused" if pc_working else "band_awake_sedentary"))
@@ -426,6 +466,7 @@ class DeskCoach:
             app_name="办公护航",
             reason=reason,
             seated_min=seated_int,
+            launch_focus=(new_consec <= 2),
         )
 
     def mark_break_taken(self, *, now_ts: float | None = None) -> None:

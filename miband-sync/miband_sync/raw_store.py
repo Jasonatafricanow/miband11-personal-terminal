@@ -138,6 +138,38 @@ CREATE TABLE IF NOT EXISTS mindfulness_sessions (
 CREATE INDEX IF NOT EXISTS idx_mindfulness_start
     ON mindfulness_sessions (start_ts_ms);
 
+CREATE TABLE IF NOT EXISTS sport_workouts (
+    device_id                 TEXT NOT NULL,
+    start_ts_ms               INTEGER NOT NULL,
+    end_ts_ms                 INTEGER NOT NULL,
+    duration_sec              INTEGER NOT NULL,
+    file_subtype              INTEGER NOT NULL DEFAULT 0,
+    xiaomi_type               INTEGER,
+    exercise_type             TEXT NOT NULL DEFAULT 'exercise_other',
+    title                     TEXT NOT NULL DEFAULT '运动训练',
+    calories                  INTEGER,
+    distance_m                INTEGER,
+    steps                     INTEGER,
+    hr_avg                    INTEGER,
+    hr_min                    INTEGER,
+    hr_max                    INTEGER,
+    pace_avg_sec_km           INTEGER,
+    speed_max_kmh             REAL,
+    training_effect_aerobic   REAL,
+    training_effect_anaerobic REAL,
+    workout_load              INTEGER,
+    recovery_hours            INTEGER,
+    vo2max                    INTEGER,
+    hr_zones_json             TEXT,
+    has_gps                   INTEGER NOT NULL DEFAULT 0,
+    gpx_path                  TEXT,
+    source                    TEXT NOT NULL DEFAULT 'band_sport',
+    updated_at                TEXT NOT NULL,
+    PRIMARY KEY (device_id, start_ts_ms)
+);
+CREATE INDEX IF NOT EXISTS idx_sport_workouts_start
+    ON sport_workouts (start_ts_ms);
+
 CREATE TABLE IF NOT EXISTS ingest_runs (
     id                  INTEGER PRIMARY KEY AUTOINCREMENT,
     received_at         TEXT NOT NULL,
@@ -267,6 +299,35 @@ class MindfulnessSessionRow:
     session_type: str = "breathing"
     hr_before: int | None = None
     hr_after: int | None = None
+
+
+@dataclass(frozen=True)
+class SportWorkoutRow:
+    device_id: str
+    start_ts_ms: int
+    end_ts_ms: int
+    duration_sec: int
+    file_subtype: int = 0
+    xiaomi_type: int | None = None
+    exercise_type: str = "exercise_other"
+    title: str = "运动训练"
+    calories: int | None = None
+    distance_m: int | None = None
+    steps: int | None = None
+    hr_avg: int | None = None
+    hr_min: int | None = None
+    hr_max: int | None = None
+    pace_avg_sec_km: int | None = None
+    speed_max_kmh: float | None = None
+    training_effect_aerobic: float | None = None
+    training_effect_anaerobic: float | None = None
+    workout_load: int | None = None
+    recovery_hours: int | None = None
+    vo2max: int | None = None
+    hr_zones_json: str | None = None
+    has_gps: int = 0
+    gpx_path: str | None = None
+    source: str = "band_sport"
 
 
 class HealthRawStore:
@@ -634,6 +695,103 @@ class HealthRawStore:
         with self._connect() as conn:
             conn.executemany(sql, batch)
         return len(batch)
+
+    def upsert_sport_workouts(self, rows: Iterable[SportWorkoutRow]) -> int:
+        now = utc_now_iso()
+        batch = [
+            (
+                r.device_id,
+                int(r.start_ts_ms),
+                max(int(r.end_ts_ms), int(r.start_ts_ms) + 1000),
+                max(1, int(r.duration_sec)),
+                int(r.file_subtype),
+                int(r.xiaomi_type) if r.xiaomi_type is not None else None,
+                str(r.exercise_type or "exercise_other"),
+                str(r.title or "运动训练"),
+                int(r.calories) if r.calories is not None and r.calories > 0 else None,
+                int(r.distance_m) if r.distance_m is not None and r.distance_m > 0 else None,
+                int(r.steps) if r.steps is not None and r.steps > 0 else None,
+                int(r.hr_avg) if r.hr_avg is not None and 20 <= r.hr_avg <= 240 else None,
+                int(r.hr_min) if r.hr_min is not None and 20 <= r.hr_min <= 240 else None,
+                int(r.hr_max) if r.hr_max is not None and 20 <= r.hr_max <= 240 else None,
+                int(r.pace_avg_sec_km) if r.pace_avg_sec_km is not None and r.pace_avg_sec_km > 0 else None,
+                round(float(r.speed_max_kmh), 2) if r.speed_max_kmh is not None and r.speed_max_kmh > 0 else None,
+                round(float(r.training_effect_aerobic), 1)
+                if r.training_effect_aerobic is not None and r.training_effect_aerobic > 0
+                else None,
+                round(float(r.training_effect_anaerobic), 1)
+                if r.training_effect_anaerobic is not None and r.training_effect_anaerobic > 0
+                else None,
+                int(r.workout_load) if r.workout_load is not None and r.workout_load > 0 else None,
+                int(r.recovery_hours) if r.recovery_hours is not None and r.recovery_hours > 0 else None,
+                int(r.vo2max) if r.vo2max is not None and 10 <= r.vo2max <= 100 else None,
+                r.hr_zones_json,
+                1 if r.has_gps else 0,
+                r.gpx_path,
+                str(r.source or "band_sport"),
+                now,
+            )
+            for r in rows
+            if int(r.start_ts_ms) > 0
+        ]
+        if not batch:
+            return 0
+        sql = """
+        INSERT INTO sport_workouts (
+            device_id, start_ts_ms, end_ts_ms, duration_sec, file_subtype, xiaomi_type,
+            exercise_type, title, calories, distance_m, steps, hr_avg, hr_min, hr_max,
+            pace_avg_sec_km, speed_max_kmh, training_effect_aerobic, training_effect_anaerobic,
+            workout_load, recovery_hours, vo2max, hr_zones_json, has_gps, gpx_path, source, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(device_id, start_ts_ms) DO UPDATE SET
+            end_ts_ms                 = MAX(sport_workouts.end_ts_ms, excluded.end_ts_ms),
+            duration_sec              = MAX(sport_workouts.duration_sec, excluded.duration_sec),
+            file_subtype              = CASE WHEN excluded.file_subtype > 0 THEN excluded.file_subtype ELSE sport_workouts.file_subtype END,
+            xiaomi_type               = COALESCE(excluded.xiaomi_type, sport_workouts.xiaomi_type),
+            exercise_type             = CASE WHEN excluded.xiaomi_type IS NOT NULL OR (sport_workouts.xiaomi_type IS NULL AND excluded.exercise_type != 'exercise_other') THEN excluded.exercise_type ELSE sport_workouts.exercise_type END,
+            title                     = CASE WHEN excluded.xiaomi_type IS NOT NULL OR (sport_workouts.xiaomi_type IS NULL AND excluded.exercise_type != 'exercise_other') THEN excluded.title ELSE sport_workouts.title END,
+            calories                  = COALESCE(excluded.calories, sport_workouts.calories),
+            distance_m                = COALESCE(MAX(sport_workouts.distance_m, excluded.distance_m), excluded.distance_m, sport_workouts.distance_m),
+            steps                     = COALESCE(excluded.steps, sport_workouts.steps),
+            hr_avg                    = COALESCE(excluded.hr_avg, sport_workouts.hr_avg),
+            hr_min                    = COALESCE(excluded.hr_min, sport_workouts.hr_min),
+            hr_max                    = COALESCE(excluded.hr_max, sport_workouts.hr_max),
+            pace_avg_sec_km           = COALESCE(excluded.pace_avg_sec_km, sport_workouts.pace_avg_sec_km),
+            speed_max_kmh             = COALESCE(excluded.speed_max_kmh, sport_workouts.speed_max_kmh),
+            training_effect_aerobic   = COALESCE(excluded.training_effect_aerobic, sport_workouts.training_effect_aerobic),
+            training_effect_anaerobic = COALESCE(excluded.training_effect_anaerobic, sport_workouts.training_effect_anaerobic),
+            workout_load              = COALESCE(excluded.workout_load, sport_workouts.workout_load),
+            recovery_hours            = COALESCE(excluded.recovery_hours, sport_workouts.recovery_hours),
+            vo2max                    = COALESCE(excluded.vo2max, sport_workouts.vo2max),
+            hr_zones_json             = COALESCE(excluded.hr_zones_json, sport_workouts.hr_zones_json),
+            has_gps                   = MAX(sport_workouts.has_gps, excluded.has_gps),
+            gpx_path                  = COALESCE(excluded.gpx_path, sport_workouts.gpx_path),
+            source                    = excluded.source,
+            updated_at                = excluded.updated_at
+        """
+        with self._connect() as conn:
+            conn.executemany(sql, batch)
+        return len(batch)
+
+    def list_sport_workouts(
+        self,
+        device_id: str,
+        *,
+        since_ms: int = 0,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT *
+                FROM sport_workouts
+                WHERE device_id = ? AND end_ts_ms > ?
+                ORDER BY start_ts_ms ASC
+                LIMIT ?
+                """,
+                (device_id, int(since_ms), int(limit)),
+            ).fetchall()
+            return [dict(r) for r in rows]
 
     def list_hrv_samples(
         self,
@@ -1139,10 +1297,10 @@ class HealthRawStore:
 
         rhr_vals = [int(r["hr_resting"]) for r in rhr_rows if r["hr_resting"] is not None]
         rhr = int(round(statistics.median(rhr_vals))) if rhr_vals else 66
-        # Resting HR is the daily floor; real Band 11 light/REM sleep HR averages ~rhr+4..+12 bpm
-        # while awake desk sitting averages ~75..100 bpm.
-        sleep_hr_thresh = min(max(rhr + 6, 66), 72)
-        sleep_hr_cap = min(max(rhr + 12, 72), 76)
+        # Resting HR is the daily floor; real Band 11 light/REM sleep HR averages ~rhr+4..+14 bpm
+        # (61..72 bpm when rhr=58) while awake desk sitting averages ~77..95 bpm.
+        sleep_hr_thresh = min(max(rhr + 7, 66), 72)
+        sleep_hr_cap = min(max(rhr + 14, 73), 77)
 
         def _classify_slice(grp: list[sqlite3.Row]) -> tuple[str, dict[str, Any]]:
             n = len(grp)
@@ -1198,7 +1356,8 @@ class HealthRawStore:
                 and (motion_ratio is None or motion_ratio <= 0.10)
             )
             if still_no_burn and (hr_mean == 0 or hr_mean <= sleep_hr_thresh):
-                return "SLEEP", metrics
+                if sleep_kind_ratio is None or sleep_kind_ratio >= 0.08 or hr_mean == 0 or hr_mean <= sleep_hr_thresh - 4:
+                    return "SLEEP", metrics
 
             strong_awake = (
                 kcal_sum >= 3
@@ -1309,6 +1468,7 @@ class HealthRawStore:
             "latest_ts_ms": latest_ts,
             "sleep_signal": sleep_signal,
             "sleep_hysteresis": sleep_hysteresis,
+            "sleep_hr_cap": sleep_hr_cap,
             "last_sleep_end_ts": round(last_sleep_end_ms / 1000.0, 1) if last_sleep_end_ms is not None else None,
             **metrics,
         }
@@ -1342,7 +1502,7 @@ class HealthRawStore:
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT ts_ms, steps, heart_rate, stress, active_calories, raw_intensity, raw_kind, is_worn
+                SELECT ts_ms, steps, heart_rate, spo2, stress, distance_cm, active_calories, raw_intensity, raw_kind, is_worn
                 FROM activity_minutes
                 WHERE device_id = ? AND ts_ms >= ? AND ts_ms <= ?
                 ORDER BY ts_ms ASC
@@ -1433,3 +1593,25 @@ class HealthRawStore:
         if row and row["ts_ms"] is not None:
             return int(row["ts_ms"])
         return None
+
+    def count_recent_spo2_samples(
+        self,
+        device_id: str,
+        *,
+        window_min: int = 25,
+        now_ms: int | None = None,
+    ) -> int:
+        """Count minute-level SpO2 readings in the last `window_min` minutes (detects stuck ALL_DAY mode)."""
+        cur_ms = int(datetime.now(timezone.utc).timestamp() * 1000) if now_ms is None else int(now_ms)
+        cutoff = cur_ms - int(window_min) * 60_000
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM activity_minutes
+                WHERE device_id = ? AND spo2 IS NOT NULL AND spo2 BETWEEN 50 AND 100
+                  AND ts_ms >= ? AND ts_ms <= ?
+                """,
+                (device_id, cutoff, cur_ms + 300_000),
+            ).fetchone()
+        return int(row["cnt"]) if row and row["cnt"] is not None else 0

@@ -333,3 +333,439 @@ def test_v6_sleep_hrv_manual_samples_and_schema_v2_alignment(tmp_path: Path, mon
     assert exp["bodyProfile"]["weightKg"] == 73.6
     assert len(exp["workouts"]) == 1 and exp["workouts"][0]["exerciseType"] == "strength_training"
     assert len(exp["mindfulnessSessions"]) == 1 and exp["mindfulnessSessions"][0]["sessionType"] == "breathing"
+
+
+def test_mobile_ota_outbox_version_gate_artifact_and_results(tmp_path):
+    from miband_sync.mobile_bridge import (
+        MOBILE_OUTBOX_FILE,
+        pop_mobile_outbox_commands,
+        read_mobile_artifact_json,
+        record_mobile_command_result,
+    )
+
+    cfg = _cfg(tmp_path)
+    (cfg.data_dir / "rpk").mkdir(parents=True, exist_ok=True)
+    rpk_bytes = b"PK\x03\x04fake-rpk-payload"
+    (cfg.data_dir / "rpk" / "com.jason.focus.debug.0.2.10.rpk").write_bytes(rpk_bytes)
+
+    # Artifact endpoint: valid + path traversal rejection
+    art = read_mobile_artifact_json(cfg, "com.jason.focus.debug.0.2.10.rpk")
+    assert art["ok"] is True and art["size"] == len(rpk_bytes)
+    assert base64.b64decode(art["dataB64"]) == rpk_bytes
+    assert read_mobile_artifact_json(cfg, "../authkey.txt")["ok"] is False
+    assert read_mobile_artifact_json(cfg, "authkey.txt")["ok"] is False
+
+    # Outbox version gating: v1.4.3 must NOT pop OTA commands; v1.4.4 pops them atomically
+    (cfg.data_dir / MOBILE_OUTBOX_FILE).write_text(
+        json.dumps(
+            {
+                "commands": [
+                    {
+                        "type": "install_rpk",
+                        "id": "job-focus-0210",
+                        "packageId": "com.jason.focus",
+                        "versionCode": 12,
+                        "filename": "com.jason.focus.debug.0.2.10.rpk",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert pop_mobile_outbox_commands(cfg.data_dir, app_version="1.4.3") == []
+    popped = pop_mobile_outbox_commands(cfg.data_dir, app_version="1.4.4")
+    assert len(popped) == 1 and popped[0]["id"] == "job-focus-0210"
+    assert pop_mobile_outbox_commands(cfg.data_dir, app_version="1.4.4") == []
+
+    # Result recording
+    r = record_mobile_command_result(cfg, {"id": "job-focus-0210", "type": "install_rpk", "ok": True, "detail": "done"})
+    assert r["ok"] is True and r["count"] == 1
+
+
+def test_day_activity_timeline_7source_fusion_and_non_overlapping_desk_work(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import zlib
+    from miband_sync.desk_coach import FocusSessionStore
+    from miband_sync.raw_store import MindfulnessSessionRow
+
+    cfg = replace(_cfg(tmp_path), nutrition_webhook_url="http://127.0.0.1:3456/api/health-webhook")
+    store = HealthRawStore(cfg.raw_db_path)
+
+    def _ms(iso: str) -> int:
+        return int(datetime.fromisoformat(iso).timestamp() * 1000)
+
+    # 1. Sleep with HRV (11:30 -> 17:00)
+    sl_s, sl_e = _ms("2026-12-16T11:30:00+08:00"), _ms("2026-12-16T17:00:00+08:00")
+    store.upsert_sleep_sessions(
+        [
+            SleepSessionRow(
+                cfg.device_id,
+                sl_s,
+                sl_e,
+                sl_s,
+                "2026-12-16",
+                1,
+                330,
+                70,
+                200,
+                50,
+                10,
+                "mobile_spp",
+                hrv_avg=54,
+                hrv_min=30,
+                hrv_max=92,
+            )
+        ]
+    )
+
+    # 2. High HR Alert binary (`00_09_00_v2.bin`) at 06:40..06:50 (>120 bpm, peak 150)
+    hr_s_sec = _ms("2026-12-16T06:40:00+08:00") // 1000
+    hr_e_sec = _ms("2026-12-16T06:50:00+08:00") // 1000
+    fid_hr = struct.pack("<IbBB", hr_s_sec, 32, 2, (0x09 << 2))
+    samples = struct.pack("<IB", hr_s_sec, 128) + struct.pack("<IB", hr_s_sec + 300, 150) + struct.pack("<IB", hr_e_sec, 132)
+    body_hr = fid_hr + b"\x00" + struct.pack("<IIBBH", hr_s_sec, hr_e_sec, 1, 120, 3) + samples
+    raw_hr = body_hr + struct.pack("<I", zlib.crc32(body_hr) & 0xFFFFFFFF)
+    raw_dir = cfg.data_dir / "raw_bin"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    (raw_dir / "20261215T160001_00_09_00_v2.bin").write_bytes(raw_hr)
+
+    # 3. Native Breathing mindfulness at 11:21..11:24 (106 -> 76 bpm)
+    br_s, br_e = _ms("2026-12-16T11:21:00+08:00"), _ms("2026-12-16T11:23:36+08:00")
+    store.upsert_mindfulness_sessions(
+        [MindfulnessSessionRow(cfg.device_id, br_s, br_e, 156, "band_breathing", "breathing", 106, 76)]
+    )
+
+    # 4. Kettlebell workout at 18:00..18:03
+    kb_end_sec = _ms("2026-12-16T18:03:00+08:00") / 1000.0
+    FocusSessionStore(cfg.data_dir).record_kettlebell_done(
+        reps=40, weight_kg=16, duration_sec=180, now_ts=kb_end_sec, local_day="2026-12-16"
+    )
+
+    # 5. Phone Wi-Fi Outing 08:25 -> 09:15 (should fuse 08:42 + 08:52 breakfast, NOT 03:50 snack!)
+    append_mobile_timeline_events(
+        cfg,
+        [
+            {"tsMs": _ms("2026-12-16T08:25:00+08:00"), "kind": "wifi_home_exit"},
+            {"tsMs": _ms("2026-12-16T09:15:00+08:00"), "kind": "wifi_home_enter"},
+        ],
+    )
+
+    # 6. Nutrition meals: 03:50 late-night snack (biological date 12-15!) + 08:42 & 08:52 breakfast
+    monkeypatch.setattr(
+        "miband_sync.mobile_bridge.fetch_health_connect_nutrition_bundle",
+        lambda _c, days=3: {
+            "meals": [
+                {
+                    "mealId": "m_snack",
+                    "date": "2026-12-15",
+                    "slot": "加餐",
+                    "name": "清汤瘦肉丸",
+                    "kcal": 312,
+                    "createdAtMs": _ms("2026-12-16T03:50:00+08:00"),
+                },
+                {
+                    "mealId": "m_bf1",
+                    "date": "2026-12-16",
+                    "slot": "早餐",
+                    "name": "红汤肉丝青菜面",
+                    "kcal": 475,
+                    "createdAtMs": _ms("2026-12-16T08:42:00+08:00"),
+                },
+                {
+                    "mealId": "m_bf2",
+                    "date": "2026-12-16",
+                    "slot": "早餐",
+                    "name": "煎饺",
+                    "kcal": 276,
+                    "createdAtMs": _ms("2026-12-16T08:52:00+08:00"),
+                },
+            ],
+            "bodyProfile": None,
+        },
+    )
+
+    # 7. PC active continuously from 03:00 to 07:30 (must split cleanly around 03:50 meal and 06:40 HR alert!)
+    pc_t0 = datetime.fromisoformat("2026-12-16T03:00:00+08:00").timestamp()
+    for m in range(0, 271, 4):
+        save_pc_presence(cfg.data_dir, {"host": "PC", "active": True, "idleSec": 10, "locked": False}, now_ts=pc_t0 + m * 60)
+
+    tl = build_day_activity_timeline(store, cfg, date_str="2026-12-16")
+    assert tl["ok"] is True
+    segs = tl["segments"]
+    by_kind = lambda k: [s for s in segs if s["kind"] == k]
+
+    # Sleep includes HRV
+    assert len(by_kind("sleep_main")) == 1
+    assert "HRV 54ms" in by_kind("sleep_main")[0]["title"]
+
+    # Outing absorbed 08:42+08:52 breakfast (751 kcal); only 03:50 snack remains standalone meal!
+    outings = by_kind("outing")
+    assert len(outings) == 1
+    assert "红汤肉丝青菜面+煎饺" in outings[0]["title"]
+    assert outings[0]["kcal"] == 751
+    meals = by_kind("meal")
+    assert len(meals) == 1
+    assert "清汤瘦肉丸" in meals[0]["title"] and meals[0]["kcal"] == 312
+
+    # Breathing, HR Alert, Workout all present
+    assert len(by_kind("breathing")) == 1 and "106→76" in by_kind("breathing")[0]["title"]
+    assert len(by_kind("hr_alert")) == 1 and by_kind("hr_alert")[0]["maxHr"] == 150
+    assert len(by_kind("workout")) == 1 and "壶铃" in by_kind("workout")[0]["title"]
+
+    # Desk work must NEVER overlap meal or hr_alert (split into 3 disjoint blocks: 03:00-03:50, 04:02-06:40, 06:50-07:30)
+    desks = by_kind("desk_work")
+    assert len(desks) == 3
+    non_desk = [s for s in segs if s["kind"] != "desk_work"]
+    for d in desks:
+        for o in non_desk:
+            assert d["endTsMs"] <= o["startTsMs"] or d["startTsMs"] >= o["endTsMs"]
+
+    # Summary matches
+    sm = tl["summary"]
+    assert sm["mealCount"] == 2
+    assert sm["intakeKcal"] == 1063
+    assert sm["hrAlertCount"] == 1
+    assert sm["sleepMin"] == 330
+    assert sm["outingMin"] == 50
+    assert sm["deskWorkMin"] > 200
+
+
+def test_day_timeline_car_bt_driving_splits_outing_and_returns_live(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path)
+    store = HealthRawStore(cfg.raw_db_path)
+
+    def _ms(iso: str) -> int:
+        return int(datetime.fromisoformat(iso).timestamp() * 1000)
+
+    append_mobile_timeline_events(
+        cfg,
+        [
+            {"tsMs": _ms("2026-12-16T08:15:00+08:00"), "kind": "wifi_home_exit"},
+            {"tsMs": _ms("2026-12-16T08:16:00+08:00"), "kind": "car_bt_connect", "place": "我的车"},
+            {"tsMs": _ms("2026-12-16T08:34:00+08:00"), "kind": "car_bt_disconnect", "place": "我的车"},
+            {"tsMs": _ms("2026-12-16T09:10:00+08:00"), "kind": "car_bt_connect", "place": "我的车"},
+            {"tsMs": _ms("2026-12-16T09:26:00+08:00"), "kind": "car_bt_disconnect", "place": "我的车"},
+            {"tsMs": _ms("2026-12-16T09:27:00+08:00"), "kind": "wifi_home_enter"},
+        ],
+    )
+    store.upsert_activity_minutes(
+        [
+            ActivityMinuteRow(cfg.device_id, _ms("2026-12-16T09:30:00+08:00"), "2026-12-16", 12, 78, 98, 35, 900, 1, None, 1, 1, "mobile_spp", is_worn=1)
+        ]
+    )
+    tl = build_day_activity_timeline(store, cfg, date_str="2026-12-16")
+    drives = [s for s in tl["segments"] if s["kind"] == "driving"]
+    outings = [s for s in tl["segments"] if s["kind"] == "outing"]
+    assert len(drives) == 2
+    assert len(outings) == 1
+    assert outings[0]["start"] == "08:34" and outings[0]["end"] == "09:10"
+    assert tl["summary"]["drivingMin"] == 34
+    assert tl["live"]["hr"] == 78 and tl["live"]["spo2"] == 98
+
+
+def test_main_sleep_cycle_water_rollover_preserves_daily_hc_and_resets_live(tmp_path: Path) -> None:
+    from zoneinfo import ZoneInfo
+    from miband_sync.band_bridge import load_water_daily_summary, sync_water_state_cycle
+    from miband_sync.desk_coach import _load_water_state
+
+    tz = ZoneInfo("Asia/Shanghai")
+    # Simulate stale pre-sleep water_state.json (7 cups from old cycle, before water_events.jsonl existed)
+    (tmp_path / "water_state.json").write_text(
+        json.dumps(
+            {
+                "cycleKey": "sleep:1797217200",
+                "count": 7,
+                "target": 8,
+                "remaining": 1,
+                "updatedAt": "2026-12-16T02:52:01Z",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "sleep_cycle_state.json").write_text(
+        json.dumps({"key": "sleep:1797412080", "resetCalendarDate": "2026-12-16"}),
+        encoding="utf-8",
+    )
+
+    # Even BEFORE sync_water_state_cycle runs, DeskCoach must not read stale cycle water
+    dc_wat = _load_water_state(tmp_path)
+    assert dc_wat["count"] == 0 and dc_wat["remaining"] == 8
+
+    # Roll water_state.json to new main-sleep cycle -> live resets to 0/8 while daily HC keeps 7 cups!
+    rolled = sync_water_state_cycle(tmp_path, "sleep:1797412080", tz=tz)
+    assert rolled["count"] == 0 and rolled["remaining"] == 8
+    on_disk = json.loads((tmp_path / "water_state.json").read_text(encoding="utf-8"))
+    assert on_disk["cycleKey"] == "sleep:1797412080" and on_disk["count"] == 0
+
+    daily = load_water_daily_summary(tmp_path, tz=tz, days=7)
+    assert any(d["dayDate"] == "2026-12-16" and d["count"] == 7 and d["volumeMl"] == 1750 for d in daily)
+
+
+def test_mobile_heartbeat_launch_rpk_autoclose_and_stuck_spo2_guard(tmp_path: Path, monkeypatch: Any) -> None:
+    import time as _time
+    from miband_sync import daemon as _daemon, mobile_bridge as _mb
+    from miband_sync.daemon import AutoPushCoordinator, AutoPushStateStore, SmartSpo2Scheduler
+
+    cfg = _cfg(tmp_path)
+    store = HealthRawStore(cfg.raw_db_path)
+    monkeypatch.setattr(band_bridge, "_get_json", lambda url, timeout=4.0: {})
+    monkeypatch.setattr(band_bridge, "_post_json", lambda url, payload, headers=None, timeout=4.0: {})
+    monkeypatch.setattr(_mb, "build_workbench_summary", lambda _c: {"ok": False})
+    monkeypatch.setattr(_daemon, "build_workbench_summary", lambda _c: {"ok": False})
+
+    now_ms = int(_time.time() * 1000)
+    # Seed awake sedentary band minutes + 2 recent SpO2 ticks (proving band is stuck in 10-min mode=2!)
+    rows = []
+    for i in range(20):
+        ts_m = now_ms - (20 - i) * 60_000
+        sp = 96 if i in (8, 18) else None
+        rows.append(
+            ActivityMinuteRow(
+                cfg.device_id, ts_m, datetime.now(cfg.tzinfo).strftime("%Y-%m-%d"),
+                0, 82, sp, 35, 0, 1, None, 1, 1, "mobile_spp", is_worn=1,
+            )
+        )
+    store.upsert_activity_minutes(rows)
+
+    # Mark SpO2 window closed 15 min ago in auto_push_state.json
+    st = AutoPushStateStore(cfg.data_dir / "auto_push_state.json")
+    coord = AutoPushCoordinator(st)
+    sched = SmartSpo2Scheduler(coord)
+    sched.mark_closed(now_wall=_time.time() - 900.0)
+
+    hb1 = record_mobile_heartbeat_and_poll_outbox(
+        store, cfg, {"host": "V2436A", "appVersion": "1.4.6", "connected": True, "battery": 88}
+    )
+    cmds1 = hb1["commands"]
+    # 1. Self-healing stuck SpO2 guard forces mode=0
+    assert any(c.get("type") == "set_spo2_mode" and c.get("mode") == 0 and c.get("reason") == "stuck_all_day_guard" for c in cmds1)
+    # 2. Watchface refresh uses `launch_rpk` (NOT broken `push_rpk`) and arms mobile autoClose
+    assert any(c.get("type") == "launch_rpk" and c.get("packageId") == "com.jason.healthband" for c in cmds1)
+    assert not any(c.get("type") == "push_rpk" for c in cmds1)
+
+    # 3. Immediate second heartbeat within 5-min cooldown must NOT spam launch_rpk or stuck_all_day_guard
+    hb2 = record_mobile_heartbeat_and_poll_outbox(
+        store, cfg, {"host": "V2436A", "appVersion": "1.4.6", "connected": True, "battery": 88}
+    )
+    assert not any(c.get("type") == "launch_rpk" for c in hb2["commands"])
+    assert not any(c.get("reason") == "stuck_all_day_guard" for c in hb2["commands"])
+
+    # 4. When QuickApp wakes and sends get_summary, proxy replies with autoClose=True and marks synced!
+    rep = proxy_mobile_rpk_command(store, cfg, package_id="com.jason.healthband", payload={"cmd": "get_summary"})
+    assert rep["ok"] is True
+    assert rep["reply"]["autoClose"] is True
+    # One-shot consumed: a manual get_summary right after must NOT autoClose!
+    rep2 = proxy_mobile_rpk_command(store, cfg, package_id="com.jason.healthband", payload={"cmd": "get_summary"})
+    assert rep2["reply"].get("autoClose") is not True
+
+
+def test_desk_coach_blocks_offline_sleep_and_away_and_caps_focus_launch(tmp_path: Path) -> None:
+    from miband_sync.desk_coach import DeskCoach
+
+    coach = DeskCoach(tmp_path, sedentary_min=55, cooldown_min=45)
+    t0 = 1_797_400_000.0
+
+    # 1. PC offline (None) + afternoon light sleep (HR=72, slp_k=0.09, mot=0.14) -> MUST block!
+    a_slp = coach.evaluate(
+        {
+            "state": "AWAKE_SEDENTARY",
+            "sedentary_minutes": 90,
+            "steps": 0,
+            "kcal": 2,
+            "hr_mean": 72.0,
+            "rhr_ref": 66,
+            "sleep_hr_cap": 73,
+            "sleep_kind_ratio": 0.09,
+            "motion_ratio": 0.14,
+        },
+        now_ts=t0,
+        pc_presence=None,
+        local_day="2026-12-16",
+    )
+    assert a_slp is None
+
+    # 2. Away from home -> MUST block!
+    a_away = coach.evaluate(
+        {
+            "state": "AWAKE_SEDENTARY",
+            "sedentary_minutes": 90,
+            "steps": 0,
+            "kcal": 8,
+            "hr_mean": 88.0,
+            "rhr_ref": 66,
+            "sleep_kind_ratio": 0.0,
+            "motion_ratio": 0.25,
+        },
+        now_ts=t0 + 1800,
+        pc_presence=None,
+        away_from_home=True,
+        local_day="2026-12-16",
+    )
+    assert a_away is None
+
+    # 3. PC actively working: 3 consecutive unacknowledged alerts -> 3rd sets launch_focus=False!
+    pc_active = {"ts": t0 + 3600, "active": True, "idleSec": 10, "locked": False}
+    awake_band = {
+        "state": "AWAKE_SEDENTARY",
+        "sedentary_minutes": 65,
+        "steps": 0,
+        "kcal": 10,
+        "hr_mean": 85.0,
+        "rhr_ref": 66,
+        "sleep_kind_ratio": 0.0,
+        "motion_ratio": 0.25,
+    }
+    a1 = coach.evaluate(awake_band, now_ts=t0 + 7200, pc_presence=pc_active, local_day="2026-12-16")
+    assert a1 is not None and a1.launch_focus is True
+    a2 = coach.evaluate(awake_band, now_ts=t0 + 7200 + 3000, pc_presence=pc_active, local_day="2026-12-16")
+    assert a2 is not None and a2.launch_focus is True
+    a3 = coach.evaluate(awake_band, now_ts=t0 + 7200 + 3000 + 4500, pc_presence=pc_active, local_day="2026-12-16")
+    assert a3 is not None and a3.launch_focus is False
+
+
+def test_v6_sleep_hdr_len_17_and_v4_is_worn_biometric_reconcile() -> None:
+    import zlib
+    from zoneinfo import ZoneInfo
+    from miband_sync.xiaomi_health import ActivityFileId, parse_activity_file
+
+    tz = ZoneInfo("Asia/Shanghai")
+
+    # 1. Mi Band 11 v6 SleepDetails with real hdr_len=17 (must decode stages & deep/light/rem!)
+    bed_sec = int(datetime.fromisoformat("2026-12-16T11:30:00+08:00").timestamp())
+    wake_sec = int(datetime.fromisoformat("2026-12-16T16:26:00+08:00").timestamp())
+    fid_sl = struct.pack("<IbBB", bed_sec, 32, 6, 0x21)
+    v6_hdr = bytes.fromhex("dffff4") + bytes([1]) + struct.pack("<II", bed_sec, wake_sec)
+    v6_hdr += bytes([0]) + b"\x00" * 9 + struct.pack("<II", bed_sec, wake_sec)
+    v6_hdr += struct.pack("<6HI4H", 55, 0, 55, 21, 81, 0, wake_sec, 81, 21, 0, 0)
+    pkt16_payload = bytes.fromhex("1600b700710094002000031600")
+    pkt16 = b"\xfb\xfa\xfc\xff" + bytes([17]) + struct.pack("<q", bed_sec) + bytes([0, 16, 0, 13]) + pkt16_payload
+    body_sl = fid_sl + b"\x00" + v6_hdr + pkt16
+    raw_sl = body_sl + struct.pack("<I", zlib.crc32(body_sl) & 0xFFFFFFFF)
+    pf_sl = parse_activity_file(ActivityFileId.from_bytes(fid_sl), raw_sl, device_id="miband11-test", tz=tz)
+    assert len(pf_sl.sleep_sessions) == 1
+    assert pf_sl.sleep_sessions[0].total_min == 183
+    assert pf_sl.sleep_sessions[0].light_min == 148
+    assert pf_sl.sleep_sessions[0].rem_min == 32
+    assert pf_sl.sleep_sessions[0].deep_min == 3
+
+    # 2. Mi Band 11 v4 DailyDetails where g6_low10 == 0 after BT switchover, yet HR=84 & SpO2=96 -> is_worn=1!
+    t0 = int(datetime.fromisoformat("2026-12-16T20:50:00+08:00").timestamp())
+    fid_v4 = struct.pack("<IbBB", t0, 32, 4, 0x00)
+    # Real 16B record from 20:50 (g6=0x0400 -> ri=1, low10=0; hr=0x4a=74; spo2=0x5f=95)
+    rec_worn = bytes.fromhex("0000010000004a0000045f0000000000")
+    # Truly off-wrist record (g6=0, hr=0, spo2=0, stress=0, steps=0)
+    rec_off = bytes.fromhex("000000e0000000000000000000000000")
+    body_v4 = fid_v4 + b"\x00" + bytes.fromhex("fffff8cfffff") + rec_worn + rec_off
+    raw_v4 = body_v4 + struct.pack("<I", zlib.crc32(body_v4) & 0xFFFFFFFF)
+    pf_v4 = parse_activity_file(ActivityFileId.from_bytes(fid_v4), raw_v4, device_id="miband11-test", tz=tz)
+    assert len(pf_v4.activity_minutes) == 2
+    assert pf_v4.activity_minutes[0].heart_rate == 74
+    assert pf_v4.activity_minutes[0].spo2 == 95
+    assert pf_v4.activity_minutes[0].is_worn == 1
+    assert pf_v4.activity_minutes[1].heart_rate is None
+    assert pf_v4.activity_minutes[1].is_worn == 0
+
+
+
+

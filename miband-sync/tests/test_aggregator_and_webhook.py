@@ -252,6 +252,16 @@ def test_nap_does_not_dilute_deep_sleep_pct_and_classifies_kind(tmp_path: Path) 
     assert rec.sleep_hours == 7.0  # 360 + 60 = 420 min
     assert rec.deep_sleep_pct == 25.0  # 90 / 360 = 25.0%, NOT diluted by unstaged nap (90 / 420 = 21.4%)
     assert [e["kind"] for e in rec.sleep_episodes] == ["main", "nap"]
+    built = rec.to_nutrition_event(source_prefix="miband11")
+    assert built is not None
+    ev, _ = built
+    assert len(ev["sleepEpisodes"]) == 2
+    assert ev["sleepEpisodes"][0]["kind"] == "main"
+    assert ev["sleepEpisodes"][0]["durationMin"] == 360
+    assert ev["sleepEpisodes"][0]["deepMin"] == 90
+    assert ev["sleepEpisodes"][1]["kind"] == "nap"
+    assert ev["sleepEpisodes"][1]["durationMin"] == 60
+    assert "deepMin" not in ev["sleepEpisodes"][1]
 
 
 def test_overlapping_multisource_sleep_deduplicates_without_double_counting(tmp_path: Path) -> None:

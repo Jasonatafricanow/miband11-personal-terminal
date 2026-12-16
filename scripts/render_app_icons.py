@@ -5,29 +5,19 @@ for all 4 Xiaomi Smart Band 11 Vela QuickApps.
 from __future__ import annotations
 
 import math
+import os
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFilter
 
 S = 384  # 4x supersampling canvas -> LANCZOS downsample to 96x96
 OUT_SIZE = 96
+ROOT = Path(__file__).resolve().parent.parent
 
 TARGETS = {
-    "health": [
-        Path(r"C:\projects\gadgetbridge-mi-band\band-health-rpk\src\common\logo.png"),
-        Path(r"C:\projects\miband11-personal-terminal\band-health-rpk\src\common\logo.png"),
-    ],
-    "workbench": [
-        Path(r"C:\projects\gadgetbridge-mi-band\band-workbench-rpk\src\common\logo.png"),
-        Path(r"C:\projects\miband11-personal-terminal\band-workbench-rpk\src\common\logo.png"),
-    ],
-    "focus": [
-        Path(r"C:\projects\gadgetbridge-mi-band\band-focus-rpk\src\common\logo.png"),
-        Path(r"C:\projects\miband11-personal-terminal\band-focus-rpk\src\common\logo.png"),
-    ],
-    "football": [
-        Path(r"C:\projects\gadgetbridge-mi-band\band-football-rpk\src\common\logo.png"),
-        Path(r"C:\projects\miband11-personal-terminal\band-football-rpk\src\common\logo.png"),
-    ],
+    "health": [ROOT / "band-health-rpk" / "src" / "common" / "logo.png"],
+    "workbench": [ROOT / "band-workbench-rpk" / "src" / "common" / "logo.png"],
+    "focus": [ROOT / "band-focus-rpk" / "src" / "common" / "logo.png"],
+    "football": [ROOT / "band-football-rpk" / "src" / "common" / "logo.png"],
 }
 
 
@@ -302,7 +292,7 @@ def main() -> None:
         x = 30 + idx * 128
         sheet.alpha_composite(icons[k], (x, 17))
         sheet.alpha_composite(icons[k], (x, 147))
-    preview = Path(r"C:\Users\Temp\.gemini\antigravity\brain\c904201d-8a4a-4d63-9b25-9544cd74e53a\scratch\app_icons_preview.png")
+    preview = Path(os.getenv("MIBAND_QA_DIR", str(Path(__file__).resolve().parent.parent / "build"))) / "app_icons_preview.png"
     preview.parent.mkdir(parents=True, exist_ok=True)
     sheet.save(preview, format="PNG")
     print(f"Preview sheet -> {preview}")

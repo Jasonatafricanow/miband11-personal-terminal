@@ -11,6 +11,7 @@ Byte-exact Python port of Gadgetbridge 2026.11.1:
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import struct
 import zlib
@@ -29,7 +30,9 @@ from .raw_store import (
     MindfulnessSessionRow,
     SleepSessionRow,
     SleepStageRow,
+    SportWorkoutRow,
 )
+from .xiaomi_sports import parse_workout_gps, parse_workout_summary
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +43,21 @@ SUBTYPE_ACTIVITY_DAILY = 0x00
 SUBTYPE_ACTIVITY_SLEEP_STAGES = 0x03
 SUBTYPE_ACTIVITY_MANUAL_SAMPLES = 0x06
 SUBTYPE_ACTIVITY_SLEEP = 0x08
+SUBTYPE_ACTIVITY_HR_ALERT = 0x09
+
+MANUAL_SAMPLE_TYPE_HR = 0x11
+MANUAL_SAMPLE_TYPE_SPO2 = 0x12
+MANUAL_SAMPLE_TYPE_STRESS = 0x13
+
+# Mi Band 11 native Breathing ("呼吸") sessions write continuous 1–2s HR streams
+# into `00_06_00_v2` (sample_type=0x11) rather than a dedicated file subtype.
+# Verified on real Mi Band 11 data:
+# - Manual HR spot-check: ~3 samples over 4s
+# - Native Breathing session: 90 samples over 156s (max internal gap 7s)
+BREATHING_MAX_GAP_SEC = 20
+BREATHING_MIN_DURATION_SEC = 45
+BREATHING_MIN_UNIQUE_SAMPLES = 15
+BREATHING_MAX_AVG_INTERVAL_SEC = 5.0
 
 DETAIL_DETAILS = 0x00
 DETAIL_SUMMARY = 0x01
@@ -112,6 +130,7 @@ class ActivityFileId:
             (TYPE_ACTIVITY, SUBTYPE_ACTIVITY_SLEEP_STAGES): "SLEEP_STAGES",
             (TYPE_ACTIVITY, SUBTYPE_ACTIVITY_MANUAL_SAMPLES): "MANUAL",
             (TYPE_ACTIVITY, SUBTYPE_ACTIVITY_SLEEP): "SLEEP",
+            (TYPE_ACTIVITY, SUBTYPE_ACTIVITY_HR_ALERT): "HR_ALERT",
         }.get((self.file_type, self.subtype), f"0x{self.subtype:02X}")
         dname = {
             DETAIL_DETAILS: "DETAILS",
@@ -153,7 +172,7 @@ class ActivityChunkAssembler:
 
         data = bytes(self._buf)
         self.reset()
-        if len(data) < 13:
+        if len(data) < 12:
             logger.warning("Assembled activity file too short (%d bytes)", len(data))
             return None
         calc_crc = zlib.crc32(data[:-4]) & 0xFFFFFFFF
@@ -176,6 +195,7 @@ class ParsedActivityFile:
     hrv_samples: list[HrvSampleRow] = field(default_factory=list)
     manual_samples: list[ManualSampleRow] = field(default_factory=list)
     mindfulness_sessions: list[MindfulnessSessionRow] = field(default_factory=list)
+    sport_workouts: list[SportWorkoutRow] = field(default_factory=list)
     raw_len: int = 0
 
 
@@ -385,8 +405,8 @@ def parse_sleep_details_with_hrv(
             data_len = (data[hdr_pos + 11] << 8) | data[hdr_pos + 12]
             payload_pos = hdr_pos + 13
 
-            # Reject false magic matches inside inline HR/SpO2 arrays
-            if hdr_len > 16 or ts_val < 1_000_000_000 or ts_val > 4_102_444_800 or payload_pos + data_len > end_limit:
+            # Reject false magic matches inside inline HR/SpO2 arrays (Mi Band 11 v6 uses hdr_len=17)
+            if hdr_len > 24 or ts_val < 1_000_000_000 or ts_val > 4_102_444_800 or payload_pos + data_len > end_limit:
                 pos = m_idx + 4
                 continue
 
@@ -545,6 +565,112 @@ def parse_manual_samples(
                 )
             )
     return rows
+
+
+def extract_breathing_sessions_from_manual_samples(
+    rows: list[ManualSampleRow],
+    *,
+    device_id: str,
+    source: str = "band_breathing",
+) -> list[MindfulnessSessionRow]:
+    """Infer native Mi Band 11 Breathing sessions from dense `sample_type=0x11` HR streams.
+
+    On Mi Band 11 (`miwear.watch.q66cn`), native Breathing ("呼吸") exercises do not emit
+    a separate activity file subtype; instead they append a continuous 1–2s HR stream
+    (`sample_type=0x11`) into the daily `00_06_00_v2` ManualSamples file. Normal manual
+    HR spot-checks last only ~3–15s (~3–6 samples), whereas a >=1 min Breathing session
+    produces >=15 distinct timestamps spanning >=45s with average cadence <=5s/sample.
+    """
+    hr_rows = [
+        r
+        for r in rows
+        if r.sample_type == MANUAL_SAMPLE_TYPE_HR and r.value is not None and 30 <= int(r.value) <= 220
+    ]
+    if len(hr_rows) < BREATHING_MIN_UNIQUE_SAMPLES:
+        return []
+    # Python's Timsort is stable: preserves intra-second band order for hr_before / hr_after.
+    hr_rows.sort(key=lambda r: r.ts_ms)
+
+    clusters: list[list[ManualSampleRow]] = []
+    cur: list[ManualSampleRow] = [hr_rows[0]]
+    for row in hr_rows[1:]:
+        gap_sec = (row.ts_ms - cur[-1].ts_ms) / 1000.0
+        if gap_sec <= BREATHING_MAX_GAP_SEC:
+            cur.append(row)
+        else:
+            clusters.append(cur)
+            cur = [row]
+    clusters.append(cur)
+
+    sessions: list[MindfulnessSessionRow] = []
+    for cl in clusters:
+        start_ms = cl[0].ts_ms
+        end_ms = cl[-1].ts_ms
+        duration_sec = int((end_ms - start_ms) // 1000)
+        unique_ts = len({r.ts_ms for r in cl})
+        if duration_sec < BREATHING_MIN_DURATION_SEC or unique_ts < BREATHING_MIN_UNIQUE_SAMPLES:
+            continue
+        avg_interval = duration_sec / max(1, unique_ts - 1)
+        if avg_interval > BREATHING_MAX_AVG_INTERVAL_SEC:
+            continue
+        sessions.append(
+            MindfulnessSessionRow(
+                device_id=device_id,
+                start_ts_ms=start_ms,
+                end_ts_ms=end_ms,
+                duration_sec=duration_sec,
+                source=source,
+                session_type="breathing",
+                hr_before=int(cl[0].value) if cl[0].value is not None else None,
+                hr_after=int(cl[-1].value) if cl[-1].value is not None else None,
+            )
+        )
+    return sessions
+
+
+def parse_hr_alert_file(data: bytes) -> dict[str, Any] | None:
+    """Decode Mi Band 11 High/Low Heart Rate Alert (`00_09_00_v2.bin`) into a summary dict.
+
+    Verified binary layout:
+    - bytes 0..7: ActivityFileId (7B) + 0x00 pad (1B)
+    - bytes 8..20: `<IIBBH` -> (start_sec, end_sec, alert_kind, threshold_bpm, sample_count)
+      where `alert_kind == 1` indicates High HR Alert (e.g. threshold=120 bpm).
+    - bytes 20..20+cnt*5: `cnt` 5-byte `<IB` `(ts_sec, hr_bpm)` samples
+    - trailing 4B: CRC-32
+    """
+    if len(data) < 24:
+        return None
+    calc_crc = zlib.crc32(data[:-4]) & 0xFFFFFFFF
+    exp_crc = struct.unpack_from("<I", data, len(data) - 4)[0]
+    if calc_crc != exp_crc:
+        return None
+    fid = ActivityFileId.from_bytes(data[:7])
+    if fid.file_type != TYPE_ACTIVITY or fid.subtype != SUBTYPE_ACTIVITY_HR_ALERT:
+        return None
+    start_sec, end_sec, kind, threshold, cnt = struct.unpack_from("<IIBBH", data, 8)
+    if not (1_500_000_000 <= start_sec <= 4_102_444_800) or end_sec < start_sec:
+        return None
+    end_limit = len(data) - 4
+    hrs: list[int] = []
+    pos = 20
+    for _ in range(cnt):
+        if pos + 5 > end_limit:
+            break
+        _ts, bpm = struct.unpack_from("<IB", data, pos)
+        pos += 5
+        if 20 <= bpm <= 240:
+            hrs.append(int(bpm))
+    return {
+        "startTsMs": int(start_sec) * 1000,
+        "endTsMs": max(int(end_sec), int(start_sec) + 1) * 1000,
+        "durationSec": max(1, int(end_sec - start_sec)),
+        "alertKind": "high_hr" if kind == 1 else f"hr_alert_{kind}",
+        "thresholdBpm": int(threshold),
+        "sampleCount": len(hrs),
+        "minHr": min(hrs) if hrs else None,
+        "maxHr": max(hrs) if hrs else None,
+        "avgHr": round(sum(hrs) / len(hrs), 1) if hrs else None,
+    }
 
 
 def parse_sleep_stages(
@@ -815,12 +941,16 @@ def parse_daily_details(
             if reader.is_valid(0):
                 energy = reader.get(0, 8)
 
+        g6_present = False
+        g6_low10 = 0
         if reader.next_group(16):
             # Band 11 v4 group 6: upper 6 bits = wrist micro-motion intensity (0..63),
-            # lower 10 bits = worn baseline (228 when worn, 0 when off-wrist/charging).
+            # lower 10 bits = hardware baseline (typically 228, but firmware may zero it after BT
+            # host switchover while still worn; reconciled with active PPG/steps below).
             g6 = reader.current_val
             raw_intensity = (g6 >> 10) & 0x3F
-            is_worn = 1 if (g6 & 0x3FF) > 0 else 0
+            g6_present = True
+            g6_low10 = g6 & 0x3FF
 
         if version >= 3:
             if reader.next_group(8):
@@ -831,6 +961,15 @@ def parse_daily_details(
                 if reader.is_valid(0):
                     v = reader.get(0, 8)
                     stress = v if 0 < v < 255 else None
+
+        if g6_present:
+            has_live_biometric = (
+                (hr is not None and 25 <= hr <= 230)
+                or (spo2 is not None and 50 <= spo2 <= 100)
+                or (stress is not None and 1 <= stress < 100)
+                or (steps is not None and steps > 0)
+            )
+            is_worn = 1 if (g6_low10 > 0 or has_live_biometric) else 0
 
         if extra_entry == 1 and reader.pos < end_limit:
             reader.pos += 1
@@ -869,9 +1008,26 @@ def parse_activity_file(
     device_id: str,
     tz: ZoneInfo,
     source: str = "nas_ble",
+    gpx_dir: Path | None = None,
 ) -> ParsedActivityFile:
     out = ParsedActivityFile(file_id=file_id, parser_name="unhandled", raw_len=len(data))
     if file_id.file_type != TYPE_ACTIVITY:
+        if file_id.file_type == TYPE_SPORTS:
+            if file_id.detail_type == DETAIL_SUMMARY:
+                out.parser_name = "WorkoutSummaryParser"
+                w_row = parse_workout_summary(file_id, data, device_id=device_id, source=source)
+                if w_row is not None:
+                    out.sport_workouts.append(w_row)
+            elif file_id.detail_type == DETAIL_GPS_TRACK:
+                out.parser_name = "WorkoutGpsParser"
+                g_row, _pts = parse_workout_gps(
+                    file_id, data, device_id=device_id, gpx_dir=gpx_dir, source=source
+                )
+                if g_row is not None:
+                    out.sport_workouts.append(g_row)
+            else:
+                out.parser_name = "WorkoutDetailsArchived"
+            return out
         out.parser_name = "sports_archived"
         return out
 
@@ -890,6 +1046,13 @@ def parse_activity_file(
         out.manual_samples = parse_manual_samples(
             file_id, data, device_id=device_id, source=source
         )
+        out.mindfulness_sessions = extract_breathing_sessions_from_manual_samples(
+            out.manual_samples, device_id=device_id, source="band_breathing"
+        )
+    elif file_id.subtype == SUBTYPE_ACTIVITY_HR_ALERT:
+        # Mi Band 11 High/Low HR Alert (`00_09_00_v2`): header <IIBBH (start, end, kind, threshold, cnt)
+        # followed by `cnt` 5-byte <IB (ts_sec, hr_bpm) samples. Archived losslessly in raw_bin/.
+        out.parser_name = "HrAlertArchived"
     elif file_id.subtype == SUBTYPE_ACTIVITY_DAILY and file_id.detail_type == DETAIL_SUMMARY:
         out.parser_name = "DailySummaryParser"
         row = parse_daily_summary(file_id, data, device_id=device_id, tz=tz, source=source)
@@ -916,6 +1079,7 @@ def commit_parsed_files(
     hrv_rows: list[HrvSampleRow] = []
     manual_rows: list[ManualSampleRow] = []
     mindfulness_rows: list[MindfulnessSessionRow] = []
+    sport_rows: list[SportWorkoutRow] = []
     affected: set[str] = set()
 
     for pf in parsed_files:
@@ -926,6 +1090,7 @@ def commit_parsed_files(
         hrv_rows.extend(pf.hrv_samples)
         manual_rows.extend(pf.manual_samples)
         mindfulness_rows.extend(pf.mindfulness_sessions)
+        sport_rows.extend(pf.sport_workouts)
 
     for s in sleep_rows:
         affected.add(s.wake_date)
@@ -943,6 +1108,7 @@ def commit_parsed_files(
     c_hrv = store.upsert_hrv_samples(hrv_rows)
     c_man = store.upsert_manual_samples(manual_rows)
     c_mind = store.upsert_mindfulness_sessions(mindfulness_rows)
+    c_sport = store.upsert_sport_workouts(sport_rows)
 
     counts = {
         "files": len(parsed_files),
@@ -953,6 +1119,7 @@ def commit_parsed_files(
         "hrv_samples": c_hrv,
         "manual_samples": c_man,
         "mindfulness_sessions": c_mind,
+        "sport_workouts": c_sport,
         "affected_dates": sorted(affected),
     }
     store.record_ingest_run(
@@ -965,6 +1132,45 @@ def commit_parsed_files(
     return counts
 
 
+def save_raw_activity_bin(raw_dir: Path, fid: ActivityFileId, data: bytes) -> Path:
+    """Losslessly archive a MiWear `.bin` file without letting empty 12B tombstones overwrite real data.
+
+    - Empty 12-byte files (`7B file_id + 1B pad + 4B CRC`, 0B payload) never clobber an existing
+      non-empty file with the same `fid.filename`.
+    - Incremental same-day `00_06_00_v2` (`MANUAL_SAMPLES`) batches emitted after a prior ACK are
+      preserved alongside the original file as `<stem>_inc_<sha8>.bin` so `reparse_raw_bin_dir`
+      retains every batch losslessly.
+    - Fixed-size `DailySummary` (`dt=1`) always overwrites with the latest snapshot; growing
+      `DailyDetails` (`dt=0`) overwrites only when `len(data) >= existing_size`.
+    """
+    raw_dir = Path(raw_dir)
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    target = raw_dir / fid.filename
+    if not target.exists():
+        target.write_bytes(data)
+        return target
+
+    existing = target.read_bytes()
+    if existing == data:
+        return target
+    if len(data) <= 12 and len(existing) > 12:
+        return target
+
+    if fid.file_type == TYPE_ACTIVITY and fid.subtype == SUBTYPE_ACTIVITY_MANUAL_SAMPLES and len(existing) > 12:
+        digest = hashlib.sha256(data).hexdigest()[:8]
+        inc_path = raw_dir / f"{target.stem}_inc_{digest}.bin"
+        if not inc_path.exists():
+            inc_path.write_bytes(data)
+        return inc_path
+
+    if fid.file_type == TYPE_ACTIVITY and fid.subtype == SUBTYPE_ACTIVITY_DAILY and fid.detail_type == DETAIL_DETAILS:
+        if len(data) < len(existing):
+            return target
+
+    target.write_bytes(data)
+    return target
+
+
 def reparse_raw_bin_dir(
     store: HealthRawStore,
     raw_dir: Path,
@@ -973,22 +1179,25 @@ def reparse_raw_bin_dir(
     tz: ZoneInfo,
     subtypes: set[int] | None = None,
     source: str = "raw_bin_reparse",
+    gpx_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Re-parse archived `.bin` files in `raw_dir` (e.g. to backfill Sleep HRV v6 & manual samples)."""
+    """Re-parse archived `.bin` files in `raw_dir` (e.g. to backfill Sleep HRV v6, manual samples & sports)."""
     parsed: list[ParsedActivityFile] = []
     if not Path(raw_dir).is_dir():
-        return {"files": 0, "hrv_samples": 0, "manual_samples": 0}
+        return {"files": 0, "hrv_samples": 0, "manual_samples": 0, "sport_workouts": 0}
     for p in sorted(Path(raw_dir).glob("*.bin")):
         try:
             data = p.read_bytes()
-            if len(data) < 13:
+            if len(data) < 12:
                 continue
             fid = ActivityFileId.from_bytes(data[:7])
             if not fid.is_valid:
                 continue
             if subtypes is not None and fid.subtype not in subtypes:
                 continue
-            parsed.append(parse_activity_file(fid, data, device_id=device_id, tz=tz, source=source))
+            parsed.append(
+                parse_activity_file(fid, data, device_id=device_id, tz=tz, source=source, gpx_dir=gpx_dir)
+            )
         except Exception as exc:
             logger.warning("Skip reparse %s: %s", p.name, exc)
     if not parsed:

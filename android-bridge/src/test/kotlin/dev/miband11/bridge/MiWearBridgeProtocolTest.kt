@@ -161,6 +161,7 @@ class MiWearBridgeProtocolTest {
                                 }
                                 val cmd = MiWearProto.decodeCommand(raw)
                                 if (cmd.cmdType == MiWearProto.CMD_TYPE_AUTH && cmd.subtype == MiWearProto.AUTH_SUBTYPE_NONCE) {
+                                    assertEquals(0, f.seq) // First DATA frame MUST have seq=0 (SessionConfig does not consume seq)
                                     val devHmac = MiWearCrypto.hmacSha256(sk.decryptionKey, devNonce + appNonce)
                                     val dv = MiWearProto.pbBytes(1, devNonce) + MiWearProto.pbBytes(2, devHmac)
                                     val resp = MiWearProto.encodeCommand(MiWearProto.CMD_TYPE_AUTH, MiWearProto.AUTH_SUBTYPE_NONCE, auth = MiWearProto.pbBytes(31, dv))

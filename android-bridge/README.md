@@ -8,8 +8,8 @@ Zero-dependency Kotlin port of the Mi Band 11 (`miwear.watch.q66cn`, firmware `4
 | :--- | :--- |
 | `src/main/kotlin/dev/miband11/bridge/MiWearCrypto.kt` | `HKDF-SHA256` session key derivation, inline RFC 3610 `AES-128-CCM` (4B tag, zero BouncyCastle dep), `AES-128-CTR`, AuthKey parser |
 | `src/main/kotlin/dev/miband11/bridge/MiWearV2Frame.kt` | `CRC-16/ARC`, V1 wake packet, V2 frame encoder, resilient `V2StreamDecoder`, Channel-5 `ActivityChunkAssembler` (CRC-32) |
-| `src/main/kotlin/dev/miband11/bridge/MiWearProto.kt` | Zero-dep Proto2 wire codec for Auth, Battery, Health (`FETCH_TODAY`/`PAST`/`REQUEST`/`ACK`/`SET_SPO2`), RPK (`subtype 4/6/7/8/9`), and Native Notifications |
-| `src/main/kotlin/dev/miband11/bridge/MiWearSppSession.kt` | Complete transport-agnostic SPPv2 session with safe `ackActivityFiles()` (never ACKs live `<20m` DailyDetails chunks) and transparent RPK callback |
+| `src/main/kotlin/dev/miband11/bridge/MiWearProto.kt` | Zero-dep Proto2 wire codec for Auth, Battery, Health (`FETCH_TODAY`/`PAST`/`REQUEST`/`ACK`/`SET_SPO2`), RPK (`subtype 4/6/7/8/9`), Native Notifications (with screen-on), DataUpload OTA (RPK/WatchFace), and Connected-GPS workout relay |
+| `src/main/kotlin/dev/miband11/bridge/MiWearSppSession.kt` | Complete transport-agnostic SPPv2 session (verified live on Android 15 / OriginOS 5): consumes `SessionConfig seq=0`, atomic V2 TX seq, safe `ackActivityFiles()`, transparent RPK callback, notification forwarding, wireless OTA upload, and on-demand Connected-GPS |
 | `src/android/AndroidRfcommProbe.kt` | Android 15 (OriginOS 5 / vivo X Fold5) BT Classic RFCOMM Channel 5 probe & `BluetoothSocketSppTransport` |
 | `src/test/kotlin/dev/miband11/bridge/MiWearBridgeProtocolTest.kt` | Byte-for-byte cross-language golden vector tests verified against Python `miband-sync` + full mocked SPPv2 handshake & RPK round-trip |
 

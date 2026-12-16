@@ -1,11 +1,16 @@
 package dev.miband11.bridge
 
 import java.io.Closeable
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.zip.CRC32
 
 /**
  * Minimal byte-stream transport abstraction implemented by Android RFCOMM `BluetoothSocket`
@@ -32,6 +37,10 @@ class MiWearSppSession(
     private val phoneName: String = "Android-Bridge",
     private val phoneApiLevel: Float = 35.0f,
     private val onWearRpkMessage: ((MiWearProto.RpkAppRef, ByteArray) -> ByteArray?)? = null,
+    private val onWorkoutOpen: ((MiWearProto.WorkoutOpenRequest) -> Unit)? = null,
+    private val onWorkoutStatus: ((MiWearProto.WorkoutStatusEvent) -> Unit)? = null,
+    private val onWorkoutLiveStats: ((MiWearProto.WorkoutLiveStats) -> Unit)? = null,
+    private val onDiagnosticLog: ((String) -> Unit)? = null,
 ) : Closeable {
 
     private val decoder = V2StreamDecoder()
@@ -48,13 +57,27 @@ class MiWearSppSession(
         private set
 
     private var readerThread: Thread? = null
+    private val pendingAcks = ConcurrentHashMap<Int, CompletableFuture<Boolean>>()
+    @Volatile private var v1ReadyFuture: CompletableFuture<Unit>? = null
     @Volatile private var sessionReadyFuture: CompletableFuture<Unit>? = null
     @Volatile private var authFuture: CompletableFuture<Unit>? = null
     @Volatile private var batteryFuture: CompletableFuture<MiWearProto.BatteryInfo?>? = null
     @Volatile private var rpkListFuture: CompletableFuture<List<MiWearProto.RpkAppRef>>? = null
+    @Volatile private var rpkInstallFuture: CompletableFuture<Int?>? = null
+    @Volatile private var rpkInstalledFuture: CompletableFuture<Unit>? = null
+    @Volatile private var wfInstallFuture: CompletableFuture<Int?>? = null
+    @Volatile private var dataUploadAckFuture: CompletableFuture<MiWearProto.DataUploadAck>? = null
     @Volatile private var fetchTodayFuture: CompletableFuture<List<ActivityFileId>>? = null
     @Volatile private var fetchPastFuture: CompletableFuture<List<ActivityFileId>>? = null
     @Volatile private var activityFileFuture: CompletableFuture<Pair<ActivityFileId, ByteArray>>? = null
+
+    private data class RawCommandWaiter(
+        val expectCmdType: Int,
+        val expectSubtype: Int?,
+        val future: CompletableFuture<ByteArray>,
+    )
+
+    @Volatile private var rawCommandWaiter: RawCommandWaiter? = null
 
     fun startReader() {
         if (!running.compareAndSet(false, true)) return
@@ -80,11 +103,17 @@ class MiWearSppSession(
 
     fun authenticate(timeoutMs: Long = 10_000L, fixedAppNonce: ByteArray? = null) {
         startReader()
+        val v1Ready = CompletableFuture<Unit>()
+        v1ReadyFuture = v1Ready
+        writeRaw(MiWearV2Frame.V1_VERSION_REQUEST)
+        // Wait for real band V1 version reply (0xBA 0xDC 0xFE ... 0xEF), with short fallback for mocks
+        runCatching { v1Ready.get(minOf(600L, timeoutMs), TimeUnit.MILLISECONDS) }
+        v1ReadyFuture = null
+
         val sReady = CompletableFuture<Unit>()
         sessionReadyFuture = sReady
-        writeRaw(MiWearV2Frame.V1_VERSION_REQUEST)
-        Thread.sleep(150)
-        writeRaw(MiWearV2Frame.encodeSessionConfigStart(nextSeq()))
+        // SessionConfig MUST use seq=0 WITHOUT consuming seqGen so the first V2 DATA frame starts at seq=0
+        writeRaw(MiWearV2Frame.encodeSessionConfigStart(0))
         sReady.get(timeoutMs, TimeUnit.MILLISECONDS)
 
         val nonce = fixedAppNonce ?: ByteArray(16).also { SecureRandom().nextBytes(it) }
@@ -159,8 +188,29 @@ class MiWearSppSession(
         sendCommand(MiWearProto.encodeHealthSetSpo2(mode), encrypted = true)
     }
 
-    fun sendNotification(title: String, body: String, appName: String = "办公护航", notifId: Int = 1, timestamp: String = "") {
-        sendCommand(MiWearProto.encodeNotificationPush(title, body, appName = appName, notifId = notifId, timestamp = timestamp), encrypted = true)
+    fun setNotificationScreenOn(enabled: Boolean = true) {
+        val seq = sendCommand(MiWearProto.encodeNotificationScreenOn(enabled), encrypted = true)
+        onDiagnosticLog?.invoke("TX notif screen_on=$enabled seq=$seq")
+    }
+
+    fun sendNotification(
+        title: String,
+        body: String,
+        appName: String = "办公护航",
+        pkg: String = "nodomain.freeyourgadget.gadgetbridge",
+        notifId: Int = 1,
+        timestamp: String = "",
+    ) {
+        val cmdBytes = MiWearProto.encodeNotificationPush(
+            title = title,
+            body = body,
+            appName = appName,
+            pkg = pkg,
+            notifId = notifId,
+            timestamp = timestamp,
+        )
+        val seq = sendCommand(cmdBytes, encrypted = true)
+        onDiagnosticLog?.invoke("TX notif seq=$seq id=$notifId pkg=$pkg bytes=${cmdBytes.size}")
     }
 
     fun sendRpkMessage(ref: MiWearProto.RpkAppRef, payload: ByteArray) {
@@ -173,6 +223,191 @@ class MiWearSppSession(
         sendCommand(MiWearProto.encodeRpkLaunch(ref), encrypted = true)
     }
 
+    fun sendWorkoutOpenReply(
+        code: Int,
+        selectedVersion: Int = MiWearProto.WORKOUT_PROTOCOL_VERSION,
+        gpsAccuracy: Int = MiWearProto.GPS_ACCURACY_HIGH,
+    ) {
+        val seq = sendCommand(
+            MiWearProto.encodeWorkoutOpenReply(code = code, selectedVersion = selectedVersion, gpsAccuracy = gpsAccuracy),
+            encrypted = true,
+        )
+        onDiagnosticLog?.invoke("TX WorkoutOpenReply seq=$seq code=$code ver=$selectedVersion acc=$gpsAccuracy")
+    }
+
+    fun sendWorkoutLocation(
+        timestampSec: Long,
+        latitude: Double,
+        longitude: Double,
+        altitude: Double = 0.0,
+        speedMps: Float = 0f,
+        bearingDeg: Float = 0f,
+        accuracyM: Float? = null,
+    ) {
+        sendCommand(
+            MiWearProto.encodeWorkoutLocation(
+                timestampSec = timestampSec,
+                latitude = latitude,
+                longitude = longitude,
+                altitude = altitude,
+                speedMps = speedMps,
+                bearingDeg = bearingDeg,
+                accuracyM = accuracyM,
+            ),
+            encrypted = true,
+        )
+    }
+
+    /**
+     * Send an arbitrary NAS-encoded MiWear protobuf command and optionally await the raw decrypted
+     * reply matching `(expectCmdType, expectSubtype)` (e.g. `DisplayItems GET/SET (2, 29/30)`).
+     */
+    fun sendRawCommandAndWait(
+        cmdBytes: ByteArray,
+        expectCmdType: Int? = null,
+        expectSubtype: Int? = null,
+        timeoutMs: Long = 5_000L,
+    ): ByteArray? {
+        val waiter = if (expectCmdType != null) {
+            RawCommandWaiter(expectCmdType, expectSubtype, CompletableFuture()).also { rawCommandWaiter = it }
+        } else {
+            null
+        }
+        return try {
+            val seq = sendCommand(cmdBytes, encrypted = true)
+            onDiagnosticLog?.invoke("TX raw cmd seq=$seq bytes=${cmdBytes.size} expect=($expectCmdType,$expectSubtype)")
+            waiter?.future?.get(timeoutMs.coerceIn(500L, 20_000L), TimeUnit.MILLISECONDS)
+        } finally {
+            if (waiter != null && rawCommandWaiter === waiter) {
+                rawCommandWaiter = null
+            }
+        }
+    }
+
+    /**
+     * Byte-exact Kotlin port of `xiaomi_v2.py:_upload_data_bytes` over `CHANNEL_DATA (2)` with
+     * per-chunk V2 ACK/NACK retransmission (up to 3 attempts per chunk).
+     */
+    fun uploadDataBytes(uploadType: Int, rawBytes: ByteArray, timeoutMs: Long = 45_000L) {
+        val md5 = MessageDigest.getInstance("MD5").digest(rawBytes)
+        val ackFut = CompletableFuture<MiWearProto.DataUploadAck>()
+        dataUploadAckFuture = ackFut
+        sendCommand(MiWearProto.encodeDataUploadRequest(uploadType, md5, rawBytes.size), encrypted = true)
+        val ack = ackFut.get(minOf(10_000L, timeoutMs), TimeUnit.MILLISECONDS)
+        if (ack.errno != 0) {
+            error("Band rejected data upload: errno=${ack.errno}")
+        }
+        val chunkSize = ack.chunkSize.coerceAtLeast(128)
+        val resumePos = ack.resumePos.coerceIn(0, rawBytes.size)
+        val tailLen = rawBytes.size - resumePos
+        val body = ByteBuffer.allocate(2 + 16 + 4 + tailLen).order(ByteOrder.LITTLE_ENDIAN)
+            .put(0)
+            .put((uploadType and 0xFF).toByte())
+            .put(md5)
+            .putInt(rawBytes.size)
+            .put(rawBytes, resumePos, tailLen)
+            .array()
+        val crc = CRC32().apply { update(body) }.value
+        val payload = ByteBuffer.allocate(body.size + 4).order(ByteOrder.LITTLE_ENDIAN)
+            .put(body)
+            .putInt(crc.toInt())
+            .array()
+
+        val partSize = (chunkSize - 4).coerceAtLeast(64)
+        val totalParts = (payload.size + partSize - 1) / partSize
+        onDiagnosticLog?.invoke("OTA upload type=$uploadType bytes=${payload.size} parts=$totalParts chunk=$chunkSize")
+
+        for (idx in 0 until totalParts) {
+            val partNum = idx + 1
+            val start = idx * partSize
+            val end = minOf(start + partSize, payload.size)
+            val chunk = ByteBuffer.allocate(4 + (end - start)).order(ByteOrder.LITTLE_ENDIAN)
+                .putShort(totalParts.toShort())
+                .putShort(partNum.toShort())
+                .put(payload, start, end - start)
+                .array()
+
+            var ackOk = false
+            for (attempt in 1..3) {
+                val seqAck = CompletableFuture<Boolean>()
+                val seq = sendDataChannelChunk(chunk, seqAck)
+                val res = runCatching {
+                    seqAck.get(minOf(10_000L, timeoutMs), TimeUnit.MILLISECONDS)
+                }.getOrNull()
+                pendingAcks.remove(seq, seqAck)
+                if (res == true) {
+                    ackOk = true
+                    break
+                }
+                onDiagnosticLog?.invoke("OTA part $partNum/$totalParts retry=$attempt seq=$seq res=$res")
+            }
+            if (!ackOk) {
+                error("OTA upload failed at part $partNum/$totalParts")
+            }
+        }
+    }
+
+    /** Install or upgrade a Vela `.rpk` directly onto Mi Band 11 over SPPv2. */
+    fun installRpk(
+        appId: String,
+        versionCode: Int,
+        rawBytes: ByteArray,
+        timeoutMs: Long = 45_000L,
+    ): List<MiWearProto.RpkAppRef> {
+        val statusFut = CompletableFuture<Int?>()
+        val doneFut = CompletableFuture<Unit>()
+        rpkInstallFuture = statusFut
+        rpkInstalledFuture = doneFut
+        sendCommand(MiWearProto.encodeRpkInstall(appId, versionCode, rawBytes.size), encrypted = true)
+        val status = statusFut.get(10_000L, TimeUnit.MILLISECONDS)
+        if (status != null && status != 0) {
+            error("Band rejected RPK install: status=$status")
+        }
+        uploadDataBytes(MiWearProto.UPLOAD_TYPE_RPK, rawBytes, timeoutMs)
+        runCatching { doneFut.get(15_000L, TimeUnit.MILLISECONDS) }
+        return runCatching { fetchRpkList(timeoutMs = 8_000L) }.getOrDefault(rpkApps)
+    }
+
+    /** Install a WatchFace V2 (`.face`) onto Mi Band 11 over SPPv2. */
+    fun installWatchface(
+        wfId: String,
+        rawBytes: ByteArray,
+        activate: Boolean = false,
+        timeoutMs: Long = 45_000L,
+    ) {
+        val statusFut = CompletableFuture<Int?>()
+        wfInstallFuture = statusFut
+        sendCommand(MiWearProto.encodeWatchfaceInstall(wfId, rawBytes.size), encrypted = true)
+        val status = statusFut.get(10_000L, TimeUnit.MILLISECONDS)
+        if (status != null && status != 0 && status != 2) {
+            error("Band rejected watchface install: status=$status")
+        }
+        if (status == null || status == 0) {
+            uploadDataBytes(MiWearProto.UPLOAD_TYPE_WATCHFACE, rawBytes, timeoutMs)
+            Thread.sleep(1_500L)
+        }
+        if (activate) {
+            sendCommand(MiWearProto.encodeWatchfaceSet(wfId), encrypted = true)
+            Thread.sleep(500L)
+        }
+    }
+
+    private fun sendDataChannelChunk(chunk: ByteArray, ackFuture: CompletableFuture<Boolean>): Int {
+        synchronized(txLock) {
+            val seq = nextSeq()
+            pendingAcks[seq] = ackFuture
+            val frame = MiWearV2Frame.encodeDataFrame(
+                seq = seq,
+                channel = MiWearV2Frame.CHANNEL_DATA,
+                payload = chunk,
+                keys = null,
+                encrypted = false,
+            )
+            transport.write(frame)
+            return seq
+        }
+    }
+
     private fun nextSeq(): Int = seqGen.getAndIncrement() and 0xFF
 
     private fun writeRaw(bytes: ByteArray) {
@@ -181,24 +416,44 @@ class MiWearSppSession(
         }
     }
 
-    private fun sendCommand(cmdBytes: ByteArray, encrypted: Boolean) {
-        val frame = MiWearV2Frame.encodeDataFrame(
-            seq = nextSeq(),
-            channel = MiWearV2Frame.CHANNEL_PROTOBUF,
-            payload = cmdBytes,
-            keys = keys,
-            encrypted = encrypted,
-        )
-        writeRaw(frame)
+    private fun sendCommand(cmdBytes: ByteArray, encrypted: Boolean): Int {
+        synchronized(txLock) {
+            val seq = nextSeq()
+            val frame = MiWearV2Frame.encodeDataFrame(
+                seq = seq,
+                channel = MiWearV2Frame.CHANNEL_PROTOBUF,
+                payload = cmdBytes,
+                keys = keys,
+                encrypted = encrypted,
+            )
+            transport.write(frame)
+            return seq
+        }
     }
 
     private fun onRxBytes(chunk: ByteArray) {
+        val v1Fut = v1ReadyFuture
+        if (v1Fut != null && !v1Fut.isDone) {
+            for (i in 0 until chunk.size - 2) {
+                if (chunk[i] == 0xBA.toByte() && chunk[i + 1] == 0xDC.toByte() && chunk[i + 2] == 0xFE.toByte()) {
+                    v1Fut.complete(Unit)
+                    break
+                }
+            }
+        }
         for (frame in decoder.feed(chunk)) {
             when (frame.packetType) {
+                MiWearV2Frame.PACKET_TYPE_ACK -> {
+                    pendingAcks.remove(frame.seq)?.complete(true)
+                }
+                MiWearV2Frame.PACKET_TYPE_NACK -> {
+                    pendingAcks.remove(frame.seq)?.complete(false)
+                    onDiagnosticLog?.invoke("RX V2 NACK seq=${frame.seq} len=${frame.payload.size}")
+                }
                 MiWearV2Frame.PACKET_TYPE_SESSION_CONFIG -> sessionReadyFuture?.complete(Unit)
                 MiWearV2Frame.PACKET_TYPE_DATA -> {
-                    handleDataFrame(frame)
                     writeRaw(MiWearV2Frame.encodeAckFrame(frame.seq))
+                    handleDataFrame(frame)
                 }
             }
         }
@@ -217,6 +472,13 @@ class MiWearSppSession(
         }
         if (frame.channel != MiWearV2Frame.CHANNEL_PROTOBUF) return
         val cmd = runCatching { MiWearProto.decodeCommand(body) }.getOrNull() ?: return
+        val waiter = rawCommandWaiter
+        if (waiter != null &&
+            cmd.cmdType == waiter.expectCmdType &&
+            (waiter.expectSubtype == null || cmd.subtype == waiter.expectSubtype)
+        ) {
+            waiter.future.complete(body)
+        }
         dispatchCommand(cmd)
     }
 
@@ -231,16 +493,73 @@ class MiWearSppSession(
             }
             MiWearProto.CMD_TYPE_HEALTH -> {
                 val hb = cmd.healthBytes ?: return
-                val ids = MiWearProto.decodeHealthFileIds(hb).map { ActivityFileId.fromBytes(it) }.filter { it.isValid }
                 when (cmd.subtype) {
-                    MiWearProto.HEALTH_SUBTYPE_FETCH_TODAY -> fetchTodayFuture?.complete(ids)
-                    MiWearProto.HEALTH_SUBTYPE_FETCH_PAST -> fetchPastFuture?.complete(ids)
+                    MiWearProto.HEALTH_SUBTYPE_FETCH_TODAY -> {
+                        val ids = MiWearProto.decodeHealthFileIds(hb).map { ActivityFileId.fromBytes(it) }.filter { it.isValid }
+                        fetchTodayFuture?.complete(ids)
+                    }
+                    MiWearProto.HEALTH_SUBTYPE_FETCH_PAST -> {
+                        val ids = MiWearProto.decodeHealthFileIds(hb).map { ActivityFileId.fromBytes(it) }.filter { it.isValid }
+                        fetchPastFuture?.complete(ids)
+                    }
+                    MiWearProto.HEALTH_SUBTYPE_WORKOUT_OPEN -> {
+                        MiWearProto.decodeWorkoutOpen(hb)?.let { req ->
+                            onDiagnosticLog?.invoke("RX WorkoutOpenWatch sport=${req.sport} vers=${req.supportedVersions}")
+                            onWorkoutOpen?.invoke(req)
+                        }
+                    }
+                    MiWearProto.HEALTH_SUBTYPE_WORKOUT_STATUS -> {
+                        MiWearProto.decodeWorkoutStatus(hb)?.let { ev ->
+                            onDiagnosticLog?.invoke("RX WorkoutStatusWatch status=${ev.status} sport=${ev.sport}")
+                            onWorkoutStatus?.invoke(ev)
+                        }
+                    }
+                    MiWearProto.HEALTH_SUBTYPE_WORKOUT_STATUS_V2 -> {
+                        MiWearProto.decodeWorkoutStatusV2(hb)?.let { ev ->
+                            onDiagnosticLog?.invoke("RX WorkoutStatusWatchV2 status=${ev.status} sport=${ev.sport}")
+                            onWorkoutStatus?.invoke(ev)
+                        }
+                    }
+                    MiWearProto.HEALTH_SUBTYPE_WORKOUT_STATS_WATCH -> {
+                        MiWearProto.decodeWorkoutLiveStats(hb)?.let { st ->
+                            onWorkoutLiveStats?.invoke(st)
+                        }
+                    }
                 }
             }
+            MiWearProto.CMD_TYPE_WATCHFACE -> {
+                val wb = cmd.watchfaceBytes ?: return
+                if (cmd.subtype == MiWearProto.WF_SUBTYPE_INSTALL) {
+                    wfInstallFuture?.complete(MiWearProto.decodeWatchfaceInstallStatus(wb))
+                }
+            }
+            MiWearProto.CMD_TYPE_DATA_UPLOAD -> {
+                val dub = cmd.dataUploadBytes ?: return
+                if (cmd.subtype == MiWearProto.UPLOAD_SUBTYPE_START) {
+                    val ack = MiWearProto.decodeDataUploadAck(dub)
+                    onDiagnosticLog?.invoke("RX DataUpload ACK errno=${ack.errno} resume=${ack.resumePos} chunk=${ack.chunkSize}")
+                    dataUploadAckFuture?.complete(ack)
+                }
+            }
+            MiWearProto.CMD_TYPE_NOTIFICATION -> {
+                val nbHex = cmd.notificationBytes?.let { MiWearCrypto.bytesToHex(it).take(80) }.orEmpty()
+                onDiagnosticLog?.invoke("RX notif cmd subtype=${cmd.subtype} status=${cmd.status} nb=$nbHex")
+            }
             MiWearProto.CMD_TYPE_RPK -> {
-                val rb = cmd.rpkBytes ?: return
+                val rb = cmd.rpkBytes
+                if (cmd.subtype == MiWearProto.RPK_SUBTYPE_INSTALLED) {
+                    onDiagnosticLog?.invoke("RX RPK_SUBTYPE_INSTALLED complete")
+                    rpkInstalledFuture?.complete(Unit)
+                    return
+                }
+                if (rb == null) return
                 when (cmd.subtype) {
                     MiWearProto.RPK_SUBTYPE_LIST -> rpkListFuture?.complete(MiWearProto.decodeRpkList(rb))
+                    MiWearProto.RPK_SUBTYPE_INSTALL -> {
+                        val st = MiWearProto.decodeRpkInstallStatus(rb)
+                        onDiagnosticLog?.invoke("RX RPK_SUBTYPE_INSTALL status=$st")
+                        rpkInstallFuture?.complete(st)
+                    }
                     MiWearProto.RPK_SUBTYPE_LAUNCHED -> {
                         val ref = MiWearProto.decodeRpkLaunched(rb) ?: return
                         sendCommand(MiWearProto.encodeRpkSyncStatus(ref, status = 1), encrypted = true)
@@ -287,13 +606,21 @@ class MiWearSppSession(
 
     private fun failPending(msg: String) {
         val ex = IllegalStateException(msg)
+        pendingAcks.values.forEach { it.completeExceptionally(ex) }
+        pendingAcks.clear()
+        v1ReadyFuture?.completeExceptionally(ex)
         sessionReadyFuture?.completeExceptionally(ex)
         authFuture?.completeExceptionally(ex)
         batteryFuture?.completeExceptionally(ex)
         rpkListFuture?.completeExceptionally(ex)
+        rpkInstallFuture?.completeExceptionally(ex)
+        rpkInstalledFuture?.completeExceptionally(ex)
+        wfInstallFuture?.completeExceptionally(ex)
+        dataUploadAckFuture?.completeExceptionally(ex)
         fetchTodayFuture?.completeExceptionally(ex)
         fetchPastFuture?.completeExceptionally(ex)
         activityFileFuture?.completeExceptionally(ex)
+        rawCommandWaiter?.future?.completeExceptionally(ex)
     }
 
     override fun close() {

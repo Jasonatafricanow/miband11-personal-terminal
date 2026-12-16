@@ -151,7 +151,7 @@ def test_build_health_calendar_events() -> None:
         "diet": {"carb": "低碳", "intakeKcal": 535, "remKcal": 1846, "targetKcal": 2381, "remP": 178, "remC": 103, "remF": 80},
         "supplements": [{"name": "肌酸", "taken": False}, {"name": "鱼油", "taken": True}],
         "recipes": {"cookbook": [{"name": "酸菜炖冻豆腐"}], "recent": [{"name": "老上海双档"}]},
-        "sleep": {"date": "2026-12-12", "hours": 7.5, "deepPct": 24.0, "rhr": 54, "weightKg": 70.5},
+        "sleep": {"date": "2026-12-12", "hours": 7.5, "deepPct": 24.0, "rhr": 54, "weightKg": 73.85},
     }
     events = build_health_calendar_events(summary, ZoneInfo("Asia/Shanghai"))
     assert len(events) == 4

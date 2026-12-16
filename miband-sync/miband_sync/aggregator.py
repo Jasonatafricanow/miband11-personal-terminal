@@ -66,6 +66,34 @@ class DailyHealthRecord:
             metrics["sleepHours"] = self.sleep_hours
         if self.deep_sleep_pct is not None:
             metrics["deepSleepPct"] = self.deep_sleep_pct
+        if self.sleep_episodes:
+            episodes_payload: list[dict[str, Any]] = []
+            for ep in self.sleep_episodes:
+                if not ep.get("startAt") or not ep.get("totalMin"):
+                    continue
+                item: dict[str, Any] = {
+                    "kind": ep.get("kind") or "main",
+                    "start": ep["startAt"],
+                    "durationMin": int(ep["totalMin"]),
+                }
+                if ep.get("wakeupAt"):
+                    item["end"] = ep["wakeupAt"]
+                stage_sum = (
+                    int(ep.get("deepMin") or 0)
+                    + int(ep.get("lightMin") or 0)
+                    + int(ep.get("remMin") or 0)
+                )
+                if stage_sum > 0:
+                    item["deepMin"] = int(ep["deepMin"] or 0)
+                    item["lightMin"] = int(ep["lightMin"] or 0)
+                    item["remMin"] = int(ep["remMin"] or 0)
+                    if ep.get("awakeMin") is not None:
+                        item["awakeMin"] = int(ep["awakeMin"])
+                if ep.get("source"):
+                    item["source"] = str(ep["source"])
+                episodes_payload.append(item)
+            if episodes_payload:
+                metrics["sleepEpisodes"] = episodes_payload
         if self.rhr_bpm is not None:
             metrics["rhrBpm"] = self.rhr_bpm
         if self.steps is not None:

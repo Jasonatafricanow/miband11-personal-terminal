@@ -17,9 +17,11 @@ object MiWearProto {
 
     const val CMD_TYPE_AUTH = 1
     const val CMD_TYPE_SYSTEM = 2
+    const val CMD_TYPE_WATCHFACE = 4
     const val CMD_TYPE_NOTIFICATION = 7
     const val CMD_TYPE_HEALTH = 8
     const val CMD_TYPE_RPK = 20
+    const val CMD_TYPE_DATA_UPLOAD = 22
 
     const val AUTH_SUBTYPE_NONCE = 26
     const val AUTH_SUBTYPE_AUTH = 27
@@ -27,7 +29,16 @@ object MiWearProto {
     const val SYS_SUBTYPE_BATTERY = 1
     const val SYS_SUBTYPE_DEVICE_INFO = 2
 
+    const val WF_SUBTYPE_LIST = 0
+    const val WF_SUBTYPE_SET = 1
+    const val WF_SUBTYPE_DELETE = 2
+    const val WF_SUBTYPE_INSTALL = 4
+
     const val NOTIF_SUBTYPE_SEND = 0
+    const val NOTIF_SUBTYPE_GET_SCREEN_ON = 6
+    const val NOTIF_SUBTYPE_SCREEN_ON = 7
+    const val NOTIF_SUBTYPE_ICON_REQUEST = 15
+    const val NOTIF_SUBTYPE_ICON_QUERY = 16
 
     const val HEALTH_SUBTYPE_FETCH_TODAY = 1
     const val HEALTH_SUBTYPE_FETCH_PAST = 2
@@ -35,13 +46,32 @@ object MiWearProto {
     const val HEALTH_SUBTYPE_FETCH_ACK = 5
     const val HEALTH_SUBTYPE_GET_SPO2 = 8
     const val HEALTH_SUBTYPE_SET_SPO2 = 9
+    const val HEALTH_SUBTYPE_WORKOUT_STATUS = 26
+    const val HEALTH_SUBTYPE_WORKOUT_STATUS_V2 = 29
+    const val HEALTH_SUBTYPE_WORKOUT_OPEN = 30
+    const val HEALTH_SUBTYPE_WORKOUT_LOCATION = 48
+    const val HEALTH_SUBTYPE_WORKOUT_STATS_WATCH = 50
+
+    const val WORKOUT_OPEN_OK = 0
+    const val WORKOUT_OPEN_NO_PERMISSION = 3
+    const val WORKOUT_PROTOCOL_VERSION = 2
+    const val GPS_ACCURACY_HIGH = 2
+    const val GPS_ACCURACY_UNKNOWN = 10
 
     const val RPK_SUBTYPE_LIST = 0
+    const val RPK_SUBTYPE_INSTALL = 1
+    const val RPK_SUBTYPE_INSTALLED = 2
+    const val RPK_SUBTYPE_DELETE = 3
     const val RPK_SUBTYPE_LAUNCH = 4
     const val RPK_SUBTYPE_LAUNCHED = 6
     const val RPK_SUBTYPE_SYNC_STATUS = 7
     const val RPK_SUBTYPE_MESSAGE = 8
     const val RPK_SUBTYPE_WEAR_MESSAGE = 9
+
+    const val UPLOAD_SUBTYPE_START = 0
+    const val UPLOAD_TYPE_WATCHFACE = 16
+    const val UPLOAD_TYPE_FIRMWARE = 32
+    const val UPLOAD_TYPE_RPK = 64
 
     // ---- Low-level Proto2 primitives ----
 
@@ -67,6 +97,12 @@ object MiWearProto {
     fun pbFloat(fieldNum: Int, value: Float): ByteArray = ByteArrayOutputStream().apply {
         writeVarint(this, ((fieldNum.toLong() shl 3) or WIRE_32BIT.toLong()))
         val bb = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putFloat(value)
+        write(bb.array())
+    }.toByteArray()
+
+    fun pbDouble(fieldNum: Int, value: Double): ByteArray = ByteArrayOutputStream().apply {
+        writeVarint(this, ((fieldNum.toLong() shl 3) or WIRE_64BIT.toLong()))
+        val bb = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putDouble(value)
         write(bb.array())
     }.toByteArray()
 
@@ -147,9 +183,11 @@ object MiWearProto {
     ) {
         val authBytes: ByteArray? get() = fields.firstBytes(3)
         val systemBytes: ByteArray? get() = fields.firstBytes(4)
+        val watchfaceBytes: ByteArray? get() = fields.firstBytes(6)
         val notificationBytes: ByteArray? get() = fields.firstBytes(9)
         val healthBytes: ByteArray? get() = fields.firstBytes(10)
         val rpkBytes: ByteArray? get() = fields.firstBytes(22)
+        val dataUploadBytes: ByteArray? get() = fields.firstBytes(24)
     }
 
     fun encodeCommand(
@@ -157,18 +195,22 @@ object MiWearProto {
         subtype: Int? = null,
         auth: ByteArray? = null,
         system: ByteArray? = null,
+        watchface: ByteArray? = null,
         notification: ByteArray? = null,
         health: ByteArray? = null,
         rpk: ByteArray? = null,
+        dataUpload: ByteArray? = null,
     ): ByteArray {
         val out = ByteArrayOutputStream()
         out.write(pbVarint(1, cmdType.toLong()))
         if (subtype != null) out.write(pbVarint(2, subtype.toLong()))
         if (auth != null) out.write(pbBytes(3, auth))
         if (system != null) out.write(pbBytes(4, system))
+        if (watchface != null) out.write(pbBytes(6, watchface))
         if (notification != null) out.write(pbBytes(9, notification))
         if (health != null) out.write(pbBytes(10, health))
         if (rpk != null) out.write(pbBytes(22, rpk))
+        if (dataUpload != null) out.write(pbBytes(24, dataUpload))
         return out.toByteArray()
     }
 
@@ -282,6 +324,112 @@ object MiWearProto {
         return encodeCommand(CMD_TYPE_HEALTH, HEALTH_SUBTYPE_SET_SPO2, health = pbBytes(7, spo2))
     }
 
+    // ---- Connected-GPS & Watch Workout Relay (`wear_fitness.proto`) ----
+
+    data class WorkoutOpenRequest(
+        val sport: Int,
+        val supportedVersions: Int,
+        val mainSport: Int,
+    )
+
+    data class WorkoutStatusEvent(
+        val status: Int,
+        val sport: Int,
+        val timestampSec: Long,
+        val isV2: Boolean,
+    ) {
+        val isStarted: Boolean get() = status == 0
+        val isFinished: Boolean get() = status == 3
+    }
+
+    data class WorkoutLiveStats(
+        val heartRate: Int,
+        val calories: Int,
+        val steps: Int,
+        val distanceM: Int,
+    )
+
+    fun decodeWorkoutOpen(healthBytes: ByteArray): WorkoutOpenRequest? {
+        val raw = parseFields(healthBytes).firstBytes(25) ?: return null
+        val f = parseFields(raw)
+        val sport = (f.firstVarint(1) ?: 0L).toInt()
+        val vers = (f.firstVarint(2) ?: WORKOUT_PROTOCOL_VERSION.toLong()).toInt()
+        val main = (f.firstVarint(3) ?: sport.toLong()).toInt()
+        return WorkoutOpenRequest(sport = sport, supportedVersions = vers, mainSport = main)
+    }
+
+    fun decodeWorkoutStatus(healthBytes: ByteArray): WorkoutStatusEvent? {
+        val raw = parseFields(healthBytes).firstBytes(20) ?: return null
+        val f = parseFields(raw)
+        return WorkoutStatusEvent(
+            status = (f.firstVarint(4) ?: -1L).toInt(),
+            sport = (f.firstVarint(3) ?: 0L).toInt(),
+            timestampSec = f.firstVarint(1) ?: 0L,
+            isV2 = false,
+        )
+    }
+
+    fun decodeWorkoutStatusV2(healthBytes: ByteArray): WorkoutStatusEvent? {
+        val raw = parseFields(healthBytes).firstBytes(24) ?: return null
+        val f = parseFields(raw)
+        val sportRaw = f.firstBytes(3)
+        val sportType = sportRaw?.let { parseFields(it).firstVarint(1)?.toInt() } ?: 0
+        return WorkoutStatusEvent(
+            status = (f.firstVarint(1) ?: -1L).toInt(),
+            sport = sportType,
+            timestampSec = f.firstVarint(2) ?: 0L,
+            isV2 = true,
+        )
+    }
+
+    fun decodeWorkoutLiveStats(healthBytes: ByteArray): WorkoutLiveStats? {
+        val raw = parseFields(healthBytes).firstBytes(42) ?: return null
+        val f = parseFields(raw)
+        return WorkoutLiveStats(
+            heartRate = (f.firstVarint(1) ?: 0L).toInt(),
+            calories = (f.firstVarint(2) ?: 0L).toInt(),
+            steps = (f.firstVarint(3) ?: 0L).toInt(),
+            distanceM = (f.firstVarint(4) ?: 0L).toInt(),
+        )
+    }
+
+    fun encodeWorkoutOpenReply(
+        code: Int,
+        selectedVersion: Int = WORKOUT_PROTOCOL_VERSION,
+        gpsAccuracy: Int = GPS_ACCURACY_HIGH,
+    ): ByteArray {
+        val reply = concat(
+            pbVarint(1, code.toLong()),
+            pbVarint(2, selectedVersion.toLong()),
+            pbVarint(3, gpsAccuracy.toLong()),
+        )
+        return encodeCommand(CMD_TYPE_HEALTH, HEALTH_SUBTYPE_WORKOUT_OPEN, health = pbBytes(26, reply))
+    }
+
+    fun encodeWorkoutLocation(
+        timestampSec: Long,
+        latitude: Double,
+        longitude: Double,
+        altitude: Double = 0.0,
+        speedMps: Float = 0f,
+        bearingDeg: Float = 0f,
+        accuracyM: Float? = null,
+    ): ByteArray {
+        val out = ByteArrayOutputStream().apply {
+            write(pbVarint(1, 2L))
+            write(pbVarint(2, timestampSec.coerceAtLeast(0L)))
+            write(pbDouble(3, longitude))
+            write(pbDouble(4, latitude))
+            write(pbDouble(5, altitude))
+            write(pbFloat(6, speedMps.coerceAtLeast(0f)))
+            write(pbFloat(7, bearingDeg.coerceIn(0f, 360f)))
+            if (accuracyM != null && accuracyM > 0f && accuracyM < 100f) {
+                write(pbFloat(8, accuracyM))
+            }
+        }.toByteArray()
+        return encodeCommand(CMD_TYPE_HEALTH, HEALTH_SUBTYPE_WORKOUT_LOCATION, health = pbBytes(40, out))
+    }
+
     // ---- RPK ----
 
     data class RpkAppRef(val appId: String, val sha: ByteArray = ByteArray(0), val name: String = "")
@@ -334,7 +482,52 @@ object MiWearProto {
         return encodeCommand(CMD_TYPE_RPK, RPK_SUBTYPE_LAUNCH, rpk = pbBytes(6, launch))
     }
 
+    fun encodeRpkInstall(appId: String, versionCode: Int, size: Int): ByteArray {
+        val info = concat(pbString(1, appId), pbVarint(2, versionCode.toLong()), pbVarint(3, size.toLong()))
+        return encodeCommand(CMD_TYPE_RPK, RPK_SUBTYPE_INSTALL, rpk = pbBytes(2, info))
+    }
+
+    fun decodeRpkInstallStatus(rpkBytes: ByteArray): Int? {
+        val startRaw = parseFields(rpkBytes).firstBytes(3) ?: return null
+        return parseFields(startRaw).firstVarint(1)?.toInt()
+    }
+
+    // ---- Watchface & Data Upload (Channel 2 OTA) ----
+
+    fun encodeWatchfaceInstall(wfId: String, size: Int): ByteArray {
+        val start = concat(pbString(1, wfId), pbVarint(2, size.toLong()))
+        return encodeCommand(CMD_TYPE_WATCHFACE, WF_SUBTYPE_INSTALL, watchface = pbBytes(6, start))
+    }
+
+    fun encodeWatchfaceSet(wfId: String): ByteArray =
+        encodeCommand(CMD_TYPE_WATCHFACE, WF_SUBTYPE_SET, watchface = pbString(2, wfId))
+
+    fun decodeWatchfaceInstallStatus(wfBytes: ByteArray): Int? =
+        parseFields(wfBytes).firstVarint(5)?.toInt()
+
+    data class DataUploadAck(val errno: Int, val resumePos: Int, val chunkSize: Int)
+
+    fun encodeDataUploadRequest(uploadType: Int, md5Bytes: ByteArray, size: Int): ByteArray {
+        val req = concat(pbVarint(1, uploadType.toLong()), pbBytes(2, md5Bytes), pbVarint(3, size.toLong()))
+        return encodeCommand(CMD_TYPE_DATA_UPLOAD, UPLOAD_SUBTYPE_START, dataUpload = pbBytes(1, req))
+    }
+
+    fun decodeDataUploadAck(uploadBytes: ByteArray): DataUploadAck {
+        val ackRaw = parseFields(uploadBytes).firstBytes(2) ?: return DataUploadAck(-1, 0, 2048)
+        val af = parseFields(ackRaw)
+        val err = af.firstVarint(2)?.toInt() ?: 0
+        val resume = af.firstVarint(4)?.toInt() ?: 0
+        val chunk = (af.firstVarint(5)?.toInt() ?: 2048).coerceAtLeast(128)
+        return DataUploadAck(err, resume, chunk)
+    }
+
     // ---- Native Wrist Notification ----
+
+    private fun takeSafe(s: String, maxChars: Int): String {
+        if (s.length <= maxChars) return s
+        val cut = if (maxChars > 0 && Character.isHighSurrogate(s[maxChars - 1])) maxChars - 1 else maxChars
+        return s.substring(0, cut.coerceAtLeast(0))
+    }
 
     fun encodeNotificationPush(
         title: String,
@@ -344,8 +537,8 @@ object MiWearProto {
         notifId: Int = 1,
         timestamp: String = "",
     ): ByteArray {
-        val cleanTitle = title.ifEmpty { appName }.take(32)
-        val cleanBody = body.take(240)
+        val cleanTitle = takeSafe(title.ifEmpty { appName }, 32)
+        val cleanBody = takeSafe(body, 240)
         val n3 = concat(
             pbString(1, pkg.ifEmpty { "nodomain.freeyourgadget.gadgetbridge" }),
             pbString(2, appName.ifEmpty { "个人中枢" }),
@@ -359,4 +552,7 @@ object MiWearProto {
         )
         return encodeCommand(CMD_TYPE_NOTIFICATION, NOTIF_SUBTYPE_SEND, notification = pbBytes(3, pbBytes(1, n3)))
     }
+
+    fun encodeNotificationScreenOn(enabled: Boolean = true): ByteArray =
+        encodeCommand(CMD_TYPE_NOTIFICATION, NOTIF_SUBTYPE_SCREEN_ON, notification = pbBool(7, enabled))
 }
