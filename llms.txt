@@ -1,0 +1,35 @@
+# miband11-personal-terminal
+
+> Cloud-free Xiaomi Smart Band 11 (`miwear.watch.q66cn`, stock firmware `4.100.161`) personal terminal, physiological telemetry pipeline, and 3-tool MCP server — zero vendor cloud, zero firmware flashing, 100% reversible, with all raw data stored in local SQLite on your own NAS.
+
+This repository shows how to turn an inexpensive stock consumer wearable into an owned, auditable local-first health telemetry and AI agent platform without rooting, flashing custom firmware, or sending biometric streams to third-party clouds.
+
+## Key Capabilities
+
+- **Zero-cloud direct Bluetooth (`SPPv2`)**: Zero-dependency Kotlin Android headless bridge (`android-bridge/`) + cold-standby Python daemon (`miband-sync/`) speaking BT Classic SPP RFCOMM Channel 5 (`SPPv2 0xA5A5 + CRC-16`, `HKDF-SHA256 + AES-128-CCM/CTR`) with your local 16-byte AuthKey.
+- **Hidden high-frequency telemetry extraction**: Decodes `SleepDetails v6` (`type=0x01` 10 ms beat-to-beat IBI and `type=0x00` 1 Hz 2-bit wrist motion), `DailySummary v5`, `DailyDetails v4`, native breathing sessions (`00_06_00_v2`), and `TYPE_SPORTS` 1 Hz `Details v9` with cadence-coupled ZUPT GPS denoising.
+- **Evidence-based sleep calibration & clinical PSG audit**: HMM + Viterbi 4-stage sleep calibration with 1 Hz dehysteresis and lossless rollback (`sleep_calibration_history`), validated via 31-fold LOSO cross-validation on PhysioNet Walch (2019, N=31 / 220.4h PSG). Computes 28-day EWMA load, Plews `LnRMSSD` (7d SWC/CV), and 14-day Sleep Regularity Index (`SRI`).
+- **Custom wrist UI & phone-free OTA**: Pure-Python WatchFace V2 (`0x5AA53412`) Lua/LVGL compiler ("Personal Hub v4.16") + 4 Vela QuickApps (Health, WorkBench, Focus/Stretch, Football) + wireless OTA & Health Connect `schemaVersion: 2` sync.
+- **Zero-dependency 3-tool MCP Server (`miband-mcp v2.2.0`)**: Exposes `miband.query` (read-only telemetry/readiness), `miband.memory` (MR-Mem TrueSpan v4.1.1 recall + owner-token-gated admission and physical `/v1/memory/purge` rollback), and `miband.intervene` (6-layer safety-guarded proactive coaching).
+
+## Quickstart & 1-Command Reproducible Demo
+
+- Run full offline demo (zero API keys, zero hardware required): `python scripts/demo_agent_closed_loop.py`
+- Install & run unit test suite (`106 passed`): `cd miband-sync && pip install -e ".[dev]" && pytest -q`
+- Start local NAS console + mobile bridge + AI agent server: `miband-sync web-console --host 127.0.0.1 --port 8788`
+
+## Non-Destructive Scope & Honest Hardware Boundaries
+
+- **100% non-destructive & reversible**: Runs exclusively on stock Mi Band 11 firmware (`4.100.161`). Re-pairing with the official Mi Fitness app restores factory state.
+- **Hardware/firmware limits documented openly**: Standard Mi Band 11 has no built-in GNSS (handled via on-demand phone Connected-GPS or planned ESP32-C3 10Hz pod); stock firmware omits sleep stages for `<3h` naps; Vela exposes 20Hz 3-axis accelerometer only (no gyroscope callback); `@system.interconnect` payload ceiling is ~2 KB (enforced `<1,750 B`).
+- Calibrated specifically for Xiaomi Smart Band 11 (`miwear.watch.q66cn`, firmware `4.100.161`), not a generic multi-vendor wearable framework.
+
+## Documentation
+
+- [README (English)](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/README.md)
+- [README (中文完整版)](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/README.zh-CN.md)
+- [AI Agent Closed Loop & 3-Tool MCP Spec](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/docs/AI_AGENT_CLOSED_LOOP.md)
+- [PhysioNet Walch 2019 Clinical PSG Validation Report](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/docs/PSG_VALIDATION_REPORT.md)
+- [Android Bridge & Health Connect v2 Spec](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/docs/ANDROID_BRIDGE_SPEC.md)
+- [Battery Optimization & SpO2 Audit Report](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/docs/BATTERY_OPTIMIZATION_REPORT.md)
+- [Full Development Log (v1.0 → v2.2.0)](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/DEV_LOG.md)
