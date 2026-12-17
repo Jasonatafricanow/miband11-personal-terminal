@@ -185,6 +185,28 @@ CREATE TABLE IF NOT EXISTS sport_workouts (
 CREATE INDEX IF NOT EXISTS idx_sport_workouts_start
     ON sport_workouts (start_ts_ms);
 
+CREATE TABLE IF NOT EXISTS sport_workout_samples (
+    device_id          TEXT NOT NULL,
+    workout_start_ms   INTEGER NOT NULL,
+    ts_sec             INTEGER NOT NULL,
+    segment_idx        INTEGER NOT NULL DEFAULT 0,
+    steps              INTEGER,
+    heart_rate         INTEGER,
+    dist_dm            INTEGER,
+    stride_cm          INTEGER,
+    lat                REAL,
+    lon                REAL,
+    alt_m              REAL,
+    acc_m              REAL,
+    speed_mps          REAL,
+    is_stationary      INTEGER NOT NULL DEFAULT 0,
+    source             TEXT NOT NULL DEFAULT 'band_sport',
+    updated_at         TEXT NOT NULL,
+    PRIMARY KEY (device_id, workout_start_ms, ts_sec)
+);
+CREATE INDEX IF NOT EXISTS idx_sport_workout_samples_ts
+    ON sport_workout_samples (workout_start_ms, ts_sec);
+
 CREATE TABLE IF NOT EXISTS ingest_runs (
     id                  INTEGER PRIMARY KEY AUTOINCREMENT,
     received_at         TEXT NOT NULL,
@@ -314,6 +336,25 @@ class MindfulnessSessionRow:
     session_type: str = "breathing"
     hr_before: int | None = None
     hr_after: int | None = None
+
+
+@dataclass(frozen=True)
+class SportWorkoutSampleRow:
+    device_id: str
+    workout_start_ms: int
+    ts_sec: int
+    segment_idx: int = 0
+    steps: int | None = None
+    heart_rate: int | None = None
+    dist_dm: int | None = None
+    stride_cm: int | None = None
+    lat: float | None = None
+    lon: float | None = None
+    alt_m: float | None = None
+    acc_m: float | None = None
+    speed_mps: float | None = None
+    is_stationary: int = 0
+    source: str = "band_sport"
 
 
 @dataclass(frozen=True)
@@ -1009,7 +1050,7 @@ class HealthRawStore:
                 r.stress_max,
                 r.calories,
                 r.active_calories,
-                r.standing,
+                int(r.standing) if r.standing is not None and 0 <= int(r.standing) <= 24 else None,
                 r.recovery_hours,
                 r.vitality_current,
                 r.source,
@@ -1231,6 +1272,93 @@ class HealthRawStore:
                 (device_id, int(since_ms), int(limit)),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def upsert_sport_workout_samples(self, rows: Iterable[SportWorkoutSampleRow]) -> int:
+        now = utc_now_iso()
+        batch = [
+            (
+                r.device_id,
+                int(r.workout_start_ms),
+                int(r.ts_sec),
+                max(0, int(r.segment_idx)),
+                int(r.steps) if r.steps is not None and 0 <= int(r.steps) <= 15 else None,
+                int(r.heart_rate) if r.heart_rate is not None and 25 <= int(r.heart_rate) <= 240 else None,
+                int(r.dist_dm) if r.dist_dm is not None and 0 <= int(r.dist_dm) <= 5000 else None,
+                int(r.stride_cm) if r.stride_cm is not None and 15 <= int(r.stride_cm) <= 250 else None,
+                float(r.lat) if r.lat is not None else None,
+                float(r.lon) if r.lon is not None else None,
+                float(r.alt_m) if r.alt_m is not None else None,
+                float(r.acc_m) if r.acc_m is not None else None,
+                float(r.speed_mps) if r.speed_mps is not None else None,
+                1 if r.is_stationary else 0,
+                str(r.source or "band_sport"),
+                now,
+            )
+            for r in rows
+            if int(r.workout_start_ms) > 0 and int(r.ts_sec) > 0
+        ]
+        if not batch:
+            return 0
+        sql = """
+        INSERT INTO sport_workout_samples (
+            device_id, workout_start_ms, ts_sec, segment_idx, steps, heart_rate, dist_dm, stride_cm,
+            lat, lon, alt_m, acc_m, speed_mps, is_stationary, source, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(device_id, workout_start_ms, ts_sec) DO UPDATE SET
+            segment_idx   = CASE WHEN excluded.steps IS NOT NULL THEN excluded.segment_idx ELSE sport_workout_samples.segment_idx END,
+            steps         = COALESCE(excluded.steps, sport_workout_samples.steps),
+            heart_rate    = COALESCE(excluded.heart_rate, sport_workout_samples.heart_rate),
+            dist_dm       = COALESCE(excluded.dist_dm, sport_workout_samples.dist_dm),
+            stride_cm     = COALESCE(excluded.stride_cm, sport_workout_samples.stride_cm),
+            lat           = COALESCE(excluded.lat, sport_workout_samples.lat),
+            lon           = COALESCE(excluded.lon, sport_workout_samples.lon),
+            alt_m         = COALESCE(excluded.alt_m, sport_workout_samples.alt_m),
+            acc_m         = COALESCE(excluded.acc_m, sport_workout_samples.acc_m),
+            speed_mps     = COALESCE(excluded.speed_mps, sport_workout_samples.speed_mps),
+            is_stationary = CASE WHEN excluded.lat IS NOT NULL THEN excluded.is_stationary ELSE sport_workout_samples.is_stationary END,
+            source        = excluded.source,
+            updated_at    = excluded.updated_at
+        """
+        with self._connect() as conn:
+            conn.executemany(sql, batch)
+        return len(batch)
+
+    def list_sport_workout_samples(
+        self,
+        device_id: str,
+        workout_start_ms: int,
+        *,
+        limit: int = 20_000,
+    ) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT *
+                FROM sport_workout_samples
+                WHERE device_id = ? AND workout_start_ms = ?
+                ORDER BY ts_sec ASC
+                LIMIT ?
+                """,
+                (device_id, int(workout_start_ms), int(limit)),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_workout_steps_by_sec(
+        self,
+        device_id: str,
+        workout_start_ms: int,
+    ) -> dict[int, int]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT ts_sec, steps
+                FROM sport_workout_samples
+                WHERE device_id = ? AND workout_start_ms = ? AND steps IS NOT NULL
+                ORDER BY ts_sec ASC
+                """,
+                (device_id, int(workout_start_ms)),
+            ).fetchall()
+            return {int(r["ts_sec"]): int(r["steps"]) for r in rows}
 
     def list_hrv_samples(
         self,

@@ -728,19 +728,26 @@ def ingest_mobile_raw_bins(
         saved_names.append(fid.filename)
         decoded_batch.append((fid, data_bytes))
 
-    # Archive all files before parsing so TYPE_SPORTS GPS files can fuse companion 1 Hz details bins
-    parsed_files = [
-        parse_activity_file(
-            fid,
-            data_bytes,
-            device_id=config.device_id,
-            tz=config.tzinfo,
-            source="mobile_spp",
-            gpx_dir=gpx_dir,
-            raw_dir=raw_dir,
+    # Archive all files before parsing; also fall back to DB-persisted 1 Hz steps when GPS arrives separately
+    parsed_files = []
+    for fid, data_bytes in decoded_batch:
+        db_steps = (
+            store.get_workout_steps_by_sec(config.device_id, fid.ts_sec * 1000)
+            if (fid.file_type == 1 and fid.detail_type == 2)
+            else None
         )
-        for fid, data_bytes in decoded_batch
-    ]
+        parsed_files.append(
+            parse_activity_file(
+                fid,
+                data_bytes,
+                device_id=config.device_id,
+                tz=config.tzinfo,
+                source="mobile_spp",
+                gpx_dir=gpx_dir,
+                raw_dir=raw_dir,
+                workout_steps_by_sec=db_steps or None,
+            )
+        )
 
     counts = commit_parsed_files(store, parsed_files, source="mobile_spp") if parsed_files else {
         "files": 0,

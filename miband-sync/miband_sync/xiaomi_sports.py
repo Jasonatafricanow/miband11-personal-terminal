@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
-from .raw_store import SportWorkoutRow
+from .raw_store import SportWorkoutRow, SportWorkoutSampleRow
 
 DETAIL_DETAILS = 0
 DETAIL_SUMMARY = 1
@@ -662,8 +662,8 @@ def write_workout_gpx(
 
 
 _SPORT_MAX_SPEED_MPS: dict[str, float] = {
-    "walking": 2.5,      # 9.0 km/h ceiling for outdoor walking/brisk walk
-    "hiking": 2.6,       # 9.4 km/h
+    "walking": 2.222,    # 8.0 km/h ceiling for outdoor walking (clips cold-start/multipath spikes)
+    "hiking": 2.361,     # 8.5 km/h
     "running": 9.5,      # 34.2 km/h
     "soccer": 9.5,       # 34.2 km/h
     "basketball": 8.5,
@@ -726,6 +726,7 @@ def parse_workout_details_v9(
 
         seg_parsed_steps = 0
         seg_parsed_dm = 0
+        seg_idx = len(segments)
         for idx in range(count):
             r = rec_start + idx * 25
             b0 = body[r]
@@ -739,6 +740,7 @@ def parse_workout_details_v9(
             samples.append(
                 {
                     "tsSec": ts_sec,
+                    "segmentIdx": seg_idx,
                     "steps": step_1s,
                     "hr": hr_val,
                     "distDm": int(dist_dm),
@@ -805,32 +807,87 @@ def load_companion_workout_steps(raw_dir: Path | None, file_id: Any) -> dict[int
     return None
 
 
+def workout_details_to_sample_rows(
+    details: dict[str, Any],
+    *,
+    device_id: str,
+    source: str = "band_sport",
+) -> list[SportWorkoutSampleRow]:
+    workout_start_ms = int(details.get("startTsSec") or 0) * 1000
+    if workout_start_ms <= 0:
+        return []
+    return [
+        SportWorkoutSampleRow(
+            device_id=device_id,
+            workout_start_ms=workout_start_ms,
+            ts_sec=int(s["tsSec"]),
+            segment_idx=int(s.get("segmentIdx") or 0),
+            steps=int(s["steps"]) if s.get("steps") is not None else None,
+            heart_rate=int(s["hr"]) if s.get("hr") is not None else None,
+            dist_dm=int(s["distDm"]) if s.get("distDm") is not None else None,
+            stride_cm=int(s["strideCm"]) if s.get("strideCm") is not None else None,
+            source=source,
+        )
+        for s in (details.get("samples") or [])
+    ]
+
+
+def gps_points_to_sample_rows(
+    points: list[dict[str, Any]],
+    *,
+    device_id: str,
+    workout_start_ms: int,
+    source: str = "band_sport",
+) -> list[SportWorkoutSampleRow]:
+    if workout_start_ms <= 0:
+        return []
+    return [
+        SportWorkoutSampleRow(
+            device_id=device_id,
+            workout_start_ms=int(workout_start_ms),
+            ts_sec=int(p["tsSec"]),
+            lat=float(p["lat"]),
+            lon=float(p["lon"]),
+            alt_m=float(p["alt"]) if p.get("alt") is not None else None,
+            acc_m=float(p["accM"]) if p.get("accM") is not None else None,
+            speed_mps=float(p["speedMps"]) if p.get("speedMps") is not None else None,
+            is_stationary=1 if p.get("stationaryClamped") else 0,
+            source=source,
+        )
+        for p in points
+    ]
+
+
 def denoise_gps_track(
     points: list[dict[str, Any]],
     *,
     steps_by_sec: dict[int, int] | None = None,
     exercise_type: str = "walking",
-    max_accuracy_m: float = 35.0,
+    max_accuracy_m: float = 25.0,
     stationary_min_sec: int = 5,
+    enable_zupt: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Step-cadence-coupled GPS denoising (ZUPT + physical velocity gate + multipath smoothing).
+    """Two-layer GPS denoising pipeline (independently ablatable via `enable_zupt`):
 
-    Pipeline:
-    1. Sort by timestamp, deduplicate identical `tsSec`, and drop poor-accuracy fixes (`accM > 35m`)
-       whenever enough accurate points remain.
-    2. Zero-Cadence Stationary Clamping (ZUPT): when 1 Hz band `steps_by_sec` is provided, any
-       contiguous `>= 5s` bout with zero steps locks GPS `(lat, lon)` onto the last moving anchor
-       (eliminating indoor low-signal spider-web drift completely).
-    3. Physical Velocity Gate & Spike Interpolation: detects cold-start/multipath jumps exceeding
-       sport-specific max speed (`walking: 9.0 km/h`, `running/soccer: 34.2 km/h`, `biking: 68.4 km/h`),
-       interpolates/clamps outlier points, applies gentle `[0.25, 0.50, 0.25]` smoothing on moving
-       points, and computes 3-second sustained rolling `cleanMaxSpeedKmh`.
+    - **Layer 1 (`acc <= 25m` + physical speed gate)**:
+      Deduplicates timestamps, drops poor-accuracy fixes (`accM > 25m`), clips/interpolates
+      single-second multipath jumps above sport speed ceiling (`walking: 8.0 km/h`), applies
+      light `[0.25, 0.50, 0.25]` smoothing on moving interior points, and computes 3-second
+      sustained rolling `cleanMaxSpeedKmh`.
+    - **Layer 2 (`enable_zupt=True` + 1 Hz `steps_by_sec`)**:
+      Zero-Cadence Stationary Clamping (ZUPT) locks GPS `(lat, lon)` onto the anchor during any
+      `>= 5s` zero-step bout (killing indoor spider-web drift), AND on step resumption re-anchors
+      cleanly onto the **first valid moving GPS fix** (zero distance jump when exiting a shop)
+      instead of accumulating displacement from the stale indoor anchor.
     """
     if len(points) < 2:
         return list(points), {
+            "layerMode": "layer1_2_zupt" if (enable_zupt and steps_by_sec) else "layer1_acc_speed",
             "rawPoints": len(points),
             "cleanPoints": len(points),
+            "accDropped": 0,
             "stationaryClamped": 0,
+            "reanchoredCount": 0,
             "spikesRemoved": 0,
             "rawDistanceM": 0.0,
             "cleanDistanceM": 0.0,
@@ -854,7 +911,7 @@ def denoise_gps_track(
     if ordered[-1].get("speedMps") is not None and 0.0 <= float(ordered[-1]["speedMps"]) < 45.0:
         raw_max_mps = max(raw_max_mps, float(ordered[-1]["speedMps"]))
 
-    # 1. Deduplicate identical timestamps (keep better accuracy) & drop >35m accuracy outliers
+    # Layer 1a: Deduplicate identical timestamps (keep better accuracy) & drop >25m accuracy outliers
     dedup: list[dict[str, Any]] = []
     for pt in ordered:
         cp = dict(pt)
@@ -867,15 +924,18 @@ def denoise_gps_track(
             dedup.append(cp)
 
     good_acc = [p for p in dedup if p.get("accM") is None or float(p["accM"]) <= max_accuracy_m]
+    acc_dropped = (len(dedup) - len(good_acc)) if len(good_acc) >= 2 else 0
     work = good_acc if len(good_acc) >= 2 else dedup
 
-    # 2. Zero-Cadence Stationary Anchor Clamping (ZUPT)
+    # Layer 2: Zero-Cadence Stationary Anchor Clamping (ZUPT) + First-Valid-Fix Re-Anchor on Resume
+    use_zupt = bool(enable_zupt and steps_by_sec)
     stationary_flags = [False] * len(work)
+    reanchor_flags = [False] * len(work)
     stationary_clamped = 0
-    if steps_by_sec:
+    reanchored_count = 0
+    if use_zupt and steps_by_sec:
         min_step_ts = min(steps_by_sec.keys())
         max_step_ts = max(steps_by_sec.keys())
-        # Mark candidate stationary points whose timestamp is covered by 1 Hz steps and has 0 steps
         zero_mask = []
         for p in work:
             t = int(p["tsSec"])
@@ -894,7 +954,6 @@ def denoise_gps_track(
                 j += 1
             span_sec = int(work[j]["tsSec"]) - int(work[i]["tsSec"]) + 1
             if span_sec >= stationary_min_sec:
-                # Anchor onto last moving point right before this stationary bout (or first point in bout)
                 anchor_idx = i - 1 if i > 0 else i
                 a_lat = float(work[anchor_idx]["lat"])
                 a_lon = float(work[anchor_idx]["lon"])
@@ -905,26 +964,29 @@ def denoise_gps_track(
                     work[k]["stationaryClamped"] = True
                     stationary_flags[k] = True
                     stationary_clamped += 1
+                # First valid moving GPS point after stationary lock re-anchors cleanly (zero jump!)
+                if j + 1 < len(work):
+                    reanchor_flags[j + 1] = True
+                    work[j + 1]["reanchored"] = True
+                    reanchored_count += 1
             i = j + 1
 
-    # 3. Physical Velocity Gate (cadence-coupled for walking/hiking) + Multipath Spike Interpolation
+    # Layer 1b: Physical Velocity Gate (optionally cadence-coupled when ZUPT is enabled) + Spike Interpolation
     max_mps = _SPORT_MAX_SPEED_MPS.get(exercise_type, 10.0)
-    use_cadence_cap = bool(steps_by_sec) and exercise_type in ("walking", "hiking")
-    min_step_ts = min(steps_by_sec.keys()) if steps_by_sec else 0
-    max_step_ts = max(steps_by_sec.keys()) if steps_by_sec else -1
+    use_cadence_cap = use_zupt and exercise_type in ("walking", "hiking")
+    min_step_ts = min(steps_by_sec.keys()) if (use_zupt and steps_by_sec) else 0
+    max_step_ts = max(steps_by_sec.keys()) if (use_zupt and steps_by_sec) else -1
 
     def _local_max_mps(ts_sec: int) -> float:
-        if not use_cadence_cap or not (min_step_ts <= ts_sec <= max_step_ts):
+        if not use_cadence_cap or not steps_by_sec or not (min_step_ts <= ts_sec <= max_step_ts):
             return max_mps
-        # 3-second centered wrist cadence -> physical stride upper bound (~0.90 m/step + 0.35 m/s GPS tolerance)
         s_sum = sum(int(steps_by_sec.get(t, 0)) for t in range(ts_sec - 1, ts_sec + 2))
         s_avg = s_sum / 3.0
         return min(max_mps, max(0.4, s_avg * 0.90 + 0.35))
 
     spikes_removed = 0
-    # Pass 3a: detect isolated 1-point multipath spikes where inbound speed > local physical cap
     for idx in range(1, len(work)):
-        if stationary_flags[idx]:
+        if stationary_flags[idx] or reanchor_flags[idx]:
             continue
         prev = work[idx - 1]
         cur = work[idx]
@@ -934,9 +996,8 @@ def denoise_gps_track(
         local_cap = _local_max_mps(int(cur["tsSec"]))
         if vel > local_cap:
             spikes_removed += 1
-            # If next point exists and bridges plausibly from prev, linearly interpolate cur
             bridged = False
-            if idx + 1 < len(work) and not stationary_flags[idx + 1]:
+            if idx + 1 < len(work) and not stationary_flags[idx + 1] and not reanchor_flags[idx + 1]:
                 nxt = work[idx + 1]
                 dt_full = max(1, int(nxt["tsSec"]) - int(prev["tsSec"]))
                 seg_full = _haversine_m(prev["lat"], prev["lon"], nxt["lat"], nxt["lon"])
@@ -946,15 +1007,20 @@ def denoise_gps_track(
                     cur["lon"] = prev["lon"] + (nxt["lon"] - prev["lon"]) * frac
                     bridged = True
             if not bridged and seg > 0.0:
-                # Clamp step displacement along the unit vector to local_cap * dt
                 scale = (local_cap * dt) / seg
                 cur["lat"] = prev["lat"] + (cur["lat"] - prev["lat"]) * scale
                 cur["lon"] = prev["lon"] + (cur["lon"] - prev["lon"]) * scale
 
-    # Pass 3b: gentle [0.25, 0.50, 0.25] kernel on non-stationary interior points (dt <= 3s)
+    # Gentle [0.25, 0.50, 0.25] kernel on continuous moving interior points (never across stationary/reanchor bounds)
     smoothed = [dict(p) for p in work]
     for idx in range(1, len(work) - 1):
-        if stationary_flags[idx] or stationary_flags[idx - 1] or stationary_flags[idx + 1]:
+        if (
+            stationary_flags[idx]
+            or stationary_flags[idx - 1]
+            or stationary_flags[idx + 1]
+            or reanchor_flags[idx]
+            or reanchor_flags[idx + 1]
+        ):
             continue
         dt_l = int(work[idx]["tsSec"]) - int(work[idx - 1]["tsSec"])
         dt_r = int(work[idx + 1]["tsSec"]) - int(work[idx]["tsSec"])
@@ -962,15 +1028,19 @@ def denoise_gps_track(
             smoothed[idx]["lat"] = 0.25 * work[idx - 1]["lat"] + 0.5 * work[idx]["lat"] + 0.25 * work[idx + 1]["lat"]
             smoothed[idx]["lon"] = 0.25 * work[idx - 1]["lon"] + 0.5 * work[idx]["lon"] + 0.25 * work[idx + 1]["lon"]
 
-    # 4. Recompute clean distance & 3-second sustained rolling max speed
+    # Recompute clean distance (zero bridge jump across re-anchor!) & 3-second sustained rolling max speed
     clean_dist = 0.0
     for idx in range(1, len(smoothed)):
         a, b = smoothed[idx - 1], smoothed[idx]
-        dt = max(1, int(b["tsSec"]) - int(a["tsSec"]))
-        seg = _haversine_m(a["lat"], a["lon"], b["lat"], b["lon"])
         if stationary_flags[idx]:
             b["speedMps"] = 0.0
             continue
+        if reanchor_flags[idx]:
+            # Re-anchored fresh GPS coordinate after stationary lock -> do NOT add jump from stale anchor
+            b["speedMps"] = 0.0
+            continue
+        dt = max(1, int(b["tsSec"]) - int(a["tsSec"]))
+        seg = _haversine_m(a["lat"], a["lon"], b["lat"], b["lon"])
         if seg < 250.0:
             clean_dist += seg
         b["speedMps"] = round(min(max_mps, seg / dt), 2)
@@ -983,12 +1053,12 @@ def denoise_gps_track(
             continue
         t_i = int(smoothed[i]["tsSec"])
         for j in range(i + 1, min(len(smoothed), i + 8)):
+            if stationary_flags[j] or reanchor_flags[j]:
+                break
             dt = int(smoothed[j]["tsSec"]) - t_i
             if dt < 2:
                 continue
             if dt > 6:
-                break
-            if any(stationary_flags[k] for k in range(i, j + 1)):
                 break
             d_ij = _haversine_m(smoothed[i]["lat"], smoothed[i]["lon"], smoothed[j]["lat"], smoothed[j]["lon"])
             v_ij = min(max_mps, d_ij / dt)
@@ -1000,9 +1070,12 @@ def denoise_gps_track(
         sustained_max_mps = max((float(p.get("speedMps") or 0.0) for p in smoothed), default=0.0)
 
     stats = {
+        "layerMode": "layer1_2_zupt" if use_zupt else "layer1_acc_speed",
         "rawPoints": len(ordered),
         "cleanPoints": len(smoothed),
+        "accDropped": acc_dropped,
         "stationaryClamped": stationary_clamped,
+        "reanchoredCount": reanchored_count,
         "spikesRemoved": spikes_removed,
         "rawDistanceM": round(raw_dist, 1),
         "cleanDistanceM": round(clean_dist, 1),
@@ -1012,7 +1085,7 @@ def denoise_gps_track(
     return smoothed, stats
 
 
-def parse_workout_gps(
+def parse_workout_gps_with_samples(
     file_id: Any,
     data: bytes,
     *,
@@ -1022,14 +1095,15 @@ def parse_workout_gps(
     steps_by_sec: dict[int, int] | None = None,
     raw_dir: Path | None = None,
     denoise: bool = True,
-) -> tuple[SportWorkoutRow | None, list[dict[str, Any]]]:
-    """Decode `TYPE_SPORTS` `DETAIL_GPS_TRACK (dt=2)` v1(12B) / v2(18B) / v3(26B) into denoised trackpoints + GPX."""
+    enable_zupt: bool = True,
+) -> tuple[SportWorkoutRow | None, list[dict[str, Any]], list[SportWorkoutSampleRow], dict[str, Any]]:
+    """Decode `TYPE_SPORTS` `DETAIL_GPS_TRACK (dt=2)` into denoised trackpoints, GPX & DB sample rows."""
     body = _verify_or_strip_crc(data)
     if body is None or len(body) <= 9:
-        return None, []
+        return None, [], [], {}
     sample_size = {1: 12, 2: 18, 3: 26}.get(int(file_id.version), 0)
     if sample_size == 0:
-        return None, []
+        return None, [], [], {}
 
     pos = 9  # 7B file_id + 1B pad + 1B header
     points: list[dict[str, Any]] = []
@@ -1073,12 +1147,18 @@ def parse_workout_gps(
         )
 
     if len(points) < 2:
-        return None, points
+        return None, points, [], {}
 
     ex_type, title_cn = resolve_sport_meta(file_id.subtype, None)
+    stats: dict[str, Any] = {}
     if denoise:
         eff_steps = steps_by_sec if steps_by_sec is not None else load_companion_workout_steps(raw_dir, file_id)
-        points, stats = denoise_gps_track(points, steps_by_sec=eff_steps, exercise_type=ex_type)
+        points, stats = denoise_gps_track(
+            points,
+            steps_by_sec=eff_steps,
+            exercise_type=ex_type,
+            enable_zupt=enable_zupt,
+        )
         dist_m = float(stats["cleanDistanceM"])
         clean_max_kmh = float(stats["cleanMaxSpeedKmh"])
     else:
@@ -1086,7 +1166,7 @@ def parse_workout_gps(
         dist_m = 0.0
         for a, b in zip(points, points[1:]):
             seg = _haversine_m(a["lat"], a["lon"], b["lat"], b["lon"])
-            if seg < 250.0:  # reject impossible single-step GPS jumps
+            if seg < 250.0:
                 dist_m += seg
         clean_max_kmh = round(max_spd_mps * 3.6, 2) if max_spd_mps > 0.2 else 0.0
 
@@ -1113,5 +1193,38 @@ def parse_workout_gps(
         has_gps=1,
         gpx_path=saved_gpx,
         source=source,
+    )
+    sample_rows = gps_points_to_sample_rows(
+        points,
+        device_id=device_id,
+        workout_start_ms=start_sec * 1000,
+        source=source,
+    )
+    return row, points, sample_rows, stats
+
+
+def parse_workout_gps(
+    file_id: Any,
+    data: bytes,
+    *,
+    device_id: str,
+    gpx_dir: Path | None = None,
+    source: str = "band_sport",
+    steps_by_sec: dict[int, int] | None = None,
+    raw_dir: Path | None = None,
+    denoise: bool = True,
+    enable_zupt: bool = True,
+) -> tuple[SportWorkoutRow | None, list[dict[str, Any]]]:
+    """Decode `TYPE_SPORTS` `DETAIL_GPS_TRACK (dt=2)` v1(12B) / v2(18B) / v3(26B) into denoised trackpoints + GPX."""
+    row, points, _samples, _stats = parse_workout_gps_with_samples(
+        file_id,
+        data,
+        device_id=device_id,
+        gpx_dir=gpx_dir,
+        source=source,
+        steps_by_sec=steps_by_sec,
+        raw_dir=raw_dir,
+        denoise=denoise,
+        enable_zupt=enable_zupt,
     )
     return row, points

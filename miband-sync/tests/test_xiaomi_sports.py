@@ -214,35 +214,57 @@ def test_parse_workout_details_v9_and_cadence_coupled_gps_denoise(tmp_path: Path
     assert det["stepsBySec"][st_sec + 15] == 0
     assert det["stepsBySec"][st_sec + 27] == 2
 
-    # Build noisy GPS track: 10s outdoor walk (with 1 doorway multipath spike at t+3!)
-    # + 12s indoor stationary spider-web drift (±18m random jumps while steps==0!)
-    # + 8s walk home
+    # Build noisy GPS track:
+    # 1) 10s outdoor walk (with 1 doorway multipath spike at t+3 AND 1 poor-accuracy 32m fix!)
+    # 2) 12s indoor stationary spider-web drift (±18m random jumps while steps==0!)
+    # 3) Exit shop 45m away (re-anchor test!) + 8s walk home
     pts: list[dict] = []
     lat0, lon0 = 31.23000, 121.47000
     for i in range(10):
         lat = lat0 + i * 0.000012  # ~1.33 m/s = 4.8 km/h
         lon = lon0
+        acc = 5.5
         if i == 3:
             lat += 0.00040  # ~44m 1-second doorway multipath spike (~160 km/h!)
-        pts.append({"tsSec": st_sec + i, "lat": lat, "lon": lon, "alt": 10.0, "speedMps": 3.0 if i == 3 else 1.3, "accM": 5.5})
+        if i == 6:
+            acc = 32.0      # >25m poor accuracy fix -> dropped by Layer 1!
+        pts.append({"tsSec": st_sec + i, "lat": lat, "lon": lon, "alt": 10.0, "speedMps": 3.0 if i == 3 else 1.3, "accM": acc})
     shop_lat = lat0 + 9 * 0.000012
     for i in range(12):
         # Indoor low-signal GPS bouncing ±18m every second while user sits still (steps==0)
         jitter = 0.00016 if (i % 2 == 0) else -0.00016
         pts.append({"tsSec": st_sec + 15 + i, "lat": shop_lat + jitter, "lon": lon0 + jitter, "alt": 10.0, "speedMps": 2.8, "accM": 14.0})
+    # User exits shop from another door ~45m north when steps resume -> MUST re-anchor with zero distance jump!
+    exit_lat = shop_lat + 0.00041
     for i in range(8):
-        pts.append({"tsSec": st_sec + 27 + i, "lat": shop_lat + (i + 1) * 0.000012, "lon": lon0, "alt": 10.0, "speedMps": 1.3, "accM": 5.0})
+        pts.append({"tsSec": st_sec + 27 + i, "lat": exit_lat + i * 0.000012, "lon": lon0, "alt": 10.0, "speedMps": 1.3, "accM": 5.0})
 
-    clean, stats = denoise_gps_track(pts, steps_by_sec=det["stepsBySec"], exercise_type="walking")
+    # Layer 1 ONLY ablation (acc<=25m + walking <=8.0 km/h, NO ZUPT)
+    clean_l1, stats_l1 = denoise_gps_track(pts, steps_by_sec=det["stepsBySec"], exercise_type="walking", enable_zupt=False)
+    assert stats_l1["layerMode"] == "layer1_acc_speed"
+    assert stats_l1["accDropped"] == 1
+    assert stats_l1["stationaryClamped"] == 0
+    assert stats_l1["cleanMaxSpeedKmh"] <= 8.05
+    # Layer 1 + Layer 2 (+ 1 Hz ZUPT + first-valid-fix re-anchor on resume)
+    clean, stats = denoise_gps_track(pts, steps_by_sec=det["stepsBySec"], exercise_type="walking", enable_zupt=True)
+    assert stats["layerMode"] == "layer1_2_zupt"
+    assert stats["accDropped"] == 1
     assert stats["stationaryClamped"] == 12
+    assert stats["reanchoredCount"] == 1
     assert stats["spikesRemoved"] >= 1
-    assert stats["cleanMaxSpeedKmh"] <= 9.0
+    assert stats["cleanMaxSpeedKmh"] <= 8.05
     assert stats["rawDistanceM"] > 250.0  # polluted by indoor spider-web + doorway spike
-    assert stats["cleanDistanceM"] < 60.0  # true walking displacement (~24m)
+    # Without ZUPT, Layer 1 still leaks slow indoor drift (~44m vs true ~21m); ZUPT + re-anchor nails true ~21m!
+    assert stats_l1["cleanDistanceM"] > stats["cleanDistanceM"] + 15.0
+    assert stats["cleanDistanceM"] < 30.0
     # Every indoor stationary point locked cleanly onto the anchor coordinate
     indoor = [p for p in clean if st_sec + 15 <= p["tsSec"] < st_sec + 27]
     assert len(indoor) == 12
     assert len({(round(p["lat"], 7), round(p["lon"], 7)) for p in indoor}) == 1
+    # First resumed point keeps its fresh exit_lat (NOT dragged back to shop_lat!)
+    resumed = next(p for p in clean if p["tsSec"] == st_sec + 27)
+    assert resumed.get("reanchored") is True
+    assert abs(resumed["lat"] - exit_lat) < 0.00005
 
 
 def test_ingest_mobile_raw_bins_fuses_v9_details_and_denoised_gps_regardless_of_order(tmp_path: Path) -> None:
@@ -262,10 +284,7 @@ def test_ingest_mobile_raw_bins_fuses_v9_details_and_denoised_gps_regardless_of_
         gpts += struct.pack("<IfffH", st_sec + i, lon, lat, 4.2, spd_raw)
     bin_gps = _with_crc(fid_gps + b"\x00\x01" + bytes(gpts))
 
-    # Build minimal walking summary v22 with raw polluted maxSpeed = 10.86 km/h
-    flags_sum = (1 << 7) | (0x16 << 2) | 1
-    fid_sum = struct.pack("<IbBB", st_sec, 32, 22, flags_sum)
-    # Upload GPS BEFORE Details & Summary to prove order-independence!
+    # Upload GPS BEFORE Details to prove order-independence AND 1 Hz SQLite timestamp alignment!
     res = ingest_mobile_raw_bins(
         store,
         cfg,
@@ -275,9 +294,22 @@ def test_ingest_mobile_raw_bins_fuses_v9_details_and_denoised_gps_regardless_of_
         ],
     )
     assert res["ok"] is True
+    assert res["counts"]["sport_workout_samples"] >= 30
     rows = store.list_sport_workouts(cfg.device_id)
     assert len(rows) == 1
     assert rows[0]["exercise_type"] == "walking"
-    assert rows[0]["speed_max_kmh"] is not None and rows[0]["speed_max_kmh"] <= 9.0
+    assert rows[0]["speed_max_kmh"] is not None and rows[0]["speed_max_kmh"] <= 8.05
     assert rows[0]["gpx_path"] and Path(rows[0]["gpx_path"]).is_file()
+
+    # Verify 1 Hz SQLite sport_workout_samples fused BOTH band steps/HR AND GPS lat/lon by ts_sec!
+    samples = store.list_sport_workout_samples(cfg.device_id, st_sec * 1000)
+    assert len(samples) == 30
+    fused_0 = samples[0]
+    assert fused_0["ts_sec"] == st_sec
+    assert fused_0["steps"] == 2 and fused_0["heart_rate"] == 118 and fused_0["stride_cm"] == 70
+    assert fused_0["lat"] is not None and fused_0["lon"] is not None
+    # Seg 2 stationary sample also persisted in DB even without GPS
+    seg2_0 = next(s for s in samples if s["ts_sec"] == st_sec + 15)
+    assert seg2_0["segment_idx"] == 1 and seg2_0["steps"] == 0 and seg2_0["heart_rate"] == 102
+    assert store.get_workout_steps_by_sec(cfg.device_id, st_sec * 1000)[st_sec] == 2
 
