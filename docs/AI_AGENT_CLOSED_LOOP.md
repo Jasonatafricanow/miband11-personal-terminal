@@ -2,7 +2,7 @@
 
 > 将穿戴式体征遥测从「本地采集与看板前端」升维为可审计、可治理、可物理回滚且一键可复现的 **Wearable Telemetry → Evidence-Based Calibration → 3-Tool MCP Server → Governed MR-Mem Long-Term Memory → 6-Layer Safety Guardrails → Proactive Wrist Intervention → Episodic Writeback** 全链路 AI Agent 闭环。
 >
-> **版本对应关系**：项目发布主版本 **`v2.2.0`** · MCP 协议服务端 **`miband-mcp v2.2.0`**（遵循 MCP `2024-11-05`）· 长期记忆后端 **MR-Mem TrueSpan v4.1.1** + **Statebar-MCP** · 全套自动化测试 **`110 passed`**。
+> **版本对应关系**：项目发布主版本 **`v2.2.0`** · MCP 协议服务端 **`miband-mcp v2.2.0`**（遵循 MCP `2024-11-05`）· 长期记忆后端 **MR-Mem TrueSpan v4.1.1** + **Statebar-MCP** · 全套自动化测试 **`111 passed`**。
 
 ---
 
@@ -230,7 +230,7 @@ miband-sync --data-dir /data run-health-agent --live
 
 ---
 
-## 7. 回归测试覆盖与故障降级矩阵（`110 passed`）
+## 7. 回归测试覆盖与故障降级矩阵（`111 passed`）
 
 | 能力域 | 对应测试集 | 故障降级 / 安全保证 |
 | :--- | :--- | :--- |
@@ -238,4 +238,4 @@ miband-sync --data-dir /data run-health-agent --live
 | **MR-Mem 准入闸门、防自批与物理回滚** | `tests/test_memory_governance.py` | 未配置 `MRMEM_API_TOKEN` 时安全 fail-closed；`/v1/memory/purge` 失败转 `ROLLBACK_PENDING` 绝不假成功 |
 | **6 重护栏与 LLM 越权拦截** | `tests/test_mcp_and_agent_loop.py` | LLM 超时/返回非法 JSON 自动回落 `deterministic_policy`；LLM 请求震动命中睡眠/会议护栏强制降级 `memory_only` |
 | **v6 逐拍 IBI/1Hz + HMM 睡眠校准 + LnRMSSD/SRI** | `tests/test_sleep_calibrator.py` | 无 `v6` 高频块时无缝降级分钟心率+10m HRV；校准后免疫旧截断包覆写并保留原 `client_record_id` 原位替换 |
-| **全仓协议、时间轴、血氧自愈、主站接力与表盘** | `tests/test_*.py`（共 110 项全绿） | 边缘 NAS 断网时完整保留本地 `health_raw.db` + 手机 `BandLocalRawVault` 双备份，零数据丢失；Phone ⇄ NAS 自动接力零抢链 |
+| **全仓协议、时间轴、血氧自愈、主站接力与表盘** | `tests/test_*.py`（共 111 项全绿） | 边缘 NAS 断网时完整保留本地 `health_raw.db` + 手机 `BandLocalRawVault` 双备份，零数据丢失；Phone ⇄ NAS 自动接力零抢链 |

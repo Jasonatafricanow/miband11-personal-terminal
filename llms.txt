@@ -16,7 +16,7 @@ This repository shows how to turn an inexpensive stock consumer wearable into an
 ## Quickstart & 1-Command Reproducible Demo
 
 - Run full offline demo (zero API keys, zero hardware required): `python scripts/demo_agent_closed_loop.py`
-- Install & run unit test suite (`110 passed`): `cd miband-sync && pip install -e ".[dev]" && pytest -q`
+- Install & run unit test suite (`111 passed`): `cd miband-sync && pip install -e ".[dev]" && pytest -q`
 - Start local NAS console + mobile bridge + AI agent server: `miband-sync web-console --host 127.0.0.1 --port 8788`
 
 ## Non-Destructive Scope & Honest Hardware Boundaries

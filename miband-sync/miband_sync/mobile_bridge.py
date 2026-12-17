@@ -46,6 +46,7 @@ from .daemon import (
 from .desk_coach import DeskCoach, FocusSessionStore, load_pc_presence, load_pc_presence_window
 from .football_store import FootballStore
 from .raw_store import HealthRawStore
+from .sleep_calibrator import auto_calibrate_recent_sleep_sessions
 from .webhook_pusher import push_days_to_nutrition
 from .workbench_bridge import build_workbench_summary
 from .xiaomi_health import (
@@ -775,7 +776,32 @@ def ingest_mobile_raw_bins(
                         shutil.copy2(gp, dest)
         except Exception as exc:
             logger.debug("Soccer GPX auto-copy skipped: %s", exc)
-    affected = counts.get("affected_dates") or []
+    affected = list(counts.get("affected_dates") or [])
+    # Automatically optimize/calibrate any newly settled raw firmware sleep sessions using our
+    # PSG-calibrated HMM + 1 Hz motion + 10 ms IBI engine BEFORE returning to the phone bridge so
+    # Android immediately syncs calibrated 4-stage hypnograms in-place into Google Health Connect.
+    calibrated_sleeps: list[dict[str, Any]] = []
+    if counts.get("sleep_sessions") or counts.get("activity_minutes"):
+        try:
+            calibrated_sleeps = auto_calibrate_recent_sleep_sessions(
+                store,
+                config.device_id,
+                tz=config.tzinfo,
+                raw_bin_dir=raw_dir,
+            )
+            for cal in calibrated_sleeps:
+                wd = str((cal.get("after") or {}).get("wakeDate") or "").strip()
+                if wd and wd not in affected:
+                    affected.append(wd)
+            if calibrated_sleeps:
+                logger.info(
+                    "Auto-calibrated %d sleep session(s) on raw-bin ingest: %s",
+                    len(calibrated_sleeps),
+                    [c.get("recordId") for c in calibrated_sleeps],
+                )
+        except Exception as exc:
+            logger.warning("Auto sleep calibration after raw-bin ingest skipped: %s", exc)
+
     pushed_ok = 0
     if affected:
         try:
@@ -789,6 +815,16 @@ def ingest_mobile_raw_bins(
         "savedFiles": saved_names,
         "skipped": skipped,
         "counts": counts,
+        "calibratedSleeps": len(calibrated_sleeps),
+        "calibrations": [
+            {
+                "recordId": c.get("recordId"),
+                "mode": c.get("mode"),
+                "calibrationId": c.get("calibrationId"),
+                "after": c.get("after"),
+            }
+            for c in calibrated_sleeps
+        ],
         "nutritionPushedOk": pushed_ok,
         "bandState": store.classify_band_activity_state(config.device_id),
     }
