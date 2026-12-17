@@ -2052,6 +2052,17 @@ class HealthRawStore:
             )
         )
 
+        # Most recent minute showing unambiguous physical movement/standing (catches indoor stand-up
+        # & stretching even when short bouts do not register continuous pedometer steps!)
+        active_ticks_ms = [
+            int(r["ts_ms"])
+            for r in rows
+            if (int(r["steps"] or 0) >= 15)
+            or (r["raw_intensity"] is not None and int(r["raw_intensity"]) >= 2)
+            or (r["raw_kind"] is not None and int(r["raw_kind"]) in (2, 3))
+        ]
+        last_active_ts = round(max(active_ticks_ms) / 1000.0, 1) if active_ticks_ms else None
+
         return {
             "state": state,
             "sedentary_minutes": sedentary_minutes,
@@ -2060,6 +2071,7 @@ class HealthRawStore:
             "sleep_hysteresis": sleep_hysteresis,
             "sleep_hr_cap": sleep_hr_cap,
             "last_sleep_end_ts": round(last_sleep_end_ms / 1000.0, 1) if last_sleep_end_ms is not None else None,
+            "last_active_ts": last_active_ts,
             **metrics,
         }
 

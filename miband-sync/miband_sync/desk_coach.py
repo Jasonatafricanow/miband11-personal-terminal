@@ -107,6 +107,87 @@ def load_pc_presence_window(data_dir: Path, start_ts: float, end_ts: float) -> l
     return out
 
 
+_PASSIVE_MEDIA_APPS = ("potplayer", "vlc", "mpv", "bilibili", "iqiyi", "youku", "netflix", "kodi")
+
+
+def _find_latest_pc_break_return_ts(
+    data_dir: Path,
+    since_ts: float,
+    now_ts: float,
+    *,
+    active_wrist_ts: float | None = None,
+    unconditional_away_sec: int = 420,
+    wrist_confirmed_away_sec: int = 180,
+) -> tuple[float | None, int]:
+    """Scan `pc_presence_history.jsonl` for completed away-from-PC breaks within `[since_ts, now_ts]`.
+
+    Eliminates the 3-minute heartbeat sampling blind spot where a user leaves the desk for 3-9 min
+    (e.g. fetching water / bathroom / indoor stretch) and returns before DeskCoach next polls:
+    - Any screen lock (`locked=True`) followed by active return counts as a break.
+    - Any uninterrupted PC idle reaching `>= 420s` (7 min) on a non-media app counts as a break.
+    - Any `>= 180s` (3 min) PC idle confirmed by wrist activity (`steps>=15`, `intensity>=2`, or
+      `raw_kind in (2,3)`) overlapping `[away_start - 60s, return_ts + 180s]` counts as a break.
+    Returns `(return_ts, peak_idle_sec)` for the most recent confirmed break, or `(None, 0)`.
+    """
+    hist = load_pc_presence_window(data_dir, since_ts - 600.0, now_ts)
+    if len(hist) < 2:
+        return None, 0
+    hist.sort(key=lambda r: float(r.get("ts") or 0.0))
+
+    in_away = False
+    away_start_ts = 0.0
+    peak_idle = 0
+    saw_lock = False
+    away_app = ""
+    best_return_ts: float | None = None
+    best_away_sec = 0
+
+    for rec in hist:
+        ts = float(rec.get("ts") or 0.0)
+        if ts <= 0.0 or ts > now_ts + 60.0:
+            continue
+        locked = bool(rec.get("locked", False))
+        idle_sec = max(0, int(rec.get("idleSec") or 0))
+        app = str(rec.get("app") or "").lower()
+
+        if locked or idle_sec >= wrist_confirmed_away_sec:
+            if not in_away:
+                in_away = True
+                away_start_ts = max(0.0, ts - float(idle_sec))
+                peak_idle = idle_sec
+                saw_lock = locked
+                away_app = app
+            else:
+                if idle_sec > peak_idle:
+                    peak_idle = idle_sec
+                if locked:
+                    saw_lock = True
+                if app:
+                    away_app = app
+        elif in_away and not locked and idle_sec < 120:
+            # User just returned to keyboard/mouse at `return_ts`
+            return_ts = round(max(away_start_ts, ts - float(idle_sec)), 1)
+            is_media = any(m in away_app for m in _PASSIVE_MEDIA_APPS)
+            wrist_ok = bool(
+                active_wrist_ts is not None
+                and (away_start_ts - 60.0) <= float(active_wrist_ts) <= (return_ts + 180.0)
+            )
+            confirmed = (
+                saw_lock
+                or (peak_idle >= unconditional_away_sec and (not is_media or wrist_ok or peak_idle >= 900))
+                or (peak_idle >= wrist_confirmed_away_sec and wrist_ok)
+            )
+            if confirmed and return_ts >= since_ts:
+                best_return_ts = return_ts
+                best_away_sec = max(peak_idle, 60 if saw_lock else 0)
+            in_away = False
+            peak_idle = 0
+            saw_lock = False
+            away_app = ""
+
+    return best_return_ts, best_away_sec
+
+
 def load_pc_presence(data_dir: Path, *, now_ts: float | None = None, max_age_sec: int = 180) -> dict[str, Any] | None:
     """Load recent PC heartbeat; returns None if missing or stale beyond `max_age_sec`."""
     path = Path(data_dir) / PC_PRESENCE_FILE
@@ -232,7 +313,14 @@ class DeskCoach:
         last_break = float(self._state.get("lastBreakTs") or 0.0)
         last_sleep = float(self._state.get("lastSleepTs") or 0.0)
         band_sleep_end = float((band_state or {}).get("last_sleep_end_ts") or 0.0)
-        floor_ts = max(last_break, last_sleep, band_sleep_end)
+        scan_since = max(last_break, last_sleep, band_sleep_end, cur - 6 * 3600.0)
+        pc_break_ts, _ = _find_latest_pc_break_return_ts(
+            self.data_dir,
+            scan_since,
+            cur,
+            active_wrist_ts=(band_state or {}).get("last_active_ts"),
+        )
+        floor_ts = max(last_break, last_sleep, band_sleep_end, float(pc_break_ts or 0.0))
         start_ts = self._state.get("sedentaryStartTs")
         if start_ts is not None:
             eff_start = max(float(start_ts), floor_ts) if floor_ts > 0 else float(start_ts)
@@ -342,17 +430,42 @@ class DeskCoach:
                 return None
 
         # 1c. Extended PC away/locked guard: when PC heartbeat is online and explicitly reports
-        # locked or >=10 min idle, the user has left the desk (may be lying down / falling asleep),
-        # so DeskCoach must NOT fire desk-sitting alerts!
-        if pc is not None and (pc.get("locked") or pc_idle_sec >= 600):
-            if (pc.get("locked") or pc_idle_sec >= 900) and (
-                self._state.get("sedentaryStartTs") is not None
-                or int(self._state.get("consecutiveAlerts") or 0) > 0
-            ):
+        # locked or >=7 min idle, the user has stepped away from the desk -> reset sedentary timer
+        # immediately (still preserving <6 min reading pauses at an unlocked PC!).
+        if pc is not None and (pc.get("locked") or pc_idle_sec >= 420):
+            if self._state.get("sedentaryStartTs") is not None or int(self._state.get("consecutiveAlerts") or 0) > 0:
                 self._state["sedentaryStartTs"] = None
                 self._state["consecutiveAlerts"] = 0
                 self._save_state()
             return None
+
+        # 1d. History-based PC away-break check: catches completed 3-9 min away breaks (or screen locks)
+        # that finished between 3-min band heartbeats, stamping `lastBreakTs` so `band_sed_min` cannot
+        # back-date across the break even when indoor walking registered steps=0 on the wrist.
+        prev_break_ts = float(self._state.get("lastBreakTs") or 0.0)
+        scan_since = max(
+            prev_break_ts,
+            float(self._state.get("lastSleepTs") or 0.0),
+            float(band_state.get("last_sleep_end_ts") or 0.0),
+            cur - 6 * 3600.0,
+        )
+        pc_break_ts, pc_away_sec = _find_latest_pc_break_return_ts(
+            self.data_dir,
+            scan_since,
+            cur,
+            active_wrist_ts=band_state.get("last_active_ts"),
+        )
+        if pc_break_ts is not None and pc_break_ts > prev_break_ts + 30.0:
+            self._state["lastBreakTs"] = round(pc_break_ts, 1)
+            self._state["consecutiveAlerts"] = 0
+            cur_start = self._state.get("sedentaryStartTs")
+            if cur_start is not None and float(cur_start) < pc_break_ts:
+                self._state["sedentaryStartTs"] = round(pc_break_ts, 1)
+            blog = list(self._state.get("breakLog") or [])
+            if not any(abs(float(b.get("ts") or 0.0) - pc_break_ts) < 60.0 for b in blog):
+                blog.append({"ts": round(pc_break_ts, 1), "source": "pc_away_break", "awaySec": int(pc_away_sec)})
+                self._state["breakLog"] = blog[-60:]
+            self._save_state()
 
         # 2. Must have awake-sedentary proof from either wrist or active PC
         band_awake_sed = bstate == "AWAKE_SEDENTARY"

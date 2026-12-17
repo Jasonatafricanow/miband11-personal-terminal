@@ -799,3 +799,60 @@ def test_timeline_captures_guided_desk_breaks_and_in_desk_standup_bursts(tmp_pat
     assert len(desks) == 3
     assert tl["summary"]["deskBreakCount"] == 2
 
+
+def test_desk_coach_resets_after_pc_away_break_even_with_zero_wrist_steps(tmp_path: Path) -> None:
+    """Reproduces 2026-12-17 08:35->09:12..09:21 (idle=526s)->09:34 false 58-min alert."""
+    coach = DeskCoach(tmp_path, sedentary_min=55, flow_max_min=70, cooldown_min=45)
+    t0 = 1_797_467_700.0  # 08:35
+
+    # Sit at PC for 37 min (08:35..09:12)
+    save_pc_presence(tmp_path, {"host": "PC", "idleSec": 10, "locked": False, "app": "chrome.exe"}, now_ts=t0)
+    assert (
+        coach.evaluate(
+            {"state": "AWAKE_SEDENTARY", "sedentary_minutes": 10, "motion_ratio": 0.2, "hr_mean": 92.0},
+            now_ts=t0,
+            local_day="2026-12-17",
+        )
+        is None
+    )
+
+    # User steps away from PC for ~8.8 min (09:12..09:21, idle reaches 526s) and moves around indoors (steps=0, int=2)
+    for m in range(1, 9):
+        save_pc_presence(
+            tmp_path,
+            {"host": "PC", "idleSec": 45 + m * 60, "locked": False, "app": "Weixin.exe"},
+            now_ts=t0 + (37 + m) * 60,
+        )
+    # User sits back down at 09:21:31 (t_ret = t0 + 46.5m)
+    t_ret = t0 + 46 * 60 + 30
+    save_pc_presence(tmp_path, {"host": "PC", "idleSec": 18, "locked": False, "app": "Weixin.exe"}, now_ts=t_ret + 18)
+
+    # 12.5 minutes later (09:34, 59 min after 08:35!): DeskCoach MUST NOT fire a false 58-min alert!
+    t_check = t_ret + 12.5 * 60
+    save_pc_presence(tmp_path, {"host": "PC", "idleSec": 20, "locked": False, "app": "Weixin.exe"}, now_ts=t_check)
+    alert_12m = coach.evaluate(
+        {
+            "state": "AWAKE_SEDENTARY",
+            "sedentary_minutes": 59,  # band pedometer saw steps=0 -> tries to back-date to 08:35!
+            "motion_ratio": 0.2,
+            "hr_mean": 98.0,
+            "last_active_ts": t0 + 41 * 60,  # 09:16 int=2 indoor movement
+        },
+        now_ts=t_check,
+        local_day="2026-12-17",
+    )
+    assert alert_12m is None
+    assert coach.current_seated_minutes(now_ts=t_check) <= 14
+
+    # 56 minutes after sitting back down (10:17) -> NOW fires genuinely at ~56 min!
+    t_due = t_ret + 56 * 60
+    save_pc_presence(tmp_path, {"host": "PC", "idleSec": 15, "locked": False, "app": "chrome.exe"}, now_ts=t_due)
+    alert_due = coach.evaluate(
+        {"state": "AWAKE_SEDENTARY", "sedentary_minutes": 100, "motion_ratio": 0.2, "hr_mean": 95.0},
+        now_ts=t_due,
+        local_day="2026-12-17",
+    )
+    assert alert_due is not None
+    assert 54 <= alert_due.seated_min <= 58
+
+
