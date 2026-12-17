@@ -431,13 +431,14 @@
    - **Android 端重连 `GET_SPO2 (type=8, subtype=8)` 自愈巡检 + 通知防震动轰炸阀（`中枢 v1.4.14` / `android-bridge/`）**：补齐 `MiWearProto.encodeHealthGetSpo2()` / `decodeHealthSpo2Mode()` 与 `MiWearSppSession.getSpo2Mode()` 跨语言协议与单测，`BandBridgeService` 每次重连握手后主动查表并在非授权窗强关粘滞 `mode=2`；同步针对上午实机取证（87 分钟内微信连发 119 次、74% 间隔 `≤15s`）在 `BandNotificationFilter` 与 `BandNotificationListenerService` 新增 **手机亮屏自动静音（`PowerManager.isInteractive`）** 与 **同会话 30 秒防连震冷却（自动剥离未读数后缀，来电始终豁免）**，并随心跳向 NAS 上报 `notifCount` / `notifSuppressed`；NAS `mobile_bridge.py` 新增按电量变化/整点增量落盘的 `battery_history.jsonl` 及 `summarize_battery_history()`，全套单测增至 `109 passed`。
    - **自适应个人心率基线「卧床休息 / 卧床刷手机 / 闭目静休」识别（`mobile_bridge.py` + `中枢 v1.4.15`）**：基于当日睡中与书房办公实测心率自动计算个人静卧过渡带上限（实盘 12-17 睡中 64 vs 书房 90 → 阈值 `80.9 bpm`），叠加连续 ≥12m 零/低步数与腕动轻静门控，无需陀螺仪即精准补全全天 5 段共 225 分钟卧床休息（睡前躺平、醒后赖床、午睡前放松）；手机端 `中枢 v1.4.15` 新增零权限零射频唤醒 `PhoneScreenMonitor`（过滤 `<15s` 通知亮屏瞥视，随 3m 心跳静默捎带 `phone_screen_on/off`），在 NAS 自动拆分 `卧床刷手机` 与 `闭目静休`。
    - **全自动入库睡眠校对 → 手机原位重绘 Google Health 闭环（`sleep_calibrator.py` + `mobile_bridge.py` + `raw_store.py` + `中枢 v1.4.15` · `111 passed`）**：以后每次睡醒经手机桥上传 `raw-bin` 至 NAS 后，`ingest_mobile_raw_bins()` 立即调用 `auto_calibrate_recent_sleep_sessions()` 以我们自研 PSG 标定 HMM + 10ms IBI + 1Hz 腕动引擎自动优化校对原厂睡眠（写 `algo_calibrated` 并防后续旧包覆盖、保留无损回滚快照与原 `client_record_id`）；并在返回 `calibratedSleeps > 0` 时由手机 `BandBridgeService` 立即触发 `HealthConnectSyncManager.syncIncremental(forceReplaceSleep = true)`，自动先删后插把校对后的 4 阶段睡眠无重复原位更新至 Google Health Connect（同步实机校准当日下午 `14:10→17:11` 3h 无分期睡眠，输出 `D=37/L=98/R=40/W=6` 完整 19 段两周期结构）。
+   - **手机桥深度续航排障与三项零损省电重构（`android-bridge` + `中枢 v1.4.16`）**：基于 `battery_history.jsonl` 逐格掉电取证（全天 `0.87%/h`、午睡底噪 `0.58%/h`、`17:14–18:36` 峰值 `1.46%/h`）定位并根治三处隐蔽软件耗电源：① 修复 `MiWearSppSession.sendRpkMessage` 每次回包重发 `SYNC_PHONE_APP_STATUS(1)` 反复触发手环 Vela `conn.onopen` 引发的 **10.6 Hz 乒乓死循环风暴**（实盘 2 分钟轰出 1,385 次 `focus_state`），改为仅对首次/未同步应用发一次状态帧、回复来信零重发；② 为 `SetSpo2Mode(2)` 增加手机本地协程 + `AlarmManager.setAndAllowWhileIdle` 防 Doze 双重精确 4 分钟关停定时器，消除 Android Doze 下红光血氧超窗滞留；③ 新增 `BandRadioPowerPolicy` 将 3 分钟 HTTP 心跳与蓝牙 `fetchBattery()` 彻底解耦（480 次/天 → 搭 `raw-bin` 顺风车，单独射频唤醒归零），日常 `raw-bin` 跳过冗余 `FETCH_PAST`（仅重连/换日/每 3h 扫描），息屏超 25 分钟自动降频至 45 分钟同步并在亮屏醒来后立即补传。
 
 ---
 
 ## 当前遗留卡点与后续改进路线
 
 ### 1. 已明确但待长期观测的边界
-1. **手机主站 48–72 小时纯日常净续航基线待完整采集**：血氧重连 `GET_SPO2` 巡检、`DeskCoach` 离席/午睡防误报与 Phone ⇄ NAS 热备接力均已闭环上线，待完整跑完一轮 48–72 小时零 OTA 满电周期核实日耗电（目标 `≤ 0.25%/h`）。
+1. **手机主站 48–72 小时纯日常净续航基线待完整采集**：RPK 10.6 Hz 乒乓死循环根治、防 Doze 精确 4 分钟血氧关停、蓝牙 3 分钟心跳解耦与 Phone ⇄ NAS 热备接力均已落地，待跑完一轮 48–72 小时零 OTA 周期核实开启全天压力+血氧下的净日耗电（预期 `0.35–0.45%/h`，折合 9–12 天续航）。
 2. **多运动项户外 Connected-GPS 长程复测**：`中枢 v1.4.13/v1.4.14` 已通过状态机优先与 `PAUSE` 关 GPS 修复 60 秒断流并完成两层消融单测，待后续户外健走/跑步/踢球实跑验收完整轨迹与室内暂停零漂移效果。
 3. **单手腕物理硬件天花板**：标准版无独立 GNSS、Vela 无陀螺仪回调且无 90 分钟熄屏运动保活，球场高动态触球/射门/10Hz 冲刺分析无法单靠手环完成。
 
