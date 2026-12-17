@@ -5,7 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
 [![Version](https://img.shields.io/badge/version-v2.2.0-0284c7.svg)](DEV_LOG.md)
 [![Device](https://img.shields.io/badge/Mi%20Band%2011-4.100.161-334155.svg)](#verification-matrix)
-[![Tests](https://img.shields.io/badge/pytest-106%20passed-059669.svg)](#verification-matrix)
+[![Tests](https://img.shields.io/badge/pytest-107%20passed-059669.svg)](#verification-matrix)
 
 **Turn a $30 stock Xiaomi Smart Band 11 into a cloud-free, local-first personal terminal & AI health pipeline — direct SPPv2 Bluetooth, 10 ms beat-to-beat IBI / 1 Hz motion sleep calibration, custom Lua/LVGL watchfaces, and a 3-tool MCP server on your own NAS.**
 
@@ -38,7 +38,7 @@ python scripts/demo_agent_closed_loop.py
 
 The script synthesizes a 14-day baseline + HRV-drop stress day, boots local protocol stubs for MR-Mem TrueSpan v4.1.1 and Statebar-MCP, and runs real **MCP JSON-RPC 2.0** calls proving: **sleep guardrail block → awake desk-stress intervention using recalled memory → cooldown suppression → receipt writeback & recall**.
 
-To run the full offline unit test suite (`106 passed`):
+To run the full offline unit test suite (`107 passed`):
 
 ```bash
 cd miband-sync
@@ -100,7 +100,7 @@ This project is calibrated specifically for **Xiaomi Smart Band 11 (`miwear.watc
 
 ## Verification Matrix
 
-- **Automated tests (`106 passed`)**: `miband-sync/tests/` (`pytest -q`) + `android-bridge/` cross-language SPPv2/HKDF/AES-CCM golden vectors + `rpk-shared/` ESM assertions covering protocol framing, `SleepDetails v6` IBI/1Hz decoding, `TYPE_SPORTS` 1Hz + ZUPT GPS denoising, HMM sleep calibration & rollback, `LnRMSSD`/SRI, Health Connect v2 export, 7-source timeline, WatchFace V2 compiler, and `miband-mcp v2.2.0` 3-tool governance & 6-layer guardrails.
+- **Automated tests (`107 passed`)**: `miband-sync/tests/` (`pytest -q`) + `android-bridge/` cross-language SPPv2/HKDF/AES-CCM golden vectors + `rpk-shared/` ESM assertions covering protocol framing, `SleepDetails v6` IBI/1Hz decoding, `TYPE_SPORTS` 1Hz + ZUPT GPS denoising, HMM sleep calibration & rollback, `LnRMSSD`/SRI, Health Connect v2 export, 7-source timeline, WatchFace V2 compiler, and `miband-mcp v2.2.0` 3-tool governance & 6-layer guardrails.
 - **On-device verification**: Physical Mi Band 11 (`4.100.161`) + Android 15 phone + home NAS running continuous `raw-bin` sync, wireless OTA, native breathing capture, real-night sleep dehysteresis & 1 Hz HMM calibration synced cleanly to Google Health Connect, outdoor 1 Hz Connected-GPS walk validation (`40 KB` `01_16_00_v9.bin`), and live `miband-mcp v2.2.0` NAS integration.
 - **In progress**: 48–72 h clean OTA-free phone-master battery baseline (`target <= 0.25%/h`) and multi-sport outdoor Connected-GPS verification.
 
@@ -108,7 +108,7 @@ This project is calibrated specifically for **Xiaomi Smart Band 11 (`miwear.watc
 
 ## Repository Map & Further Reading
 
-- `miband-sync/` — Python backend (SPPv2 protocol, binary parsers, HMM sleep calibrator, 7-source timeline, WatchFace V2 compiler, `miband-mcp v2.2.0`, NAS console `:8788`, 106 tests)
+- `miband-sync/` — Python backend (SPPv2 protocol, binary parsers, HMM sleep calibrator, 7-source timeline, WatchFace V2 compiler, `miband-mcp v2.2.0`, NAS console `:8788`, 107 tests)
 - `android-bridge/` — Zero-dependency Kotlin SPPv2 headless phone bridge + protocol tests
 - `band-{health,workbench,focus,football}-rpk/` & `rpk-shared/` — 4 Vela QuickApps + shared interconnect library
 - [docs/PSG_VALIDATION_REPORT.md](docs/PSG_VALIDATION_REPORT.md) — PhysioNet Walch (2019, N=31 / 220.4 h) clinical PSG 31-fold LOSO validation
