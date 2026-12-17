@@ -1,6 +1,6 @@
 # 小米手环 11 去云端个人终端 — 完整开发与踩坑日志
 
-> 本文档完整记录从零接管 **Xiaomi Smart Band 11（`miwear.watch.q66cn` / 固件 `4.100.161`）** 到演进至 **项目主版本 `v2.2.0`（2026-12-17，全 19 个开发阶段，单测 `108 passed`）** 的全周期迭代、硬核踩坑全景复盘与后续路线（所有个人隐私标识已脱敏）。
+> 本文档完整记录从零接管 **Xiaomi Smart Band 11（`miwear.watch.q66cn` / 固件 `4.100.161`）** 到演进至 **项目主版本 `v2.2.0`（2026-12-17，全 19 个开发阶段，单测 `109 passed`）** 的全周期迭代、硬核踩坑全景复盘与后续路线（所有个人隐私标识已脱敏）。
 >
 > **版本口径说明**：
 > - **项目与后端主版本**：`v1.0.0 → v1.6.x`（NAS 蓝牙与腕端闭环）→ `v2.0.0`（手机无头 SPPv2 接管与 7 源时间轴）→ `v2.1.0`（AI Agent / MR-Mem 准入回滚治理闭环与工程清债）→ **`v2.2.0`**（Health Connect 全链路加固、MCP 3 工具收束、高频生理校准引擎、双基准临床 PSG 验证、Connected-GPS 步频耦合去噪与 Phone ⇄ NAS 自动接力）
@@ -31,7 +31,7 @@
 | **阶段十六** | `v1.6.0 – v1.6.2` | 2026-12-16 | 旗舰视觉与原生应用折叠、智能静息血氧开窗、2KB RPK 硬预算、10 文件分页安全 ACK、表盘 `v4.16` 距睡计时 | `56 passed` |
 | **阶段十七** | `v1.7.0 → v2.0.0` | 2026-12-16 | Android 纯 Kotlin `android-bridge` SPPv2 接管并退役 Gadgetbridge、Health Connect v2 + 睡眠 HRV + 原生「呼吸」正念拆包、7 源全天时间轴与血氧粘滞排障 | `80 passed` |
 | **阶段十八** | `v2.1.0` | 2026-12-16 | AI Agent 主动干预闭环、MR-Mem 准入/物理 `/v1/memory/purge` 回滚治理、全仓工程清债（`http_utils`/`web_console`/`rpk-shared`）、久坐防静默与 `desk_break` 微活动切分 | `93 passed` |
-| **阶段十九** | **`v2.2.0`** | **2026-12-17** | 睡眠分期防覆写 & 手机 `中枢 v1.4.14`（本地保险箱 + Connected-GPS 60s 断流根治 + 重连 `GET_SPO2` 巡检自愈）、**`miband-mcp v2.2.0` 3 正交工具**、**双基准临床 PSG（Walch N=31 + SLPDB N=18 呼吸暂停）离线 LOSO 验证**、**`TYPE_SPORTS` 1 Hz `Details v9` + 步频耦合 ZUPT GPS 去噪**、**Phone ⇄ NAS 自动主站接力** | **`108 passed`** |
+| **阶段十九** | **`v2.2.0`** | **2026-12-17** | 睡眠分期防覆写 & 手机 `中枢 v1.4.14`（本地保险箱 + Connected-GPS 60s 断流根治 + 重连 `GET_SPO2` 巡检 + 亮屏免震与 30s 同会话防连震）、**`miband-mcp v2.2.0` 3 正交工具**、**双基准临床 PSG（Walch N=31 + SLPDB N=18 呼吸暂停）离线 LOSO 验证**、**`TYPE_SPORTS` 1 Hz `Details v9` + 步频耦合 ZUPT GPS 去噪**、**Phone ⇄ NAS 自动主站接力与电量—通知关联打点** | **`109 passed`** |
 
 ---
 
@@ -414,7 +414,7 @@
    - **双轨审计与 MAD 清洗 / 1 Hz 秒级去滞回 / 可回滚快照加固**：实机审计 12-17 全部 9 个 `0x01` 块证实未清洗漏拍伪差会把原始 RMSSD 抬高至 `93–197ms`，升级 `[350, 1600]ms` + 21 拍滑窗 **MAD 剔除** + 严格相邻拍差分后精准回落至 `43.6–63.5ms`（与手环 `inline1` 一致）；1 Hz `type=0x00` 秒级审计证实 12-16 五段原厂 18–33m `AWAKE` 中多段仅有 `3–4s` 翻身微动（`0.2%–1.2%` 活跃），同时检出 12-17 `01:55–01:56` 存在 `27s` 真实连续腕动并自动将入睡边界精准收束至 **`01:57→05:57 / 240m`**（深 `63m` · 浅 `110m` · REM `67m` · 清醒 `0m`）；新增 `sleep_calibration_history` 校准快照表与 `--revert` / `/api/mobile/sleep/revert` 一键无损回退，为 14 天 `SRI` 补齐 `consecutivePairs >= 6` 统计门控（低样本标 `preliminary` 不误报），全套单测增至 **`101 passed`**。
    - **外部 PSG 离线验证前期就绪**：已将 PhysioNet 开源临床黄金基准数据集 **Walch Sleep-Accel (2019, 31 例 Apple Watch + 30s PSG, 125 文件 / 2.35 GB)** 全量下载至独立研究目录并通过 100% SHA-256 校验，下一步将按小米手环 11 量化精度开展离线 PSG 交叉验证。
 5. **文档与契约全面收口（非破坏性声明 + 一致性对齐）**：
-   - 在 README 顶部补充双语「非破坏性、100% 可逆与原厂边界声明」（零硬刷固件、重装官方 App 即可恢复出厂）；统一 `README.md`、`README.zh-CN.md`、`DEV_LOG.md` 与 `docs/AI_AGENT_CLOSED_LOOP.md` 的项目主版本（`v2.2.0`）、MCP 协议版本（`miband-mcp v2.2.0` / 3 工具）、测试基线（`108 passed`）与已闭环卡点状态。
+   - 在 README 顶部补充双语「非破坏性、100% 可逆与原厂边界声明」（零硬刷固件、重装官方 App 即可恢复出厂）；统一 `README.md`、`README.zh-CN.md`、`DEV_LOG.md` 与 `docs/AI_AGENT_CLOSED_LOOP.md` 的项目主版本（`v2.2.0`）、MCP 协议版本（`miband-mcp v2.2.0` / 3 工具）、测试基线（`109 passed`）与已闭环卡点状态。
 6. **真实户外 Connected-GPS 取证、1 Hz `Details v9` 入库对齐、两层可消融 GPS 去噪与 `中枢 v1.4.13`**：
    - **状态机优先根治 Connected-GPS 精确 60 秒断流 Bug**：首轮 27 分钟户外健走实测发现 `01_16_02_v2.bin` 仅录到前 60 秒（`60` 个轨迹点）；取证证实小米手环 11（`4.100.161`）未主动订阅时不推送 `WorkoutLiveStats`，导致 `BandWorkoutGpsBridge` 原 60 秒 `WORKOUT_ALIVE_TIMEOUT_MS` 看门狗精确在第 60 秒掐断手机 GPS。在 `中枢 v1.4.13` 中改为以 `WorkoutStatus`（`START/PAUSE/RESUME/STOP`）为权威状态源：**`PAUSE`（`status=1`）真关 `LocationManager` GPS 零耗电零漂移、`RESUME`（`status=2`）秒级重开并清空旧锚点以首个有效点重锚定**、`STOP` / 断连即时停机（仅保留 4h / 60m 暂停遗忘兜底）；手机端同步前置 Layer 1 门控（流式精度 `≤25m`、陈旧/重复时间戳 `≤10s`、步行模式 `>8.0 km/h` 单秒跳点剔除），并重写蓝牙桥上传完成与 Health Connect 同步结果的分类人话提示与实时界面刷新。
    - **拆包 40 KB `TYPE_SPORTS` `DETAIL_DETAILS v9` 入库 `sport_workout_samples` 与两层可消融 GPS 去噪**：在实测二进制中定位出 23 字节分段头（含 4 字节段间暂停分隔符）与精确 25 字节/秒的 1 Hz 遥测帧（`byte0 & 0x0F` 秒级步数、`byte1` 1 Hz 心率、`u16@+6` 0.1m 距离增量、`u16@+8` 步幅 cm，实测 2 段汇总 `726+809=1,535` 步、`471+327=798m` 与 Summary 100% 吻合）；新增 `sport_workout_samples` 1 Hz SQLite 表将手环秒级生理遥测与 GPS 经纬度按 `ts_sec` 对齐入库（NAS 实盘入库 `1,595` 秒，其中 `60` 秒双源融合、`883` 秒室内零步频）；`xiaomi_sports.py` 实现可独立消融的两层去噪（**Layer 1**：`acc≤25m` + 步行 `≤8.0 km/h` 跳点裁剪，实盘将门口毛刺 `10.57/10.86 → 8.00 km/h`、清除 8 个尖峰；**Layer 2**：1 Hz 零步频 `>=5s` ZUPT 锚定 + **步数恢复首个有效 GPS 点零跳变重锚定**，室内漂移消融测试由 43.9m 压回真实步行 21m 且换门出门无距离跳变）。
@@ -428,7 +428,7 @@
    - **重度病理碎片化过平滑复现**：SLPDB 经验转移矩阵显示呼吸暂停患者 `LIGHT→AWAKE` 达 `9.19%`（健康人群 2.5×），`DEEP↔REM = 0.0000` 依然严格成立；`tw=1.00` 再次导致稀有分期崩溃（`DEEP F1` 腰斩 `0.204→0.108`、`REM F1` 跌至 `0.044`、`1–4m` 短醒召回跌至 `28.7%`），在健康与病理双队列独立锁定 **`tw=0.25–0.50`** 为最优带。
 9. **Phone ⇄ NAS 自动主站接力租约 + 手机重连 `GET_SPO2` 巡检自愈（`中枢 v1.4.14` · `108 passed`）**：
    - **NAS 端自动 RFCOMM Ch5 租约仲裁（`daemon.py` + `cli.py`）**：新增 `evaluate_master_lease()`、`write_nas_master_state()` 与 `--phone-failover-timeout 1200`（默认 20 分钟）。手机桥在线时 NAS 守护进程静默保持 `STANDBY`（写 `nas_master_state.json`，零 RFCOMM 触碰、零抢链）；手机断连或心跳超 20 分钟自动拉起接管；手机恢复在线 15 秒内主动断链让权；已在 NAS 实机启动 `miband-ble-daemon.service` 并实证进入 `{"mode":"standby","reason":"phone_master_active"}`，补齐全生命周期状态机回归单测（`108 passed`）。
-   - **Android 端重连 `GET_SPO2 (type=8, subtype=8)` 自愈巡检（`中枢 v1.4.14` / `android-bridge/`）**：补齐 `MiWearProto.encodeHealthGetSpo2()` / `decodeHealthSpo2Mode()` 与 `MiWearSppSession.getSpo2Mode()` 跨语言协议与单测；`BandBridgeService` 跟踪授权血氧窗口截止时间，每次重连握手后主动查表，非授权窗若发现固件粘滞 `mode=2` 立即自动下发 `SET_SPO2(0)` 强关红光，彻底终结粘滞耗电隐患。
+   - **Android 端重连 `GET_SPO2 (type=8, subtype=8)` 自愈巡检 + 通知防震动轰炸阀（`中枢 v1.4.14` / `android-bridge/`）**：补齐 `MiWearProto.encodeHealthGetSpo2()` / `decodeHealthSpo2Mode()` 与 `MiWearSppSession.getSpo2Mode()` 跨语言协议与单测，`BandBridgeService` 每次重连握手后主动查表并在非授权窗强关粘滞 `mode=2`；同步针对上午实机取证（87 分钟内微信连发 119 次、74% 间隔 `≤15s`）在 `BandNotificationFilter` 与 `BandNotificationListenerService` 新增 **手机亮屏自动静音（`PowerManager.isInteractive`）** 与 **同会话 30 秒防连震冷却（自动剥离未读数后缀，来电始终豁免）**，并随心跳向 NAS 上报 `notifCount` / `notifSuppressed`；NAS `mobile_bridge.py` 新增按电量变化/整点增量落盘的 `battery_history.jsonl` 及 `summarize_battery_history()`，全套单测增至 **`109 passed`**。
 
 ---
 

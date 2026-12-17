@@ -63,6 +63,7 @@ MOBILE_HOST_FILE = "mobile_host_state.json"
 MOBILE_TIMELINE_FILE = "mobile_timeline.jsonl"
 MOBILE_OUTBOX_FILE = "mobile_outbox.json"
 MOBILE_CMD_RESULTS_FILE = "mobile_cmd_results.json"
+BATTERY_HISTORY_FILE = "battery_history.jsonl"
 
 _OTA_CMD_TYPES = {"install_rpk", "install_watchface", "raw_command"}
 
@@ -867,14 +868,155 @@ def _is_phone_away_from_home(data_dir: Path, *, now_ms: int | None = None) -> bo
     return away or driving
 
 
+def _read_last_jsonl_entry(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        raw = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        for ln in reversed(raw):
+            s = ln.strip()
+            if s:
+                obj = json.loads(s)
+                if isinstance(obj, dict):
+                    return obj
+    except Exception:
+        return None
+    return None
+
+
+def _append_battery_history_if_needed(
+    data_dir: Path,
+    rec: dict[str, Any],
+    *,
+    tzinfo: Any,
+    hourly_sec: float = 3600.0,
+) -> dict[str, Any] | None:
+    """Append a lightweight telemetry row to `battery_history.jsonl` on % change, conn change, or hourly anchor.
+
+    Records paired notification forward/suppress counts so battery drain can be correlated directly
+    against wrist vibration bursts without high-frequency log bloat.
+    """
+    bat = rec.get("battery")
+    if not isinstance(bat, int) or not (0 <= bat <= 100):
+        return None
+
+    path = Path(data_dir) / BATTERY_HISTORY_FILE
+    last = _read_last_jsonl_entry(path)
+    ts = float(rec.get("ts") or time.time())
+    conn = bool(rec.get("connected", False))
+
+    reason = ""
+    if last is None:
+        reason = "initial"
+    elif last.get("battery") != bat:
+        reason = "battery_change"
+    elif bool(last.get("connected", False)) != conn:
+        reason = "conn_change"
+    elif (ts - float(last.get("ts") or 0.0)) >= float(hourly_sec):
+        reason = "hourly"
+    else:
+        return None
+
+    cur_notif = rec.get("notifCount")
+    cur_supp = rec.get("notifSuppressed")
+    notif_delta = None
+    supp_delta = None
+    if isinstance(cur_notif, int) and cur_notif >= 0:
+        prev_n = last.get("notifCount") if isinstance(last, dict) else None
+        if isinstance(prev_n, int) and prev_n >= 0:
+            notif_delta = (cur_notif - prev_n) if cur_notif >= prev_n else cur_notif
+        else:
+            notif_delta = 0
+    if isinstance(cur_supp, int) and cur_supp >= 0:
+        prev_s = last.get("notifSuppressed") if isinstance(last, dict) else None
+        if isinstance(prev_s, int) and prev_s >= 0:
+            supp_delta = (cur_supp - prev_s) if cur_supp >= prev_s else cur_supp
+        else:
+            supp_delta = 0
+
+    entry: dict[str, Any] = {
+        "ts": round(ts, 1),
+        "localTime": datetime.fromtimestamp(ts, tz=tzinfo).strftime("%Y-%m-%d %H:%M:%S"),
+        "battery": bat,
+        "connected": conn,
+        "host": rec.get("host") or "",
+        "appVersion": rec.get("appVersion") or "",
+        "reason": reason,
+    }
+    if isinstance(cur_notif, int) and cur_notif >= 0:
+        entry["notifCount"] = cur_notif
+        entry["notifDelta"] = notif_delta
+    if isinstance(cur_supp, int) and cur_supp >= 0:
+        entry["notifSuppressed"] = cur_supp
+        entry["suppressedDelta"] = supp_delta
+
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except Exception as exc:
+        logger.warning("Failed to append battery_history.jsonl: %s", exc)
+        return None
+    return entry
+
+
+def summarize_battery_history(data_dir: Path, *, lookback_hours: float = 48.0, now_ts: float | None = None) -> dict[str, Any]:
+    """Summarize post-charge drain rate (%/h) and correlated wrist notification counts from `battery_history.jsonl`."""
+    path = Path(data_dir) / BATTERY_HISTORY_FILE
+    if not path.is_file():
+        return {"points": 0, "drainRatePctPerHr": None, "notifForwarded": 0, "notifSuppressed": 0}
+    cur = float(time.time() if now_ts is None else now_ts)
+    cutoff = cur - float(lookback_hours) * 3600.0
+    pts: list[dict[str, Any]] = []
+    for ln in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+        except Exception:
+            continue
+        if isinstance(obj, dict) and float(obj.get("ts") or 0.0) >= cutoff and isinstance(obj.get("battery"), int):
+            pts.append(obj)
+    if not pts:
+        return {"points": 0, "drainRatePctPerHr": None, "notifForwarded": 0, "notifSuppressed": 0}
+
+    # Find start of the most recent discharge segment (after any charging jump > +1%)
+    seg_start = 0
+    for i in range(1, len(pts)):
+        if int(pts[i]["battery"]) > int(pts[i - 1]["battery"]) + 1:
+            seg_start = i
+    seg = pts[seg_start:]
+    hours = max(0.0, (float(seg[-1]["ts"]) - float(seg[0]["ts"])) / 3600.0)
+    drop = int(seg[0]["battery"]) - int(seg[-1]["battery"])
+    rate = round(drop / hours, 3) if hours >= 0.25 else None
+    tot_notif = sum(int(p.get("notifDelta") or 0) for p in seg[1:])
+    tot_supp = sum(int(p.get("suppressedDelta") or 0) for p in seg[1:])
+    return {
+        "points": len(pts),
+        "segmentPoints": len(seg),
+        "startBattery": int(seg[0]["battery"]),
+        "latestBattery": int(seg[-1]["battery"]),
+        "startTime": seg[0].get("localTime"),
+        "latestTime": seg[-1].get("localTime"),
+        "elapsedHours": round(hours, 2),
+        "dropPct": drop,
+        "drainRatePctPerHr": rate,
+        "notifForwarded": tot_notif,
+        "notifSuppressed": tot_supp,
+    }
+
+
 def record_mobile_heartbeat_and_poll_outbox(
     store: HealthRawStore,
     config: Config,
     payload: dict[str, Any],
+    *,
+    now_ts: float | None = None,
 ) -> dict[str, Any]:
     """Record phone BT bridge heartbeat and return pending NAS-originated band commands."""
-    now_ts = time.time()
-    rec = {
+    now_ts = float(time.time() if now_ts is None else now_ts)
+    rec: dict[str, Any] = {
         "ts": round(now_ts, 1),
         "host": str(payload.get("host") or "Android")[:48],
         "appVersion": str(payload.get("appVersion") or "")[:24],
@@ -882,7 +1024,18 @@ def record_mobile_heartbeat_and_poll_outbox(
         "battery": int(payload["battery"]) if payload.get("battery") is not None else None,
         "mac": str(payload.get("mac") or "")[:24],
     }
+    if payload.get("notifCount") is not None:
+        try:
+            rec["notifCount"] = max(0, int(payload["notifCount"]))
+        except (TypeError, ValueError):
+            pass
+    if payload.get("notifSuppressed") is not None:
+        try:
+            rec["notifSuppressed"] = max(0, int(payload["notifSuppressed"]))
+        except (TypeError, ValueError):
+            pass
     _atomic_write_json(config.data_dir / MOBILE_HOST_FILE, rec)
+    _append_battery_history_if_needed(config.data_dir, rec, tzinfo=config.tzinfo)
 
     commands: list[dict[str, Any]] = []
     if rec["connected"]:
