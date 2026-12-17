@@ -1041,7 +1041,11 @@ class HealthRawStore:
             stress_max       = COALESCE(excluded.stress_max, daily_summaries.stress_max),
             calories         = COALESCE(MAX(daily_summaries.calories, excluded.calories), excluded.calories, daily_summaries.calories),
             active_calories  = COALESCE(MAX(daily_summaries.active_calories, excluded.active_calories), excluded.active_calories, daily_summaries.active_calories),
-            standing         = COALESCE(MAX(daily_summaries.standing, excluded.standing), excluded.standing, daily_summaries.standing),
+            standing         = CASE
+                                   WHEN excluded.standing IS NULL THEN daily_summaries.standing
+                                   WHEN daily_summaries.standing IS NULL OR daily_summaries.standing > 24 THEN excluded.standing
+                                   ELSE MAX(daily_summaries.standing, excluded.standing)
+                               END,
             recovery_hours   = COALESCE(excluded.recovery_hours, daily_summaries.recovery_hours),
             vitality_current = COALESCE(excluded.vitality_current, daily_summaries.vitality_current),
             source           = excluded.source,

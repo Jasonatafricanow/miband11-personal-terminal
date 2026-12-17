@@ -767,5 +767,94 @@ def test_v6_sleep_hdr_len_17_and_v4_is_worn_biometric_reconcile() -> None:
     assert pf_v4.activity_minutes[1].is_worn == 0
 
 
+def test_mobile_timeline_dedupe_and_workout_subsumed_outing_fusion(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    from miband_sync.raw_store import SportWorkoutRow
+
+    cfg = _cfg(tmp_path)
+    store = HealthRawStore(cfg.raw_db_path)
+
+    t_exit = int(datetime.fromisoformat("2026-12-17T08:01:36+08:00").timestamp() * 1000)
+    t_enter = int(datetime.fromisoformat("2026-12-17T08:26:07+08:00").timestamp() * 1000)
+    t_meal = int(datetime.fromisoformat("2026-12-17T08:12:00+08:00").timestamp() * 1000)
+    w_start = int(datetime.fromisoformat("2026-12-17T08:01:27+08:00").timestamp() * 1000)
+    w_end = int(datetime.fromisoformat("2026-12-17T08:28:03+08:00").timestamp() * 1000)
+
+    # 1. Duplicate wifi_home_exit/enter retries must be deduplicated cleanly
+    r1 = append_mobile_timeline_events(
+        cfg,
+        [
+            {"tsMs": t_exit, "kind": "wifi_home_exit", "label": "离开家"},
+            {"tsMs": t_exit, "kind": "wifi_home_exit", "label": "离开家"},
+        ],
+    )
+    assert r1["accepted"] == 1 and r1["deduped"] == 1
+    r2 = append_mobile_timeline_events(
+        cfg,
+        [
+            {"tsMs": t_exit, "kind": "wifi_home_exit", "label": "离开家"},
+            {"tsMs": t_enter, "kind": "wifi_home_enter", "label": "回到家"},
+        ],
+    )
+    assert r2["accepted"] == 1 and r2["deduped"] == 1
+    lines = (cfg.data_dir / "mobile_timeline.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2
+
+    # 2. Native outdoor walk covers the entire 08:01..08:26 outing + breakfast meal ->
+    #    no stacked duplicate `outing` row, meal fused into `workout`, outingMin == 0.
+    store.upsert_sport_workouts(
+        [
+            SportWorkoutRow(
+                device_id=cfg.device_id,
+                start_ts_ms=w_start,
+                end_ts_ms=w_end,
+                duration_sec=1596,
+                file_subtype=0x16,
+                xiaomi_type=2,
+                exercise_type="walking",
+                title="户外健走",
+                calories=92,
+                distance_m=798,
+                steps=1535,
+                hr_avg=118,
+                hr_min=94,
+                hr_max=149,
+                pace_avg_sec_km=2000,
+                speed_max_kmh=6.1,
+                has_gps=1,
+                gpx_path=None,
+                source="mobile_spp",
+            )
+        ]
+    )
+    monkeypatch.setattr(
+        "miband_sync.mobile_bridge.fetch_health_connect_nutrition_bundle",
+        lambda _cfg, days=3: {
+            "meals": [
+                {
+                    "mealId": "101",
+                    "createdAtMs": t_meal,
+                    "slot": "早餐",
+                    "name": "杂粮煎饼",
+                    "kcal": 440,
+                }
+            ]
+        },
+    )
+    tl = build_day_activity_timeline(store, cfg, date_str="2026-12-17")
+    workouts = [s for s in tl["segments"] if s["kind"] == "workout"]
+    outings = [s for s in tl["segments"] if s["kind"] == "outing"]
+    meals = [s for s in tl["segments"] if s["kind"] == "meal"]
+    assert len(workouts) == 1
+    assert len(outings) == 0
+    assert len(meals) == 0
+    assert "户外健走" in workouts[0]["title"]
+    assert "早餐" in workouts[0]["title"] and "440 kcal" in workouts[0]["title"]
+    assert workouts[0]["kcal"] == 440
+    assert tl["summary"]["outingMin"] == 0
+
+
+
 
 

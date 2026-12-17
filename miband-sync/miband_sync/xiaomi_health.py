@@ -32,7 +32,11 @@ from .raw_store import (
     SleepStageRow,
     SportWorkoutRow,
 )
-from .xiaomi_sports import parse_workout_gps, parse_workout_summary
+from .xiaomi_sports import (
+    parse_workout_details_v9,
+    parse_workout_gps,
+    parse_workout_summary,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -196,6 +200,7 @@ class ParsedActivityFile:
     manual_samples: list[ManualSampleRow] = field(default_factory=list)
     mindfulness_sessions: list[MindfulnessSessionRow] = field(default_factory=list)
     sport_workouts: list[SportWorkoutRow] = field(default_factory=list)
+    workout_details: dict[str, Any] | None = None
     raw_len: int = 0
 
 
@@ -801,6 +806,9 @@ def parse_daily_summary(
         if fmt == "3B":
             b0, b1, b2 = data[pos], data[pos + 1], data[pos + 2]
             val = b0 | (b1 << 8) | (b2 << 16)
+            if name == "standing":
+                # Xiaomi stores daily standing as a 24-bit hourly bitmask (bits 0..23 -> 0..24 standing hours)
+                val = int(val).bit_count()
         else:
             val = struct.unpack_from(fmt, data, pos)[0]
         pos += size
@@ -1014,6 +1022,8 @@ def parse_activity_file(
     tz: ZoneInfo,
     source: str = "nas_ble",
     gpx_dir: Path | None = None,
+    raw_dir: Path | None = None,
+    workout_steps_by_sec: dict[int, int] | None = None,
 ) -> ParsedActivityFile:
     out = ParsedActivityFile(file_id=file_id, parser_name="unhandled", raw_len=len(data))
     if file_id.file_type != TYPE_ACTIVITY:
@@ -1026,12 +1036,23 @@ def parse_activity_file(
             elif file_id.detail_type == DETAIL_GPS_TRACK:
                 out.parser_name = "WorkoutGpsParser"
                 g_row, _pts = parse_workout_gps(
-                    file_id, data, device_id=device_id, gpx_dir=gpx_dir, source=source
+                    file_id,
+                    data,
+                    device_id=device_id,
+                    gpx_dir=gpx_dir,
+                    source=source,
+                    steps_by_sec=workout_steps_by_sec,
+                    raw_dir=raw_dir,
                 )
                 if g_row is not None:
                     out.sport_workouts.append(g_row)
             else:
-                out.parser_name = "WorkoutDetailsArchived"
+                details = parse_workout_details_v9(file_id, data)
+                if details is not None:
+                    out.parser_name = "WorkoutDetailsV9Parser"
+                    out.workout_details = details
+                else:
+                    out.parser_name = "WorkoutDetailsArchived"
             return out
         out.parser_name = "sports_archived"
         return out
@@ -1113,7 +1134,10 @@ def commit_parsed_files(
     c_hrv = store.upsert_hrv_samples(hrv_rows)
     c_man = store.upsert_manual_samples(manual_rows)
     c_mind = store.upsert_mindfulness_sessions(mindfulness_rows)
-    c_sport = store.upsert_sport_workouts(sport_rows)
+    # Always commit Summary rows (has_gps=0) before denoised GPS rows (has_gps=1) so denoised
+    # max speed cleanly supersedes raw cold-start multipath spikes regardless of upload order.
+    sport_rows_ordered = sorted(sport_rows, key=lambda r: (1 if r.has_gps else 0, int(r.start_ts_ms)))
+    c_sport = store.upsert_sport_workouts(sport_rows_ordered)
 
     counts = {
         "files": len(parsed_files),
@@ -1201,7 +1225,15 @@ def reparse_raw_bin_dir(
             if subtypes is not None and fid.subtype not in subtypes:
                 continue
             parsed.append(
-                parse_activity_file(fid, data, device_id=device_id, tz=tz, source=source, gpx_dir=gpx_dir)
+                parse_activity_file(
+                    fid,
+                    data,
+                    device_id=device_id,
+                    tz=tz,
+                    source=source,
+                    gpx_dir=gpx_dir,
+                    raw_dir=Path(raw_dir),
+                )
             )
         except Exception as exc:
             logger.warning("Skip reparse %s: %s", p.name, exc)

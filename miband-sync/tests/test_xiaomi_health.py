@@ -459,6 +459,27 @@ def test_upsert_sleep_sessions_upgrades_partial_stages_and_preserves_multi_sampl
     assert s2["hrvMax"] == 54
 
 
+def test_parse_daily_summary_v5_standing_24bit_hourly_bitmask():
+    ts = 1797436800  # 2026-12-17 00:00:00+08
+    flags = (TYPE_ACTIVITY << 7) | (SUBTYPE_ACTIVITY_DAILY << 2) | DETAIL_SUMMARY
+    fid_bytes = struct.pack("<IbBB", ts, 32, 5, flags)
+    # Mark slot 0 (steps) and slot 12 (standing) valid: byte0=0x80 (bit0), byte1=0x08 (bit12 -> 12-8=4 -> 0x80>>4=0x08)
+    header = bytes([0x80, 0x08, 0x00, 0x00])
+    # Slots 0..11 total bytes: 4+2+1+1+1+4+1+4+1+1+1+1 = 22 bytes, then slot 12 (standing) = 3 bytes
+    slots = bytearray()
+    slots += struct.pack("<I", 2500)  # 0 steps
+    slots += bytes(18)                # slots 1..11
+    # 0xC4076D (12,846,957 raw) = 11 standing hours set in the 24-hour bitmask
+    slots += bytes([0x6D, 0x07, 0xC4])
+    slots += bytes(40)
+    data = _wrap_crc(fid_bytes + b"\x00" + header + bytes(slots))
+    row = parse_daily_summary(ActivityFileId.from_bytes(fid_bytes), data, device_id="miband11-test", tz=TZ)
+    assert row is not None
+    assert row.steps == 2500
+    assert row.standing == 11
+
+
+
 
 
 
