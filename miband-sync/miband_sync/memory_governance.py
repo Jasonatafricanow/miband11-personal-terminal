@@ -84,6 +84,7 @@ _KIND_LABELS_ZH: dict[str, str] = {
     "sleep_nap": "午睡/补觉",
     "desk_work": "书房办公",
     "desk_break": "久坐起身活动",
+    "bed_rest": "卧床休息",
     "outing": "外出活动",
     "driving": "驾车出行",
     "walk": "步行",
