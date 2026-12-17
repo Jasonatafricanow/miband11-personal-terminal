@@ -48,6 +48,7 @@ class MiWearSppSession(
     private val txLock = Any()
     private val seqGen = AtomicInteger(0)
     private val running = AtomicBoolean(false)
+    private val rpkStatusSyncedApps = ConcurrentHashMap.newKeySet<String>()
 
     @Volatile private var appNonce: ByteArray = ByteArray(16)
     @Volatile private var keys: SessionKeys? = null
@@ -141,20 +142,27 @@ class MiWearSppSession(
     }
 
     /**
-     * Fetch one page of Today + Past activity `.bin` files.
+     * Fetch one page of Today (and optionally Past) activity `.bin` files.
      * Caller MUST upload returned files to NAS `POST /api/mobile/band/raw-bin` first, and only
      * call [ackActivityFiles] on archived files (>20 min old) AFTER NAS returns `ok: true`!
      */
-    fun fetchActivityBatch(timeoutMs: Long = 12_000L): List<Pair<ActivityFileId, ByteArray>> {
+    fun fetchActivityBatch(
+        timeoutMs: Long = 12_000L,
+        includePast: Boolean = true,
+    ): List<Pair<ActivityFileId, ByteArray>> {
         val todayFut = CompletableFuture<List<ActivityFileId>>()
         fetchTodayFuture = todayFut
         sendCommand(MiWearProto.encodeHealthFetchToday(0), encrypted = true)
         val todayIds = runCatching { todayFut.get(timeoutMs, TimeUnit.MILLISECONDS) }.getOrDefault(emptyList())
 
-        val pastFut = CompletableFuture<List<ActivityFileId>>()
-        fetchPastFuture = pastFut
-        sendCommand(MiWearProto.encodeHealthFetchPast(), encrypted = true)
-        val pastIds = runCatching { pastFut.get(timeoutMs, TimeUnit.MILLISECONDS) }.getOrDefault(emptyList())
+        val pastIds = if (includePast) {
+            val pastFut = CompletableFuture<List<ActivityFileId>>()
+            fetchPastFuture = pastFut
+            sendCommand(MiWearProto.encodeHealthFetchPast(), encrypted = true)
+            runCatching { pastFut.get(timeoutMs, TimeUnit.MILLISECONDS) }.getOrDefault(emptyList())
+        } else {
+            emptyList()
+        }
 
         val seen = LinkedHashSet<String>()
         val orderedIds = buildList {
@@ -213,9 +221,32 @@ class MiWearSppSession(
         onDiagnosticLog?.invoke("TX notif seq=$seq id=$notifId pkg=$pkg bytes=${cmdBytes.size}")
     }
 
-    fun sendRpkMessage(ref: MiWearProto.RpkAppRef, payload: ByteArray) {
-        sendCommand(MiWearProto.encodeRpkSyncStatus(ref, status = 1), encrypted = true)
+    /**
+     * Send an RPK JSON/binary payload to a Vela QuickApp.
+     *
+     * IMPORTANT: Never emit redundant `SYNC_PHONE_APP_STATUS(CONNECTED)` on replies to incoming
+     * wear messages (`syncStatusIfNeeded = false`) — Mi Band 11 Vela `@system.interconnect`
+     * re-fires `conn.onopen` on every `status=1` frame, which triggers a ~10 Hz ping-pong storm
+     * when the QuickApp queries state inside `onReady()`.
+     */
+    fun sendRpkMessage(
+        ref: MiWearProto.RpkAppRef,
+        payload: ByteArray,
+        syncStatusIfNeeded: Boolean = false,
+    ) {
+        if (syncStatusIfNeeded && rpkStatusSyncedApps.add(ref.appId)) {
+            sendCommand(MiWearProto.encodeRpkSyncStatus(ref, status = 1), encrypted = true)
+        }
         sendCommand(MiWearProto.encodeRpkMessage(ref, payload), encrypted = true)
+    }
+
+    fun syncRpkStatus(ref: MiWearProto.RpkAppRef, connected: Boolean = true) {
+        if (connected) {
+            rpkStatusSyncedApps.add(ref.appId)
+        } else {
+            rpkStatusSyncedApps.remove(ref.appId)
+        }
+        sendCommand(MiWearProto.encodeRpkSyncStatus(ref, status = if (connected) 1 else 2), encrypted = true)
     }
 
     fun launchRpk(packageId: String) {
@@ -574,13 +605,15 @@ class MiWearSppSession(
                     }
                     MiWearProto.RPK_SUBTYPE_LAUNCHED -> {
                         val ref = MiWearProto.decodeRpkLaunched(rb) ?: return
+                        rpkStatusSyncedApps.add(ref.appId)
                         sendCommand(MiWearProto.encodeRpkSyncStatus(ref, status = 1), encrypted = true)
                     }
                     MiWearProto.RPK_SUBTYPE_WEAR_MESSAGE -> {
                         val (ref, payload) = MiWearProto.decodeRpkMessage(rb)
                         if (ref != null && payload.isNotEmpty()) {
+                            rpkStatusSyncedApps.add(ref.appId)
                             val reply = onWearRpkMessage?.invoke(ref, payload)
-                            if (reply != null) sendRpkMessage(ref, reply)
+                            if (reply != null) sendRpkMessage(ref, reply, syncStatusIfNeeded = false)
                         }
                     }
                 }

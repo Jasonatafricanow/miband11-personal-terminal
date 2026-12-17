@@ -165,6 +165,9 @@ class MiWearBridgeProtocolTest {
         // Mock Mi Band 11 responder thread
         val bandDecoder = V2StreamDecoder()
         val bandReplies = mutableListOf<String>()
+        var rpkSyncStatusCount = 0
+        var fetchTodayCount = 0
+        var fetchPastCount = 0
         val bandThread = Thread {
             val buf = ByteArray(4096)
             var bandSeq = 0
@@ -196,9 +199,33 @@ class MiWearBridgeProtocolTest {
                                     val ok = MiWearProto.encodeCommand(MiWearProto.CMD_TYPE_AUTH, MiWearProto.AUTH_SUBTYPE_AUTH)
                                     bandToPhoneOut.write(MiWearV2Frame.encodeDataFrame(bandSeq++, MiWearV2Frame.CHANNEL_PROTOBUF, ok, encrypted = false))
                                     bandToPhoneOut.flush()
+                                } else if (cmd.cmdType == MiWearProto.CMD_TYPE_RPK && cmd.subtype == MiWearProto.RPK_SUBTYPE_SYNC_STATUS) {
+                                    rpkSyncStatusCount++
                                 } else if (cmd.cmdType == MiWearProto.CMD_TYPE_RPK && cmd.subtype == MiWearProto.RPK_SUBTYPE_MESSAGE) {
                                     val (_, payload) = MiWearProto.decodeRpkMessage(cmd.rpkBytes!!)
                                     bandReplies.add(payload.toString(Charsets.UTF_8))
+                                } else if (cmd.cmdType == MiWearProto.CMD_TYPE_HEALTH && cmd.subtype == MiWearProto.HEALTH_SUBTYPE_FETCH_TODAY) {
+                                    fetchTodayCount++
+                                    val resp = MiWearProto.encodeCommand(MiWearProto.CMD_TYPE_HEALTH, MiWearProto.HEALTH_SUBTYPE_FETCH_TODAY)
+                                    val encResp = MiWearV2Frame.encodeFrame(
+                                        MiWearV2Frame.PACKET_TYPE_DATA,
+                                        bandSeq++,
+                                        byteArrayOf(MiWearV2Frame.CHANNEL_PROTOBUF.toByte(), MiWearV2Frame.DATA_OPCODE_ENCRYPTED.toByte()) +
+                                            MiWearCrypto.aesCtrCrypt(sk.decryptionKey, sk.decryptionKey, resp),
+                                    )
+                                    bandToPhoneOut.write(encResp)
+                                    bandToPhoneOut.flush()
+                                } else if (cmd.cmdType == MiWearProto.CMD_TYPE_HEALTH && cmd.subtype == MiWearProto.HEALTH_SUBTYPE_FETCH_PAST) {
+                                    fetchPastCount++
+                                    val resp = MiWearProto.encodeCommand(MiWearProto.CMD_TYPE_HEALTH, MiWearProto.HEALTH_SUBTYPE_FETCH_PAST)
+                                    val encResp = MiWearV2Frame.encodeFrame(
+                                        MiWearV2Frame.PACKET_TYPE_DATA,
+                                        bandSeq++,
+                                        byteArrayOf(MiWearV2Frame.CHANNEL_PROTOBUF.toByte(), MiWearV2Frame.DATA_OPCODE_ENCRYPTED.toByte()) +
+                                            MiWearCrypto.aesCtrCrypt(sk.decryptionKey, sk.decryptionKey, resp),
+                                    )
+                                    bandToPhoneOut.write(encResp)
+                                    bandToPhoneOut.flush()
                                 }
                             }
                         }
@@ -239,9 +266,27 @@ class MiWearBridgeProtocolTest {
             bandToPhoneOut.write(encWear)
             bandToPhoneOut.flush()
             Thread.sleep(200)
+
+            // Verify includePast=false only sends FETCH_TODAY (zero FETCH_PAST overhead)
+            s.fetchActivityBatch(timeoutMs = 2_000L, includePast = false)
+            assertEquals(1, fetchTodayCount)
+            assertEquals(0, fetchPastCount)
+
+            // Verify includePast=true sends both FETCH_TODAY and FETCH_PAST
+            s.fetchActivityBatch(timeoutMs = 2_000L, includePast = true)
+            assertEquals(2, fetchTodayCount)
+            assertEquals(1, fetchPastCount)
+
+            // Proactive push to an unseen app sends SYNC_STATUS(1) at most ONCE per session
+            val unseenRef = MiWearProto.RpkAppRef("com.jason.workbench")
+            s.sendRpkMessage(unseenRef, """{"a":1}""".toByteArray(), syncStatusIfNeeded = true)
+            s.sendRpkMessage(unseenRef, """{"a":2}""".toByteArray(), syncStatusIfNeeded = true)
+            Thread.sleep(150)
         }
         bandThread.join(500)
         assertTrue(bandReplies.any { it.contains("com.jason.healthband") && it.contains("19") })
+        // 0 for wear-message reply (prevents 10 Hz Vela onopen storm) + 1 for unseen proactive PushRpk
+        assertEquals(1, rpkSyncStatusCount)
     }
 
     @Test
