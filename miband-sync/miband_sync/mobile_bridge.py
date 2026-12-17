@@ -1877,6 +1877,7 @@ def build_day_activity_timeline(
     consumed_meal_idx: set[int] = set()
 
     # 1. Sleep segments overlapping this calendar day (with HRV summary when present)
+    sleep_ranges: list[tuple[int, int]] = []
     eps = store.list_merged_sleep_episodes(device_id=config.device_id, limit_rows=40, merge_gap_min=15)
     for ep in eps:
         st = int(ep["start_ts_ms"])
@@ -1889,15 +1890,18 @@ def build_day_activity_timeline(
         hrv_avg = int(ep["hrv_avg"]) if ep.get("hrv_avg") is not None else None
         hrv_suffix = f" · HRV {hrv_avg}ms" if hrv_avg else ""
         lbl = f"主睡眠 ({hrs}h{hrv_suffix})" if kind == "sleep_main" else f"补觉小睡 ({hrs}h{hrv_suffix})"
-        _add_seg(
-            max(st, s_ms),
-            min(wk, e_ms),
+        sa_s = max(st, s_ms)
+        sb_s = min(wk, e_ms)
+        if _add_seg(
+            sa_s,
+            sb_s,
             kind,
             lbl,
             place="居家",
             source="band_sleep",
             extra={"hrvAvg": hrv_avg},
-        )
+        ) is not None:
+            sleep_ranges.append((sa_s, sb_s))
 
     # 2a. Car Bluetooth driving segments (`car_bt_connect` -> `car_bt_disconnect`)
     mob_events = _load_mobile_events_window(config.data_dir, s_ms - 12 * 3600_000, e_ms)
@@ -2006,7 +2010,10 @@ def build_day_activity_timeline(
         b_ms = min(raw_b_ms, e_ms)
         if b_ms <= a_ms + 30_000:
             return
-        cutouts = driving_ranges + workout_ranges
+        # Subtract driving, structured workouts, AND sleep intervals so a nighttime Android Doze
+        # Wi-Fi disconnect can never overlap or overwrite a sleep block as "外出活动".
+        sleep_ov_ms = sum(max(0, min(b_ms, sb) - max(a_ms, sa)) for sa, sb in sleep_ranges)
+        cutouts = driving_ranges + workout_ranges + sleep_ranges
         slices = _subtract_intervals((a_ms, b_ms), cutouts, min_len_ms=3 * 60_000) if cutouts else [(a_ms, b_ms)]
         if not slices and workout_entries:
             # Outing was fully covered by a structured workout (e.g. outdoor walk to breakfast):
@@ -2037,8 +2044,28 @@ def build_day_activity_timeline(
                 if place_txt and not best_w.get("place"):
                     best_w["place"] = place_txt
             return
+        # Guard against phantom Android-Doze Wi-Fi sleep outings: if no place/activity/meal evidence
+        # exists and the outing was heavily overlapped by sleep or had near-zero band steps with phone
+        # screen continuously off, suppress the phantom slice.
+        screen_on_ts = [int(e.get("tsMs") or 0) for e in mob_events if str(e.get("kind") or "") == "phone_screen_on"]
+        has_context_evidence = bool(places or acts)
         for idx_s, (sa, sb) in enumerate(slices):
-            _emit_outing_slice(sa, sb, places, acts, ongoing=(ongoing and idx_s == len(slices) - 1))
+            sl_ongoing = ongoing and idx_s == len(slices) - 1
+            if not has_context_evidence and not sl_ongoing:
+                st_slice = _window_stats(sa, sb)
+                sl_steps = int(st_slice.get("steps") or 0)
+                has_meal_in_slice = any(
+                    idx not in consumed_meal_idx and (sa - 5 * 60_000) <= mc["startTsMs"] <= (sb + 5 * 60_000)
+                    for idx, mc in enumerate(meal_clusters)
+                )
+                if not has_meal_in_slice:
+                    # Drop zero-step tail left over from a Doze outing mostly inside sleep
+                    if sleep_ov_ms >= 0.40 * (b_ms - a_ms) and sl_steps <= 15:
+                        continue
+                    # Drop >=20m pure-still screen-off phantom Doze disconnect (<=10 steps, no screen on)
+                    if (sb - sa) >= 20 * 60_000 and sl_steps <= 10 and not any(sa <= t <= sb for t in screen_on_ts):
+                        continue
+            _emit_outing_slice(sa, sb, places, acts, ongoing=sl_ongoing)
 
     for ev in mob_events:
         k = str(ev.get("kind") or "")

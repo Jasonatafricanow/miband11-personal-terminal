@@ -15,6 +15,7 @@ All calibrations remain strictly transparent (`source='manual_calibrated'` on `s
 
 from __future__ import annotations
 
+import json
 import math
 import statistics
 from datetime import datetime, timezone
@@ -50,6 +51,27 @@ def _compute_sleep_hr_baseline(
     return 62.0
 
 
+def _last_phone_screen_off_before(data_dir: Path, lo_ms: int, hi_ms: int) -> int | None:
+    """Return latest `phone_screen_off` timestamp inside `[lo_ms, hi_ms]` so onset never intrudes into phone use."""
+    path = Path(data_dir) / "mobile_timeline.jsonl"
+    if not path.is_file():
+        return None
+    best: int | None = None
+    try:
+        for line in path.read_text(encoding="utf-8", errors="ignore").splitlines()[-500:]:
+            if "phone_screen_off" not in line:
+                continue
+            obj = json.loads(line)
+            if str(obj.get("kind") or "") != "phone_screen_off":
+                continue
+            ts = int(obj.get("tsMs") or 0)
+            if lo_ms <= ts <= hi_ms and (best is None or ts > best):
+                best = ts
+    except Exception:
+        return None
+    return best
+
+
 def detect_calibrated_boundaries(
     store: HealthRawStore,
     device_id: str,
@@ -59,6 +81,7 @@ def detect_calibrated_boundaries(
     max_onset_extend_min: int = 90,
     max_wake_extend_min: int = 60,
     v6_highfreq: dict[str, Any] | None = None,
+    phone_screen_off_ms: int | None = None,
 ) -> dict[str, Any]:
     """Scan persisted minute telemetry (+ optional v6 1Hz motion) before/after raw bounds for missed sleep."""
     lo_ms = raw_start_ms - max_onset_extend_min * 60_000
@@ -69,15 +92,19 @@ def detect_calibrated_boundaries(
 
     core_rows = [r for r in rows if raw_start_ms <= int(r["ts_ms"]) <= raw_wake_ms]
     sleep_hr_med = _compute_sleep_hr_baseline(core_rows, rhr)
-    hr_cap = min(sleep_hr_med + 5.0, float((rhr or 60) + 9))
+    # Early-night N1/N2 sleep physiologically runs +5..+7 bpm above deep-sleep median;
+    # keep cap bounded below waking desk/settling HR while avoiding false wall-off on 73-74 bpm waves.
+    hr_cap = min(sleep_hr_med + 7.0, float((rhr or 60) + 12))
 
-    # Also check latest mindfulness/breathing end before raw_start_ms (never pull sleep inside breathing)
+    # Never pull sleep onset inside pre-sleep breathing/mindfulness or active phone screen usage
     mind_rows = store.list_mindfulness_sessions(device_id, since_ms=lo_ms - 3600_000, limit=20)
     earliest_allowed_ms = lo_ms
     for ms in mind_rows:
         end_m = int(ms.get("end_ts_ms") or 0)
         if lo_ms <= end_m <= raw_start_ms:
             earliest_allowed_ms = max(earliest_allowed_ms, end_m + 60_000)
+    if phone_screen_off_ms is not None and lo_ms <= int(phone_screen_off_ms) <= raw_start_ms:
+        earliest_allowed_ms = max(earliest_allowed_ms, int(phone_screen_off_ms) + 60_000)
 
     # Walk backward from raw_start_ms while minutes look unequivocally asleep/still
     best_start_min = raw_start_ms // 60_000
@@ -116,7 +143,7 @@ def detect_calibrated_boundaries(
             bad_streak = 0
         else:
             bad_streak += 1
-            if steps > 0 or intensity >= 3 or high_1hz_motion or (hr is not None and hr >= hr_cap + 8) or bad_streak >= 3:
+            if steps > 0 or intensity >= 3 or high_1hz_motion or (hr is not None and hr >= hr_cap + 5) or bad_streak >= 3:
                 break
         m -= 1
 
@@ -760,12 +787,16 @@ def apply_sleep_calibration(
     v6_hf = load_v6_highfreq_for_window(eff_raw_bin_dir, orig_start - 5400_000, orig_wake + 3600_000)
 
     if new_start_ts_ms is None or new_wakeup_ts_ms is None:
+        screen_off_ms = _last_phone_screen_off_before(
+            eff_raw_bin_dir.parent, orig_start - 90 * 60_000, orig_start
+        )
         det = detect_calibrated_boundaries(
             store,
             device_id,
             raw_start_ms=orig_start,
             raw_wake_ms=orig_wake,
             v6_highfreq=v6_hf,
+            phone_screen_off_ms=screen_off_ms,
         )
         eff_start = int(new_start_ts_ms) if new_start_ts_ms is not None else int(det["startTsMs"])
         eff_wake = int(new_wakeup_ts_ms) if new_wakeup_ts_ms is not None else int(det["wakeupTsMs"])
