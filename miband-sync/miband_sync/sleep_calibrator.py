@@ -18,10 +18,12 @@ from __future__ import annotations
 import math
 import statistics
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from .raw_store import HealthRawStore, SleepStageRow
+from .v6_highfreq import load_v6_highfreq_for_window
 
 STAGE_CODE_DEEP = 2
 STAGE_CODE_LIGHT = 3
@@ -56,12 +58,14 @@ def detect_calibrated_boundaries(
     raw_wake_ms: int,
     max_onset_extend_min: int = 90,
     max_wake_extend_min: int = 60,
+    v6_highfreq: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Scan persisted minute telemetry before `raw_start_ms` and after `raw_wake_ms` for missed sleep."""
+    """Scan persisted minute telemetry (+ optional v6 1Hz motion) before/after raw bounds for missed sleep."""
     lo_ms = raw_start_ms - max_onset_extend_min * 60_000
     hi_ms = raw_wake_ms + max_wake_extend_min * 60_000
     rows, rhr = store.get_activity_window(device_id, lo_ms, hi_ms)
     by_min = {int(r["ts_ms"]) // 60_000: r for r in rows}
+    mot1hz = (v6_highfreq or {}).get("motion1hzByMin") or {}
 
     core_rows = [r for r in rows if raw_start_ms <= int(r["ts_ms"]) <= raw_wake_ms]
     sleep_hr_med = _compute_sleep_hr_baseline(core_rows, rhr)
@@ -92,10 +96,13 @@ def detect_calibrated_boundaries(
         intensity = int(r.get("raw_intensity") or 0)
         hr = int(r["heart_rate"]) if r.get("heart_rate") else None
         worn = r.get("is_worn")
+        m1 = mot1hz.get(m)
+        high_1hz_motion = bool(m1 and float(m1.get("activePct") or 0.0) >= 0.25)
         is_asleep_like = (
             steps == 0
             and (worn is None or int(worn) == 1)
             and intensity <= 1
+            and not high_1hz_motion
             and (hr is None or hr <= hr_cap)
         )
         if is_asleep_like:
@@ -103,7 +110,7 @@ def detect_calibrated_boundaries(
             bad_streak = 0
         else:
             bad_streak += 1
-            if steps > 0 or intensity >= 3 or (hr is not None and hr >= hr_cap + 8) or bad_streak >= 3:
+            if steps > 0 or intensity >= 3 or high_1hz_motion or (hr is not None and hr >= hr_cap + 8) or bad_streak >= 3:
                 break
         m -= 1
 
@@ -279,6 +286,151 @@ def dehysteresis_firmware_stages(
     return _collapse_minute_labels_to_stages(device_id, start_min, labels, source=source)
 
 
+_HMM_STATES = (STAGE_CODE_AWAKE, STAGE_CODE_LIGHT, STAGE_CODE_DEEP, STAGE_CODE_REM)
+
+# Physiologically grounded 1-minute state transition probabilities:
+# Row/Col order: [AWAKE, LIGHT, DEEP, REM]
+# Enforces sleep inertia (diagonal 0.82..0.94) and strongly suppresses impossible direct jumps
+# (AWAKE -> REM, DEEP -> REM, REM -> DEEP) so transitions naturally flow through LIGHT (N1/N2).
+_HMM_TRANS_PROB: tuple[tuple[float, float, float, float], ...] = (
+    (0.820, 0.175, 0.004, 0.001),  # from AWAKE
+    (0.018, 0.910, 0.036, 0.036),  # from LIGHT
+    (0.004, 0.055, 0.940, 0.001),  # from DEEP
+    (0.012, 0.052, 0.001, 0.935),  # from REM
+)
+_HMM_LOG_TRANS: tuple[tuple[float, float, float, float], ...] = tuple(
+    tuple(math.log(p) for p in row) for row in _HMM_TRANS_PROB
+)
+
+
+def viterbi_decode_sleep_stages(
+    emissions: list[tuple[float, float, float, float]],
+    *,
+    elapsed_mins: list[int] | None = None,
+) -> list[int]:
+    """Global HMM + Viterbi decoder with Borbély Process-S & ultradian (~95m) cycle priors.
+
+    Each element of `emissions` is a 4-tuple of log-likelihoods for `(AWAKE, LIGHT, DEEP, REM)`.
+    Returns per-minute `STAGE_CODE_*` list (`DEEP=2, LIGHT=3, REM=4, AWAKE=5`).
+    """
+    n = len(emissions)
+    if n == 0:
+        return []
+
+    def _time_prior(t_min: int) -> tuple[float, float, float, float]:
+        # First 10 min: sleep onset latency favors LIGHT/AWAKE, suppresses DEEP/REM
+        if t_min < 10:
+            return (0.25, 0.60, -1.20, -2.60)
+        # Process S (homeostatic slow-wave sleep decay across night)
+        deep_p = 0.55 * math.exp(-float(t_min) / 160.0) - 0.15
+        # Ultradian REM suppression during first ~45m, growing smoothly across later ~95m cycles
+        if t_min < 45:
+            rem_p = -2.20
+        elif t_min < 55:
+            rem_p = -1.00
+        else:
+            growth = 0.25 * min(1.0, float(t_min - 50) / 120.0)
+            wave = 0.12 * math.sin(2.0 * math.pi * float(t_min - 70) / 95.0)
+            rem_p = growth + wave
+        return (0.0, 0.10, deep_p, rem_p)
+
+    # Initial state prior: sleep starts in LIGHT or brief AWAKE, not DEEP/REM
+    init_log = (math.log(0.15), math.log(0.83), math.log(0.015), math.log(0.005))
+    t0 = elapsed_mins[0] if elapsed_mins else 0
+    tp0 = _time_prior(t0)
+    dp = [init_log[s] + emissions[0][s] + tp0[s] for s in range(4)]
+    backptr: list[list[int]] = []
+
+    for i in range(1, n):
+        ti = elapsed_mins[i] if elapsed_mins else i
+        tpi = _time_prior(ti)
+        em = emissions[i]
+        new_dp = [0.0, 0.0, 0.0, 0.0]
+        bp_row = [0, 0, 0, 0]
+        for cur in range(4):
+            best_prev = 0
+            best_val = dp[0] + _HMM_LOG_TRANS[0][cur]
+            for prev in range(1, 4):
+                cand = dp[prev] + _HMM_LOG_TRANS[prev][cur]
+                if cand > best_val:
+                    best_val = cand
+                    best_prev = prev
+            new_dp[cur] = best_val + em[cur] + tpi[cur]
+            bp_row[cur] = best_prev
+        dp = new_dp
+        backptr.append(bp_row)
+
+    best_last = max(range(4), key=lambda s: dp[s])
+    path = [0] * n
+    path[-1] = best_last
+    for i in range(n - 2, -1, -1):
+        path[i] = backptr[i][path[i + 1]]
+
+    return [_HMM_STATES[s] for s in path]
+
+
+def compute_cohen_kappa(
+    pred: list[int],
+    truth: list[int],
+    *,
+    labels: tuple[int, ...] = (STAGE_CODE_AWAKE, STAGE_CODE_LIGHT, STAGE_CODE_DEEP, STAGE_CODE_REM),
+) -> dict[str, Any]:
+    """Compute epoch accuracy, Cohen's kappa, per-class F1 & confusion matrix for sleep staging validation."""
+    n = min(len(pred), len(truth))
+    if n == 0:
+        return {"n": 0, "accuracy": 0.0, "kappa": 0.0, "macroF1": 0.0, "perClass": {}, "confusion": {}}
+    idx_map = {lab: i for i, lab in enumerate(labels)}
+    k = len(labels)
+    mat = [[0] * k for _ in range(k)]
+    valid = 0
+    for p, t in zip(pred[:n], truth[:n]):
+        if p in idx_map and t in idx_map:
+            mat[idx_map[t]][idx_map[p]] += 1
+            valid += 1
+    if valid == 0:
+        return {"n": 0, "accuracy": 0.0, "kappa": 0.0, "macroF1": 0.0, "perClass": {}, "confusion": {}}
+
+    correct = sum(mat[i][i] for i in range(k))
+    po = correct / float(valid)
+    row_sums = [sum(mat[i]) for i in range(k)]
+    col_sums = [sum(mat[i][j] for i in range(k)) for j in range(k)]
+    pe = sum(row_sums[i] * col_sums[i] for i in range(k)) / float(valid * valid)
+    kappa = ((po - pe) / (1.0 - pe)) if (1.0 - pe) > 1e-9 else 0.0
+
+    per_class: dict[str, dict[str, float]] = {}
+    f1_vals: list[float] = []
+    for i, lab in enumerate(labels):
+        name = STAGE_NAMES.get(lab, str(lab))
+        tp = mat[i][i]
+        prec = (tp / float(col_sums[i])) if col_sums[i] > 0 else 0.0
+        rec = (tp / float(row_sums[i])) if row_sums[i] > 0 else 0.0
+        f1 = (2.0 * prec * rec / (prec + rec)) if (prec + rec) > 0 else 0.0
+        per_class[name] = {
+            "support": float(row_sums[i]),
+            "predicted": float(col_sums[i]),
+            "precision": round(prec, 3),
+            "recall": round(rec, 3),
+            "f1": round(f1, 3),
+        }
+        if row_sums[i] > 0:
+            f1_vals.append(f1)
+
+    confusion = {
+        STAGE_NAMES.get(labels[i], str(labels[i])): {
+            STAGE_NAMES.get(labels[j], str(labels[j])): mat[i][j] for j in range(k)
+        }
+        for i in range(k)
+    }
+    return {
+        "n": valid,
+        "accuracy": round(po, 4),
+        "kappa": round(kappa, 4),
+        "macroF1": round(sum(f1_vals) / len(f1_vals), 4) if f1_vals else 0.0,
+        "perClass": per_class,
+        "confusion": confusion,
+    }
+
+
 def reconstruct_physiological_stages(
     device_id: str,
     *,
@@ -288,44 +440,59 @@ def reconstruct_physiological_stages(
     hrv_rows: list[dict[str, Any]],
     rhr: int | None = None,
     source: str = "algo_calibrated",
+    v6_highfreq: dict[str, Any] | None = None,
 ) -> tuple[list[SleepStageRow], dict[str, int]]:
-    """Infer 4-stage sleep architecture (`DEEP / LIGHT / REM / AWAKE`) from minute HR/motion + 10-min HRV.
+    """Infer 4-stage sleep architecture (`DEEP / LIGHT / REM / AWAKE`) via HMM + Viterbi decoding.
 
-    Used when Mi Band 11 firmware omitted `TYPE17` staging (e.g. truncated onset pushed firmware
-    duration below 180 min). Classifies 5-minute rolling windows using physiological markers:
-    - **AWAKE**: walking (`steps > 0`), sustained movement (`int >= 2`), or HR spike + movement.
-    - **DEEP (SWS)**: motionless (`steps=0, int=0`), depressed stable HR (`<= p35` & low SD),
-      and elevated parasympathetic tone (low stress <= 22 or high HRV >= median).
-    - **REM**: after first 50 min of sleep, muscle atonia (`steps=0, int=0, high raw_kind=7`)
-      paired with elevated/variable HR (`>= p60` or `SD >= 3.0`) and lower HRV.
-    - **LIGHT**: intermediate restful sleep and cycle transitions.
+    Fuses Mi Band 11 v6 beat-to-beat IBI spectral/RSA features (`hfNorm`, `lfHfRatio`,
+    `respRegularity`, `ibiHrSd`, `rmssdMs`) + 1 Hz 2-bit wrist motion (`motionPct`) when archived
+    `00_08_01_v6.bin` blocks cover the sleep window, gracefully falling back to minute-level
+    HR/motion/`raw_kind`/`stress` + 10-min `hrv_samples` otherwise.
     """
     start_min = start_ts_ms // 60_000
     end_min = wakeup_ts_ms // 60_000
     total_mins = max(1, end_min - start_min)
     by_min = {int(r["ts_ms"]) // 60_000: r for r in activity_rows}
+    ibi_by_min: dict[int, dict[str, float]] = (v6_highfreq or {}).get("ibiByMin") or {}
+    mot1hz_by_min: dict[int, dict[str, float]] = (v6_highfreq or {}).get("motion1hzByMin") or {}
+
     hrv_pts = [(int(h["ts_ms"]) // 60_000, int(h["hrv_ms"])) for h in hrv_rows if h.get("hrv_ms")]
     hrv_med = float(statistics.median([v for _, v in hrv_pts])) if hrv_pts else 45.0
 
-    valid_hrs = sorted(
-        int(r["heart_rate"])
-        for r in activity_rows
-        if start_min <= (int(r["ts_ms"]) // 60_000) < end_min
-        and r.get("heart_rate")
-        and 35 <= int(r["heart_rate"]) <= 130
-    )
-    if valid_hrs:
-        p35 = float(valid_hrs[int(len(valid_hrs) * 0.35)])
-        p60 = float(valid_hrs[int(len(valid_hrs) * 0.60)])
+    # Personal nightly distributions for scale-invariant z-scoring
+    valid_hrs: list[float] = []
+    for off in range(total_mins):
+        m = start_min + off
+        ib = ibi_by_min.get(m)
+        if ib and 35.0 <= float(ib.get("ibiHr") or 0.0) <= 130.0:
+            valid_hrs.append(float(ib["ibiHr"]))
+        else:
+            r = by_min.get(m)
+            if r and r.get("heart_rate") and 35 <= int(r["heart_rate"]) <= 130:
+                valid_hrs.append(float(r["heart_rate"]))
+    valid_hrs.sort()
+    if len(valid_hrs) >= 6:
         hr_med = float(statistics.median(valid_hrs))
+        q25 = valid_hrs[int(len(valid_hrs) * 0.25)]
+        q75 = valid_hrs[int(len(valid_hrs) * 0.75)]
+        hr_scale = max(3.0, (q75 - q25) / 1.35)
+    elif valid_hrs:
+        hr_med = float(statistics.median(valid_hrs))
+        hr_scale = 4.0
     else:
         hr_med = float((rhr or 58) + 4)
-        p35 = hr_med - 3.0
-        p60 = hr_med + 2.0
+        hr_scale = 4.0
+
+    # Nightly baselines for beat-to-beat IBI spectral features when present
+    in_ibi = [ibi_by_min[start_min + off] for off in range(total_mins) if (start_min + off) in ibi_by_min]
+    hf_med = float(statistics.median(x["hfNorm"] for x in in_ibi)) if in_ibi else 0.50
+    lfhf_med = float(statistics.median(x["lfHfRatio"] for x in in_ibi)) if in_ibi else 1.00
+    ihr_sd_med = float(statistics.median(x["ibiHrSd"] for x in in_ibi)) if in_ibi else 3.20
+    ibi_rmssd_med = float(statistics.median(x["rmssdMs"] for x in in_ibi)) if in_ibi else hrv_med
 
     def _nearest_hrv(minute_idx: int) -> int | None:
         best_val = None
-        best_dist = 15  # within +/-15 min
+        best_dist = 15
         for hm, hv in hrv_pts:
             d = abs(hm - minute_idx)
             if d <= best_dist:
@@ -333,65 +500,166 @@ def reconstruct_physiological_stages(
                 best_val = hv
         return best_val
 
-    labels = [STAGE_CODE_LIGHT] * total_mins
-    win = 5
-    for off in range(0, total_mins, win):
-        w_end = min(total_mins, off + win)
-        w_mins = [start_min + k for k in range(off, w_end)]
-        sub = [by_min[m] for m in w_mins if m in by_min]
-        if not sub:
-            continue
-        steps = sum(int(r.get("steps") or 0) for r in sub)
-        max_int = max(int(r.get("raw_intensity") or 0) for r in sub)
-        nz_int = sum(1 for r in sub if int(r.get("raw_intensity") or 0) > 0)
-        k7_ratio = sum(1 for r in sub if r.get("raw_kind") == 7) / float(len(sub))
-        hrs = [int(r["heart_rate"]) for r in sub if r.get("heart_rate")]
-        avg_hr = (sum(hrs) / len(hrs)) if hrs else hr_med
-        hr_sd = (
-            math.sqrt(sum((x - avg_hr) ** 2 for x in hrs) / len(hrs))
-            if len(hrs) >= 2
-            else 0.0
-        )
-        stresses = [int(r["stress"]) for r in sub if r.get("stress") and int(r["stress"]) > 0]
-        avg_stress = (sum(stresses) / len(stresses)) if stresses else None
-        mid_min = start_min + (off + w_end) // 2
-        near_hrv = _nearest_hrv(mid_min)
+    def _local_hr_sd(minute_idx: int) -> float:
+        vals = []
+        for dm in range(-2, 3):
+            rr = by_min.get(minute_idx + dm)
+            if rr and rr.get("heart_rate") and 35 <= int(rr["heart_rate"]) <= 140:
+                vals.append(float(rr["heart_rate"]))
+        if len(vals) < 2:
+            return 0.0
+        mu = sum(vals) / float(len(vals))
+        return math.sqrt(sum((v - mu) ** 2 for v in vals) / float(len(vals)))
 
-        elapsed_min = off
-        # 1. Genuine AWAKE check
-        if steps > 0 or max_int >= 2 or (nz_int >= 2 and avg_hr >= hr_med + 9.0):
-            stage = STAGE_CODE_AWAKE
-        # 2. First 10 min sleep onset latency -> LIGHT
-        elif elapsed_min < 10:
-            stage = STAGE_CODE_LIGHT
-        # 3. DEEP (SWS): motionless, low stable HR, parasympathetic dominance
-        elif (
-            max_int == 0
-            and avg_hr <= p35 + 0.5
-            and hr_sd <= 4.5
-            and (
-                k7_ratio >= 0.4
-                or (near_hrv is not None and near_hrv >= hrv_med)
-                or (avg_stress is not None and avg_stress <= 22.0)
-            )
-        ):
-            stage = STAGE_CODE_DEEP
-        # 4. REM: post-50m muscle atonia (motionless, high k7) + elevated/variable HR + lower HRV
-        elif (
-            elapsed_min >= 50
-            and max_int == 0
-            and k7_ratio >= 0.6
-            and (avg_hr >= p60 + 1.0 or (avg_hr >= hr_med + 1.5 and hr_sd >= 3.0))
-            and (near_hrv is None or near_hrv <= hrv_med + 5.0)
-        ):
-            stage = STAGE_CODE_REM
+    emissions: list[tuple[float, float, float, float]] = []
+    elapsed_list = list(range(total_mins))
+
+    for off in range(total_mins):
+        m = start_min + off
+        r = by_min.get(m) or {}
+        ib = ibi_by_min.get(m)
+        m1 = mot1hz_by_min.get(m)
+
+        # Log-likelihood accumulators: [AWAKE, LIGHT, DEEP, REM]
+        # LIGHT (N1/N2) is the physiological ~50-60% sleep baseline; DEEP & REM require positive
+        # cardiac/autonomic/respiratory evidence to pull the Viterbi path out of LIGHT.
+        e_awake = -0.50
+        e_light = 0.65
+        e_deep = 0.0
+        e_rem = 0.0
+
+        steps = int(r.get("steps") or 0)
+        inten = int(r.get("raw_intensity") or 0)
+        kind = r.get("raw_kind")
+        stress = int(r["stress"]) if (r.get("stress") and int(r["stress"]) > 0) else None
+
+        # 1. Motion evidence (prefer 60x higher-res 1Hz v6 motion when available)
+        # Stillness separates SLEEP (LIGHT/DEEP/REM) from AWAKE rather than favoring DEEP/REM over LIGHT.
+        if m1 is not None:
+            mot_pct = float(m1.get("motionPct") or 0.0)
+            act_pct = float(m1.get("activePct") or 0.0)
+            if steps > 0 or inten >= 2 or act_pct >= 0.22 or mot_pct >= 0.30:
+                e_awake += 3.40
+                e_deep -= 2.80
+                e_rem -= 2.80
+                e_light -= 0.70
+            elif mot_pct <= 0.03 and steps == 0 and inten == 0:
+                e_awake -= 1.80
+                e_light += 0.25
+                e_deep += 0.30
+                e_rem += 0.25
+            else:
+                e_awake -= 0.30
+                e_light += 0.60
+                e_deep -= 0.85
+                e_rem -= 0.75
         else:
-            stage = STAGE_CODE_LIGHT
+            if steps > 0 or inten >= 2:
+                e_awake += 3.40
+                e_deep -= 2.80
+                e_rem -= 2.80
+                e_light -= 0.70
+            elif inten == 1:
+                e_awake -= 0.20
+                e_light += 0.55
+                e_deep -= 0.90
+                e_rem -= 0.85
+            else:
+                e_awake -= 1.60
+                e_light += 0.20
+                e_deep += 0.20
+                e_rem += 0.15
 
-        for k in range(off, w_end):
-            labels[k] = stage
+        if kind == 7:
+            e_light += 0.15
+            e_deep += 0.15
+            e_rem += 0.15
+            e_awake -= 0.35
 
-    labels = _smooth_stage_labels(labels, min_run_min=5)
+        # 2. Cardiac / Autonomic evidence (prefer v6 beat-to-beat IBI spectral + RSA)
+        if ib is not None:
+            hr = float(ib["ibiHr"])
+            hr_z = (hr - hr_med) / hr_scale
+            hf_n = float(ib["hfNorm"])
+            lf_hf = float(ib["lfHfRatio"])
+            resp_reg = float(ib["respRegularity"])
+            ihr_sd = float(ib["ibiHrSd"])
+            rmssd_b = float(ib["rmssdMs"])
+
+            # Heart rate level relative to night baseline
+            if hr_z <= -0.45:
+                e_deep += 0.95
+                e_rem -= 0.65
+            elif hr_z >= 0.45:
+                e_rem += 0.95
+                e_deep -= 0.85
+            else:
+                e_light += 0.40
+            if hr_z >= 2.20:
+                e_awake += 1.20
+
+            # Frequency-domain vagal vs sympathetic balance (LF/HF & HF_norm)
+            if hf_n >= max(0.55, hf_med + 0.06):
+                e_deep += 0.75
+                e_rem -= 0.45
+            elif hf_n <= min(0.40, hf_med - 0.06) or lf_hf >= max(1.50, lfhf_med + 0.40):
+                e_rem += 0.75
+                e_deep -= 0.65
+
+            # RSA-derived respiratory spectral regularity (regular in N3 Deep, irregular in REM)
+            if resp_reg >= 0.48:
+                e_deep += 0.55
+                e_rem -= 0.35
+            elif resp_reg <= 0.30:
+                e_rem += 0.45
+                e_deep -= 0.35
+
+            # Beat-to-beat IHR stability & RMSSD
+            if ihr_sd <= ihr_sd_med * 0.82:
+                e_deep += 0.40
+            elif ihr_sd >= ihr_sd_med * 1.18:
+                e_rem += 0.45
+                e_deep -= 0.35
+
+            if rmssd_b >= ibi_rmssd_med * 1.10:
+                e_deep += 0.30
+            elif rmssd_b <= ibi_rmssd_med * 0.82:
+                e_rem += 0.30
+        else:
+            # Graceful fallback: minute HR + local 5-min HR SD + 10-min HRV + stress
+            hr_val = float(r["heart_rate"]) if (r.get("heart_rate") and 35 <= int(r["heart_rate"]) <= 140) else None
+            loc_sd = _local_hr_sd(m)
+            if hr_val is not None:
+                hr_z = (hr_val - hr_med) / hr_scale
+                if hr_z <= -0.45 and loc_sd <= 3.8:
+                    e_deep += 1.25
+                    e_rem -= 0.75
+                elif hr_z >= 0.45 or (hr_z >= 0.15 and loc_sd >= 2.8):
+                    e_rem += 1.25
+                    e_deep -= 0.90
+                else:
+                    e_light += 0.50
+                if hr_z >= 2.20:
+                    e_awake += 1.20
+
+            near_hrv = _nearest_hrv(m)
+            if near_hrv is not None:
+                if near_hrv >= hrv_med * 1.05:
+                    e_deep += 0.45
+                    e_rem -= 0.30
+                elif near_hrv <= hrv_med * 0.80:
+                    e_rem += 0.45
+                    e_deep -= 0.35
+
+        if stress is not None:
+            if stress <= 18:
+                e_deep += 0.25
+            elif stress >= 35:
+                e_deep -= 0.25
+
+        emissions.append((e_awake, e_light, e_deep, e_rem))
+
+    labels = viterbi_decode_sleep_stages(emissions, elapsed_mins=elapsed_list)
     return _collapse_minute_labels_to_stages(device_id, start_min, labels, source=source)
 
 
@@ -422,6 +690,7 @@ def apply_sleep_calibration(
     new_start_ts_ms: int | None = None,
     new_wakeup_ts_ms: int | None = None,
     mode: str = "auto",
+    raw_bin_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Calibrate an existing sleep session's boundaries and/or stages using persisted raw telemetry.
 
@@ -454,8 +723,17 @@ def apply_sleep_calibration(
             ).fetchall()
         ]
 
+    eff_raw_bin_dir = Path(raw_bin_dir) if raw_bin_dir else (store.db_path.parent / "raw_bin")
+    v6_hf = load_v6_highfreq_for_window(eff_raw_bin_dir, orig_start - 5400_000, orig_wake + 3600_000)
+
     if new_start_ts_ms is None or new_wakeup_ts_ms is None:
-        det = detect_calibrated_boundaries(store, device_id, raw_start_ms=orig_start, raw_wake_ms=orig_wake)
+        det = detect_calibrated_boundaries(
+            store,
+            device_id,
+            raw_start_ms=orig_start,
+            raw_wake_ms=orig_wake,
+            v6_highfreq=v6_hf,
+        )
         eff_start = int(new_start_ts_ms) if new_start_ts_ms is not None else int(det["startTsMs"])
         eff_wake = int(new_wakeup_ts_ms) if new_wakeup_ts_ms is not None else int(det["wakeupTsMs"])
     else:
@@ -524,9 +802,15 @@ def apply_sleep_calibration(
             activity_rows=act_rows,
             hrv_rows=in_sleep_hrv,
             rhr=rhr,
+            v6_highfreq=v6_hf,
         )
         deep_min, light_min, rem_min, awake_min = totals["deep"], totals["light"], totals["rem"], totals["awake"]
         net_sleep_min = max(1, deep_min + light_min + rem_min)
+
+    eff_start_min = eff_start // 60_000
+    eff_end_min = eff_wake // 60_000
+    ibi_cov = sum(1 for m in (v6_hf.get("ibiByMin") or {}) if eff_start_min <= m < eff_end_min)
+    mot_cov = sum(1 for m in (v6_hf.get("motion1hzByMin") or {}) if eff_start_min <= m < eff_end_min)
 
     wake_date = datetime.fromtimestamp(eff_wake / 1000.0, tz=timezone.utc).astimezone(tz).strftime("%Y-%m-%d")
     preserved_record_id = str(orig.get("client_record_id") or f"miband11:sleep:{orig_start}")
@@ -549,6 +833,12 @@ def apply_sleep_calibration(
     return {
         "ok": True,
         "mode": eff_mode,
+        "decoder": "hmm_viterbi_v2" if eff_mode == "reconstruct" else eff_mode,
+        "telemetryFusion": {
+            "v6IbiMinutes": ibi_cov,
+            "v6Motion1hzMinutes": mot_cov,
+            "v6FilesScanned": int(v6_hf.get("filesScanned") or 0),
+        },
         "recordId": updated.get("client_record_id") or preserved_record_id,
         "before": {
             "startTsMs": orig_start,

@@ -17,9 +17,11 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
+import statistics
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -94,6 +96,211 @@ def _ewma(values: list[float], alpha: float = 0.22) -> float | None:
     for v in clean[1:]:
         acc = alpha * v + (1.0 - alpha) * acc
     return acc
+
+
+def compute_hrv_autonomic_metrics(
+    history: list[dict[str, Any]],
+    target_day: str,
+) -> dict[str, Any]:
+    """Plews & Buchheit sports-science HRV modeling: LnRMSSD, 7-day rolling mean/CV, and SWC (±0.5 SD)."""
+    prior_ln = [
+        math.log(float(h["sleepHrvMs"]))
+        for h in history
+        if h["date"] < target_day and h.get("sleepHrvMs") is not None and float(h["sleepHrvMs"]) > 0
+    ]
+    upto_ln = [
+        math.log(float(h["sleepHrvMs"]))
+        for h in history
+        if h["date"] <= target_day and h.get("sleepHrvMs") is not None and float(h["sleepHrvMs"]) > 0
+    ]
+    cur_entry = next((h for h in reversed(history) if h["date"] == target_day), None)
+    cur_hrv = float(cur_entry["sleepHrvMs"]) if (cur_entry and cur_entry.get("sleepHrvMs")) else None
+    cur_ln = math.log(cur_hrv) if (cur_hrv is not None and cur_hrv > 0) else None
+
+    last7 = upto_ln[-7:]
+    avg_7d = (sum(last7) / float(len(last7))) if last7 else None
+    sd_7d = (
+        math.sqrt(sum((x - avg_7d) ** 2 for x in last7) / float(len(last7)))
+        if (avg_7d is not None and len(last7) >= 2)
+        else None
+    )
+    cv_7d_pct = (
+        round(100.0 * sd_7d / avg_7d, 2)
+        if (avg_7d is not None and sd_7d is not None and avg_7d > 1e-6)
+        else None
+    )
+
+    base_ln = (sum(prior_ln) / float(len(prior_ln))) if prior_ln else None
+    raw_sd = (
+        math.sqrt(sum((x - base_ln) ** 2 for x in prior_ln) / float(len(prior_ln)))
+        if (base_ln is not None and len(prior_ln) >= 2)
+        else None
+    )
+    # Apply a physiological SD floor (0.08 ln units) during cold start to prevent tiny-sample false alarms
+    eff_sd = max(0.08, raw_sd) if raw_sd is not None else (0.12 if base_ln is not None else None)
+    swc_half = (0.5 * eff_sd) if eff_sd is not None else None
+    swc_low = (base_ln - swc_half) if (base_ln is not None and swc_half is not None) else None
+    swc_high = (base_ln + swc_half) if (base_ln is not None and swc_half is not None) else None
+    z_score = (
+        round((cur_ln - base_ln) / eff_sd, 2)
+        if (cur_ln is not None and base_ln is not None and eff_sd and eff_sd > 1e-6)
+        else None
+    )
+
+    status = "insufficient_data"
+    if len(upto_ln) >= 2 and swc_low is not None and swc_high is not None:
+        if len(last7) >= 4 and avg_7d is not None and avg_7d < swc_low and cv_7d_pct is not None and cv_7d_pct < 2.2:
+            status = "sympathetic_saturation_risk"
+        elif (cur_ln is not None and cur_ln < swc_low) or (avg_7d is not None and avg_7d < swc_low):
+            status = "suppressed"
+        elif avg_7d is not None and avg_7d > swc_high:
+            status = "positive_adaptation"
+        else:
+            status = "normal"
+
+    return {
+        "currentLnRmssd": round(cur_ln, 3) if cur_ln is not None else None,
+        "rolling7dLnRmssd": round(avg_7d, 3) if avg_7d is not None else None,
+        "rolling7dCvPct": cv_7d_pct,
+        "rolling7dSamples": len(last7),
+        "baselineLnRmssd": round(base_ln, 3) if base_ln is not None else None,
+        "baselineSd": round(eff_sd, 3) if eff_sd is not None else None,
+        "swcLow": round(swc_low, 3) if swc_low is not None else None,
+        "swcHigh": round(swc_high, 3) if swc_high is not None else None,
+        "zScore": z_score,
+        "autonomicStatus": status,
+    }
+
+
+def _circular_mean_sd_minutes(mins_of_day: list[float]) -> tuple[str | None, float | None]:
+    """Compute circular mean HH:MM and circular standard deviation (minutes) across midnight-wrapping times."""
+    if not mins_of_day:
+        return (None, None)
+    two_pi = 2.0 * math.pi
+    sin_s = sum(math.sin(two_pi * m / 1440.0) for m in mins_of_day) / float(len(mins_of_day))
+    cos_s = sum(math.cos(two_pi * m / 1440.0) for m in mins_of_day) / float(len(mins_of_day))
+    r = min(1.0, max(1e-9, math.hypot(sin_s, cos_s)))
+    ang = math.atan2(sin_s, cos_s)
+    if ang < 0:
+        ang += two_pi
+    mean_min = int(round(ang * 1440.0 / two_pi)) % 1440
+    mean_hhmm = f"{mean_min // 60:02d}:{mean_min % 60:02d}"
+    if len(mins_of_day) < 2:
+        return (mean_hhmm, 0.0)
+    # Circular SD in radians = sqrt(-2 * ln(R)) -> convert to minutes
+    circ_sd_rad = math.sqrt(max(0.0, -2.0 * math.log(r)))
+    circ_sd_min = round(circ_sd_rad * 1440.0 / two_pi, 1)
+    return (mean_hhmm, circ_sd_min)
+
+
+def compute_sleep_regularity_index(
+    store: HealthRawStore,
+    config: Config,
+    *,
+    as_of_date: str | None = None,
+    window_days: int = 14,
+) -> dict[str, Any]:
+    """Compute Phillips et al. (2017) / Windred et al. (2024) Sleep Regularity Index (SRI, 0..100).
+
+    SRI = -100 + (200 / (M * (N - 1))) * sum_{j,i} I(s_{i,j} == s_{i+1,j}),
+    measuring probability of being in the identical sleep/wake state 24h apart across all 1,440 min/day.
+    """
+    tz = config.tzinfo
+    anchor_str = as_of_date or datetime.now(tz).strftime("%Y-%m-%d")
+    try:
+        anchor_date = datetime.strptime(anchor_str, "%Y-%m-%d").date()
+    except ValueError:
+        anchor_date = datetime.now(tz).date()
+        anchor_str = anchor_date.strftime("%Y-%m-%d")
+
+    win_n = max(3, min(30, int(window_days)))
+    start_date = anchor_date - timedelta(days=win_n - 1)
+    day_list = [(start_date + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(win_n)]
+    day_index = {d: i for i, d in enumerate(day_list)}
+
+    win_start_ms = int(datetime(start_date.year, start_date.month, start_date.day, tzinfo=tz).timestamp() * 1000)
+    win_end_ms = int(
+        (datetime(anchor_date.year, anchor_date.month, anchor_date.day, tzinfo=tz) + timedelta(days=1)).timestamp() * 1000
+    )
+
+    episodes = store.list_merged_sleep_episodes(device_id=config.device_id, limit_rows=120, merge_gap_min=15)
+    days_with_sleep: set[str] = set()
+    asleep_mins: set[int] = set()
+    obs_lo_min: int | None = None
+    obs_hi_min: int | None = None
+    main_midpoints: list[float] = []
+    main_bedtimes: list[float] = []
+    main_waketimes: list[float] = []
+
+    for ep in episodes:
+        st_ms = int(ep["start_ts_ms"])
+        wk_ms = int(ep["wakeup_ts_ms"])
+        if wk_ms <= win_start_ms or st_ms >= win_end_ms:
+            continue
+        cl_st = max(st_ms, win_start_ms)
+        cl_wk = min(wk_ms, win_end_ms)
+        m_start = cl_st // 60_000
+        m_end = cl_wk // 60_000
+        if m_end <= m_start:
+            continue
+        obs_lo_min = m_start if obs_lo_min is None else min(obs_lo_min, m_start)
+        obs_hi_min = m_end if obs_hi_min is None else max(obs_hi_min, m_end)
+        for m_cur in range(m_start, m_end):
+            asleep_mins.add(m_cur)
+        wk_day = datetime.fromtimestamp(cl_wk / 1000.0, tz=timezone.utc).astimezone(tz).strftime("%Y-%m-%d")
+        if wk_day in day_index:
+            days_with_sleep.add(wk_day)
+
+        # Track main-sleep (>=150m) onset/midpoint/wakeup for circadian drift / social jetlag
+        dur_min = int(ep.get("total_min") or ((wk_ms - st_ms) // 60_000))
+        if dur_min >= 150 and st_ms >= win_start_ms - 12 * 3600_000 and wk_ms <= win_end_ms:
+            st_loc = datetime.fromtimestamp(st_ms / 1000.0, tz=timezone.utc).astimezone(tz)
+            wk_loc = datetime.fromtimestamp(wk_ms / 1000.0, tz=timezone.utc).astimezone(tz)
+            mid_loc = datetime.fromtimestamp(((st_ms + wk_ms) / 2.0) / 1000.0, tz=timezone.utc).astimezone(tz)
+            main_bedtimes.append(float(st_loc.hour * 60 + st_loc.minute))
+            main_waketimes.append(float(wk_loc.hour * 60 + wk_loc.minute))
+            main_midpoints.append(float(mid_loc.hour * 60 + mid_loc.minute))
+
+    # Exact Phillips (2017) contiguous 24h-pair comparison over observed span [obs_lo_min .. obs_hi_min],
+    # avoiding artificial midnight/first-day/today-cutoff edge distortion.
+    pair_matches = 0
+    pair_total = 0
+    day_pairs = 0
+    if obs_lo_min is not None and obs_hi_min is not None and (obs_hi_min - obs_lo_min) > 1440:
+        for m_cur in range(obs_lo_min, obs_hi_min - 1440):
+            s0 = m_cur in asleep_mins
+            s1 = (m_cur + 1440) in asleep_mins
+            if s0 == s1:
+                pair_matches += 1
+            pair_total += 1
+        day_pairs = max(1, pair_total // 1440)
+
+    sri_score: float | None = None
+    tier = "insufficient_data"
+    if pair_total >= 720:
+        raw_sri = -100.0 + 200.0 * (pair_matches / float(pair_total))
+        sri_score = round(max(0.0, min(100.0, raw_sri)), 1)
+        tier = (
+            "excellent"
+            if sri_score >= 80.0
+            else ("good" if sri_score >= 65.0 else ("irregular" if sri_score >= 45.0 else "fragmented"))
+        )
+
+    avg_mid, mid_sd_min = _circular_mean_sd_minutes(main_midpoints)
+    avg_bed, _ = _circular_mean_sd_minutes(main_bedtimes)
+    avg_wake, _ = _circular_mean_sd_minutes(main_waketimes)
+
+    return {
+        "windowDays": win_n,
+        "observedSleepDays": len(days_with_sleep),
+        "consecutivePairs": day_pairs,
+        "sriScore": sri_score,
+        "tier": tier,
+        "avgBedtime": avg_bed,
+        "avgMidpoint": avg_mid,
+        "avgWakeTime": avg_wake,
+        "midpointSdMin": mid_sd_min,
+    }
 
 
 def compute_ewma_readiness(
@@ -223,6 +430,8 @@ def compute_ewma_readiness(
         if readiness_score >= 80
         else ("moderate" if readiness_score >= 62 else ("strained" if readiness_score >= 45 else "recovery_needed"))
     )
+    hrv_autonomic = compute_hrv_autonomic_metrics(history, target_day)
+    sleep_regularity = compute_sleep_regularity_index(store, config, as_of_date=target_day, window_days=14)
 
     return {
         "ok": True,
@@ -242,6 +451,8 @@ def compute_ewma_readiness(
             "acwrRatio": acwr_ratio,
             "acwrLabel": acwr_label,
         },
+        "hrvAutonomic": hrv_autonomic,
+        "sleepRegularity": sleep_regularity,
         "current": current or {},
         "readinessScore": readiness_score,
         "readinessTier": tier,
@@ -274,6 +485,8 @@ def build_physiological_snapshot(
         "deviceId": config.device_id,
         "daily": readiness["current"],
         "ewmaBaseline": readiness["ewmaBaseline"],
+        "hrvAutonomic": readiness.get("hrvAutonomic"),
+        "sleepRegularity": readiness.get("sleepRegularity"),
         "readinessScore": readiness["readinessScore"],
         "readinessTier": readiness["readinessTier"],
         "bandState": bstate,
@@ -324,14 +537,25 @@ def detect_physiological_anomalies(
 
     anomalies: list[dict[str, Any]] = []
 
-    # 1. Sleep HRV (RMSSD) drop
+    # 1. Sleep HRV (RMSSD / LnRMSSD + Plews SWC) drop
     cur_hrv = current.get("sleepHrvMs")
     base_hrv = base.get("sleepHrvMs")
+    hrv_auto = readiness.get("hrvAutonomic") or {}
+    auto_status = str(hrv_auto.get("autonomicStatus") or "")
     if cur_hrv is not None:
         if base_hrv and float(base_hrv) > 0:
             delta_pct = round(100.0 * (float(cur_hrv) - float(base_hrv)) / float(base_hrv), 1)
-            if delta_pct <= -20.0 or int(cur_hrv) < 32:
-                sev = "high" if (delta_pct <= -28.0 or int(cur_hrv) < 30) else "medium"
+            swc_breached = auto_status == "sympathetic_saturation_risk" or (
+                hrv_auto.get("zScore") is not None and float(hrv_auto["zScore"]) <= -1.25
+            )
+            if delta_pct <= -20.0 or int(cur_hrv) < 32 or swc_breached:
+                sev = "high" if (delta_pct <= -28.0 or int(cur_hrv) < 30 or auto_status == "sympathetic_saturation_risk") else "medium"
+                ln_note = ""
+                if hrv_auto.get("currentLnRmssd") is not None and hrv_auto.get("swcLow") is not None:
+                    ln_note = f"（LnRMSSD {hrv_auto['currentLnRmssd']} vs SWC下限 {hrv_auto['swcLow']}"
+                    if hrv_auto.get("rolling7dCvPct") is not None:
+                        ln_note += f", 7日CV {hrv_auto['rolling7dCvPct']}%"
+                    ln_note += "）"
                 anomalies.append(
                     {
                         "code": "hrv_drop",
@@ -340,7 +564,8 @@ def detect_physiological_anomalies(
                         "observed": int(cur_hrv),
                         "baseline": float(base_hrv),
                         "deltaPct": delta_pct,
-                        "evidence": f"{readiness['date']} 睡眠 HRV(RMSSD) 均值 {cur_hrv}ms，较个人 EWMA 基线 {base_hrv}ms 下降 {abs(delta_pct):.1f}%",
+                        "autonomicStatus": auto_status,
+                        "evidence": f"{readiness['date']} 睡眠 HRV(RMSSD) 均值 {cur_hrv}ms，较个人 EWMA 基线 {base_hrv}ms 下降 {abs(delta_pct):.1f}%{ln_note}",
                     }
                 )
         elif int(cur_hrv) < 35:
@@ -458,6 +683,8 @@ def detect_physiological_anomalies(
         "readinessScore": readiness["readinessScore"],
         "readinessTier": readiness["readinessTier"],
         "ewmaBaseline": base,
+        "hrvAutonomic": readiness.get("hrvAutonomic"),
+        "sleepRegularity": readiness.get("sleepRegularity"),
         "current": current,
         "bandState": bstate,
         "seatedMinutes": seated_min,

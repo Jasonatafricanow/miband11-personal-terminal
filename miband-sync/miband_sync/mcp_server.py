@@ -224,6 +224,8 @@ class MiBandMcpServer:
                 "date": anomalies.get("date") or snap.get("date"),
                 "readinessScore": anomalies.get("readinessScore"),
                 "ewmaBaseline": anomalies.get("ewmaBaseline"),
+                "hrvAutonomic": readiness.get("hrvAutonomic"),
+                "sleepRegularity": readiness.get("sleepRegularity"),
                 "anomalies": anomalies.get("anomalies", []),
                 "snapshot": snap,
                 "readiness": readiness,
