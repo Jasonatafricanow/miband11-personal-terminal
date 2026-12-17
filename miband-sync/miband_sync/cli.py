@@ -1,4 +1,4 @@
-"""Command-line entrypoint for miband-sync."""
+﻿"""Command-line entrypoint for miband-sync."""
 
 from __future__ import annotations
 
@@ -194,14 +194,14 @@ def main(argv: list[str] | None = None) -> int:
     p_wfb = sub.add_parser("build-watchface", help="Build live JasonHub Lua watchface seeded with current Health + WorkBench data")
     p_wfb.add_argument("--out", default="", help="Output .face path (default: <data_dir>/rpk/jason_hub_v1.face)")
     p_wfb.add_argument("--id", default="167299100", help="Numeric watchface ID")
-    p_wfb.add_argument("--name", default="个人中枢", help="Watchface display name")
+    p_wfb.add_argument("--name", default="涓汉涓灑", help="Watchface display name")
     p_wfb.add_argument("--install", action="store_true", help="Also OTA-install directly onto Mi Band 11")
     p_wfb.add_argument("--activate", action="store_true", help="Also activate after install")
 
     p_ntf = sub.add_parser("notify", help="Push a native MiWear notification + vibration directly to Mi Band 11")
     p_ntf.add_argument("--title", required=True, help="Notification title (max 32 chars)")
     p_ntf.add_argument("--body", default="", help="Notification body (max 240 chars)")
-    p_ntf.add_argument("--app-name", default="个人中枢", help="App display name")
+    p_ntf.add_argument("--app-name", default="涓汉涓灑", help="App display name")
     p_ntf.add_argument("--mac", default="", help="Override MIBAND_BLE_MAC")
     p_ntf.add_argument("--timeout", type=float, default=15.0, help="Connect timeout seconds")
 
@@ -241,7 +241,7 @@ def main(argv: list[str] | None = None) -> int:
     p_agent.add_argument("--write-memory", action="store_true", help="Write episodic trace to MR-Mem/Statebar even in dry-run")
     p_agent.add_argument("--force", action="store_true", help="Bypass cooldown/daily-budget guardrails for explicit operator runs")
 
-    p_cs = sub.add_parser("calibrate-sleep", help="Evidence-based sleep boundary calibration & physiological stage reconstruction")
+    p_cs = sub.add_parser("calibrate-sleep", help="Evidence-based sleep boundary calibration, stage reconstruction & rollback")
     p_cs.add_argument("--start-ts-ms", type=int, default=0, help="Existing sleep session start_ts_ms")
     p_cs.add_argument("--date", default="", help="Select longest sleep session on wake_date (YYYY-MM-DD) when --start-ts-ms omitted")
     p_cs.add_argument("--new-start-ms", type=int, default=0, help="Explicit calibrated start_ts_ms (default: auto-detect)")
@@ -252,6 +252,8 @@ def main(argv: list[str] | None = None) -> int:
         default="auto",
         help="Calibration mode (default: auto)",
     )
+    p_cs.add_argument("--revert", type=int, default=0, help="Revert calibration history ID back to pre-calibration snapshot")
+    p_cs.add_argument("--list-history", action="store_true", help="List recent reversible sleep calibration snapshots")
 
     args = parser.parse_args(argv)
     config = Config.from_env(Path(args.data_dir) if args.data_dir else None)
@@ -1088,6 +1090,14 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "calibrate-sleep":
+        if args.list_history:
+            hist = store.list_sleep_calibration_history(config.device_id, limit=20)
+            print(json.dumps({"ok": True, "history": hist}, ensure_ascii=False, indent=2))
+            return 0
+        if int(args.revert or 0) > 0:
+            res = store.revert_sleep_calibration(config.device_id, int(args.revert))
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
         raw_st = int(args.start_ts_ms or 0)
         if raw_st <= 0:
             if not args.date.strip():

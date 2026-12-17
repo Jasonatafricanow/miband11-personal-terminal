@@ -276,15 +276,17 @@ def compute_sleep_regularity_index(
         day_pairs = max(1, pair_total // 1440)
 
     sri_score: float | None = None
-    tier = "insufficient_data"
+    preliminary_tier = "insufficient_data"
+    statistically_valid = day_pairs >= 6
     if pair_total >= 720:
         raw_sri = -100.0 + 200.0 * (pair_matches / float(pair_total))
         sri_score = round(max(0.0, min(100.0, raw_sri)), 1)
-        tier = (
+        preliminary_tier = (
             "excellent"
             if sri_score >= 80.0
             else ("good" if sri_score >= 65.0 else ("irregular" if sri_score >= 45.0 else "fragmented"))
         )
+    tier = preliminary_tier if statistically_valid else ("preliminary" if sri_score is not None else "insufficient_data")
 
     avg_mid, mid_sd_min = _circular_mean_sd_minutes(main_midpoints)
     avg_bed, _ = _circular_mean_sd_minutes(main_bedtimes)
@@ -294,8 +296,11 @@ def compute_sleep_regularity_index(
         "windowDays": win_n,
         "observedSleepDays": len(days_with_sleep),
         "consecutivePairs": day_pairs,
+        "minRecommendedPairs": 6,
+        "statisticallyValid": statistically_valid,
         "sriScore": sri_score,
         "tier": tier,
+        "preliminaryTier": preliminary_tier,
         "avgBedtime": avg_bed,
         "avgMidpoint": avg_mid,
         "avgWakeTime": avg_wake,

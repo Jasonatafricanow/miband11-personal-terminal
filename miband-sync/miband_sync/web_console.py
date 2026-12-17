@@ -364,6 +364,14 @@ def make_console_handler(config: Config, store: HealthRawStore):
                     self._send_json(200, res)
                     return
 
+                if path == "/api/mobile/sleep/revert":
+                    cal_id = int(body.get("calibrationId") or 0)
+                    if cal_id <= 0:
+                        self._send_json(400, {"ok": False, "error": "calibrationId is required"})
+                        return
+                    self._send_json(200, store.revert_sleep_calibration(config.device_id, cal_id))
+                    return
+
                 if path == "/api/agent/evaluate":
                     res = run_proactive_health_cycle(
                         store,

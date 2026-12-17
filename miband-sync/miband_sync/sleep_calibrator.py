@@ -97,7 +97,13 @@ def detect_calibrated_boundaries(
         hr = int(r["heart_rate"]) if r.get("heart_rate") else None
         worn = r.get("is_worn")
         m1 = mot1hz.get(m)
-        high_1hz_motion = bool(m1 and float(m1.get("activePct") or 0.0) >= 0.25)
+        high_1hz_motion = bool(
+            m1
+            and (
+                float(m1.get("activePct") or 0.0) >= 0.25
+                or float(m1.get("maxBoutSec") or 0.0) >= 15.0
+            )
+        )
         is_asleep_like = (
             steps == 0
             and (worn is None or int(worn) == 1)
@@ -215,19 +221,21 @@ def dehysteresis_firmware_stages(
     activity_rows: list[dict[str, Any]],
     rhr: int | None = None,
     source: str = "algo_calibrated",
+    v6_highfreq: dict[str, Any] | None = None,
 ) -> tuple[list[SleepStageRow], dict[str, int]]:
     """Remove Mi Band 11 firmware micro-arousal hysteresis tails from staged sleep.
 
-    When firmware marks a >=8 min `AWAKE` block after a brief buzz/turn, inspects minute-level
-    HR/steps/intensity: minutes with actual walking, motion (`int >= 2`), or HR spike
-    (`>= sleep_median_hr + 10`) stay `AWAKE`, while subsequent motionless low-HR hysteresis
-    minutes (`steps == 0, int <= 1, HR <= sleep_median_hr + 6`) are restored to `LIGHT`
-    (preserving at most 2 min of initial arousal onset if the trigger minute itself had a spike).
+    When firmware marks a >=6 min `AWAKE` block after a brief buzz/turn, inspects both 1-minute
+    HR/steps/intensity AND (when available) 60x higher-res v6 1 Hz wrist motion (`maxBoutSec` &
+    `activeSec`): genuine sustained wakefulness (`steps > 0`, `intensity >= 2`, `HR >= med+10`,
+    or 1 Hz contiguous motion bout `>= 15s` / `activeSec >= 20s`) stays `AWAKE`, while 3–4s sleep
+    twitches and subsequent motionless low-HR hysteresis minutes are restored to `LIGHT`.
     """
     start_min = start_ts_ms // 60_000
     end_min = wakeup_ts_ms // 60_000
     total_mins = max(1, end_min - start_min)
     by_min = {int(r["ts_ms"]) // 60_000: r for r in activity_rows}
+    mot1hz_by_min: dict[int, dict[str, float]] = (v6_highfreq or {}).get("motion1hzByMin") or {}
     sleep_hr_med = _compute_sleep_hr_baseline(activity_rows, rhr)
 
     # Expand existing firmware transitions to per-minute labels
@@ -269,12 +277,29 @@ def dehysteresis_firmware_stages(
                 steps = int(r.get("steps") or 0)
                 intensity = int(r.get("raw_intensity") or 0)
                 hr = int(r["heart_rate"]) if r.get("heart_rate") else None
-                is_first_arousal = (k - i) < 2 and (
-                    intensity >= 1 or (hr is not None and hr >= sleep_hr_med + 5.0)
+                m1 = mot1hz_by_min.get(start_min + k)
+                sustained_1hz_wake = bool(
+                    m1
+                    and (
+                        float(m1.get("maxBoutSec") or 0.0) >= 15.0
+                        or float(m1.get("activeSec") or 0.0) >= 20.0
+                    )
+                )
+                # When 1Hz motion is available and shows <=6s brief twitch, don't keep onset as AWAKE
+                brief_1hz_twitch_only = bool(
+                    m1
+                    and float(m1.get("maxBoutSec") or 0.0) <= 6.0
+                    and float(m1.get("activeSec") or 0.0) <= 8.0
+                )
+                is_first_arousal = (
+                    (k - i) < 2
+                    and not brief_1hz_twitch_only
+                    and (intensity >= 1 or (hr is not None and hr >= sleep_hr_med + 5.0))
                 )
                 is_truly_awake = (
                     steps > 0
                     or intensity >= 2
+                    or sustained_1hz_wake
                     or (hr is not None and hr >= sleep_hr_med + 10.0)
                     or is_first_arousal
                 )
@@ -791,6 +816,7 @@ def apply_sleep_calibration(
             firmware_stages=fw_stages,
             activity_rows=act_rows,
             rhr=rhr,
+            v6_highfreq=v6_hf,
         )
         deep_min, light_min, rem_min, awake_min = totals["deep"], totals["light"], totals["rem"], totals["awake"]
         net_sleep_min = max(1, deep_min + light_min + rem_min)
@@ -834,6 +860,7 @@ def apply_sleep_calibration(
         "ok": True,
         "mode": eff_mode,
         "decoder": "hmm_viterbi_v2" if eff_mode == "reconstruct" else eff_mode,
+        "calibrationId": updated.get("calibration_id"),
         "telemetryFusion": {
             "v6IbiMinutes": ibi_cov,
             "v6Motion1hzMinutes": mot_cov,
