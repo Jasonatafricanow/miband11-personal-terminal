@@ -339,6 +339,8 @@ object MiWearProto {
         val isV2: Boolean,
     ) {
         val isStarted: Boolean get() = status == 0
+        val isPaused: Boolean get() = status == 1
+        val isResumed: Boolean get() = status == 2
         val isFinished: Boolean get() = status == 3
     }
 

@@ -706,7 +706,7 @@ def ingest_mobile_raw_bins(
     raw_dir.mkdir(parents=True, exist_ok=True)
     gpx_dir = config.data_dir / "workouts_gpx"
 
-    parsed_files = []
+    decoded_batch: list[tuple[ActivityFileId, bytes]] = []
     saved_names: list[str] = []
     skipped = 0
     for item in files_payload:
@@ -726,16 +726,21 @@ def ingest_mobile_raw_bins(
             continue
         save_raw_activity_bin(raw_dir, fid, data_bytes)
         saved_names.append(fid.filename)
-        parsed_files.append(
-            parse_activity_file(
-                fid,
-                data_bytes,
-                device_id=config.device_id,
-                tz=config.tzinfo,
-                source="mobile_spp",
-                gpx_dir=gpx_dir,
-            )
+        decoded_batch.append((fid, data_bytes))
+
+    # Archive all files before parsing so TYPE_SPORTS GPS files can fuse companion 1 Hz details bins
+    parsed_files = [
+        parse_activity_file(
+            fid,
+            data_bytes,
+            device_id=config.device_id,
+            tz=config.tzinfo,
+            source="mobile_spp",
+            gpx_dir=gpx_dir,
+            raw_dir=raw_dir,
         )
+        for fid, data_bytes in decoded_batch
+    ]
 
     counts = commit_parsed_files(store, parsed_files, source="mobile_spp") if parsed_files else {
         "files": 0,
@@ -1007,10 +1012,24 @@ def record_mobile_heartbeat_and_poll_outbox(
 
 
 def append_mobile_timeline_events(config: Config, events: list[dict[str, Any]]) -> dict[str, Any]:
-    """Persist low-power phone context transitions (WiFi/geofence/activity/place) into JSONL."""
+    """Persist low-power phone context transitions (WiFi/geofence/activity/place) into JSONL with deduplication."""
     path = config.data_dir / MOBILE_TIMELINE_FILE
     path.parent.mkdir(parents=True, exist_ok=True)
+    seen_keys: set[tuple[int, str]] = set()
+    if path.is_file():
+        tail_lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()[-250:]
+        for line in tail_lines:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+                seen_keys.add((int(obj.get("tsMs") or 0), str(obj.get("kind") or "")))
+            except Exception:
+                continue
+
     accepted = 0
+    deduped = 0
     rows_to_write: list[str] = []
     for ev in events:
         if not isinstance(ev, dict):
@@ -1019,6 +1038,11 @@ def append_mobile_timeline_events(config: Config, events: list[dict[str, Any]]) 
         kind = str(ev.get("kind") or ev.get("type") or "").strip()[:32]
         if not kind:
             continue
+        key = (ts_ms, kind)
+        if key in seen_keys:
+            deduped += 1
+            continue
+        seen_keys.add(key)
         rec = {
             "tsMs": ts_ms,
             "kind": kind,  # wifi_home_exit, wifi_home_enter, geofence_enter, geofence_exit, activity, note
@@ -1034,7 +1058,7 @@ def append_mobile_timeline_events(config: Config, events: list[dict[str, Any]]) 
     if rows_to_write:
         with open(path, "a", encoding="utf-8") as fh:
             fh.write("\n".join(rows_to_write) + "\n")
-    return {"ok": True, "accepted": accepted}
+    return {"ok": True, "accepted": accepted, "deduped": deduped}
 
 
 def _load_mobile_events_window(data_dir: Path, start_ms: int, end_ms: int) -> list[dict[str, Any]]:
@@ -1042,6 +1066,7 @@ def _load_mobile_events_window(data_dir: Path, start_ms: int, end_ms: int) -> li
     if not path.is_file():
         return []
     out: list[dict[str, Any]] = []
+    seen: set[tuple[int, str]] = set()
     for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
         line = line.strip()
         if not line:
@@ -1049,7 +1074,12 @@ def _load_mobile_events_window(data_dir: Path, start_ms: int, end_ms: int) -> li
         try:
             obj = json.loads(line)
             ts = int(obj.get("tsMs") or 0)
+            kind = str(obj.get("kind") or "")
             if start_ms <= ts <= end_ms:
+                key = (ts, kind)
+                if key in seen:
+                    continue
+                seen.add(key)
                 out.append(obj)
         except Exception:
             continue
@@ -1317,7 +1347,39 @@ def build_day_activity_timeline(
             _add_seg(da, db, "driving", title, place=car_name or "车内", source="phone_car_bt")
             driving_ranges.append((da, db))
 
-    # 2b. Phone away-from-home & place/activity segments (subtract driving intervals to avoid overlap)
+    # 3. Structured Workouts (Native Band Sports + Kettlebell + Football)
+    # Load before outings so outings subtract overlapping workouts instead of emitting duplicate stacked rows.
+    workout_ranges: list[tuple[int, int]] = []
+    workout_entries: list[tuple[int, int, dict[str, Any]]] = []
+    for w in _load_workouts_for_export(
+        config.data_dir,
+        since_ms=s_ms - 6 * 3600_000,
+        store=store,
+        device_id=config.device_id,
+    ):
+        st = int(w["startTsMs"])
+        en = int(w["endTsMs"])
+        if en <= s_ms or st >= e_ms:
+            continue
+        notes = str(w.get("notes") or "").strip()
+        title = str(w.get("title") or "运动训练")
+        if notes:
+            title = f"{title} · {notes}"
+        wa = max(st, s_ms)
+        wb = min(en, e_ms)
+        w_seg = _add_seg(
+            wa,
+            wb,
+            "workout",
+            title,
+            source=str(w.get("source") or "workout"),
+            extra={"exerciseType": w.get("exerciseType"), "distanceM": w.get("distanceM")},
+        )
+        if w_seg is not None:
+            workout_ranges.append((wa, wb))
+            workout_entries.append((wa, wb, w_seg))
+
+    # 2b. Phone away-from-home & place/activity segments (subtract driving & workout intervals to avoid overlap)
     away_start: dict[str, Any] | None = None
     away_places: list[str] = []
     away_acts: list[str] = []
@@ -1363,7 +1425,37 @@ def build_day_activity_timeline(
         b_ms = min(raw_b_ms, e_ms)
         if b_ms <= a_ms + 30_000:
             return
-        slices = _subtract_intervals((a_ms, b_ms), driving_ranges, min_len_ms=3 * 60_000) if driving_ranges else [(a_ms, b_ms)]
+        cutouts = driving_ranges + workout_ranges
+        slices = _subtract_intervals((a_ms, b_ms), cutouts, min_len_ms=3 * 60_000) if cutouts else [(a_ms, b_ms)]
+        if not slices and workout_entries:
+            # Outing was fully covered by a structured workout (e.g. outdoor walk to breakfast):
+            # fuse any logged meal onto the overlapping workout instead of emitting a duplicate stacked row.
+            best_w: dict[str, Any] | None = None
+            best_ov = 0
+            for wa, wb, w_seg in workout_entries:
+                ov = min(b_ms, wb) - max(a_ms, wa)
+                if ov > best_ov:
+                    best_ov = ov
+                    best_w = w_seg
+            if best_w is not None and best_ov > 0:
+                fused_meals: list[dict[str, Any]] = []
+                for idx, mc in enumerate(meal_clusters):
+                    if idx in consumed_meal_idx:
+                        continue
+                    if (a_ms - 5 * 60_000) <= mc["startTsMs"] <= (b_ms + 5 * 60_000):
+                        consumed_meal_idx.add(idx)
+                        fused_meals.append(mc)
+                if fused_meals:
+                    meal_kcal = sum(int(m["kcal"]) for m in fused_meals)
+                    meal_desc = " / ".join(
+                        f"{m['slot']}{(' ' + m['nameSummary']) if m['nameSummary'] else ''}" for m in fused_meals
+                    )
+                    best_w["title"] = f"{best_w['title']} · 含{meal_desc} ({meal_kcal} kcal)"
+                    best_w["kcal"] = int(best_w.get("kcal") or 0) + meal_kcal
+                place_txt = " / ".join(dict.fromkeys(p for p in places if p))
+                if place_txt and not best_w.get("place"):
+                    best_w["place"] = place_txt
+            return
         for idx_s, (sa, sb) in enumerate(slices):
             _emit_outing_slice(sa, sb, places, acts, ongoing=(ongoing and idx_s == len(slices) - 1))
 
@@ -1400,30 +1492,6 @@ def build_day_activity_timeline(
         end_cap = min(e_ms, now_ms)
         if end_cap > max(int(away_start["tsMs"]), s_ms) + 60_000:
             _emit_outing(int(away_start["tsMs"]), end_cap, away_places, away_acts, ongoing=True)
-
-    # 3. Structured Workouts (Native Band Sports + Kettlebell + Football)
-    for w in _load_workouts_for_export(
-        config.data_dir,
-        since_ms=s_ms - 6 * 3600_000,
-        store=store,
-        device_id=config.device_id,
-    ):
-        st = int(w["startTsMs"])
-        en = int(w["endTsMs"])
-        if en <= s_ms or st >= e_ms:
-            continue
-        notes = str(w.get("notes") or "").strip()
-        title = str(w.get("title") or "运动训练")
-        if notes:
-            title = f"{title} · {notes}"
-        _add_seg(
-            max(st, s_ms),
-            min(en, e_ms),
-            "workout",
-            title,
-            source=str(w.get("source") or "workout"),
-            extra={"exerciseType": w.get("exerciseType"), "distanceM": w.get("distanceM")},
-        )
 
     # 4. Native Mi Band 11 Breathing / Mindfulness sessions
     mind_rows = store.list_mindfulness_sessions(config.device_id, since_ms=s_ms - 3600_000, limit=100)
