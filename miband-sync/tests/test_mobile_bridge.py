@@ -855,6 +855,66 @@ def test_mobile_timeline_dedupe_and_workout_subsumed_outing_fusion(
     assert tl["summary"]["outingMin"] == 0
 
 
+def test_battery_history_logs_changes_hourly_anchors_and_notif_deltas(tmp_path: Path, monkeypatch) -> None:
+    from miband_sync.mobile_bridge import (
+        BATTERY_HISTORY_FILE,
+        record_mobile_heartbeat_and_poll_outbox,
+        summarize_battery_history,
+    )
+
+    cfg = Config.from_env(tmp_path)
+    store = HealthRawStore(tmp_path / "health_raw.db")
+    monkeypatch.setattr("miband_sync.mobile_bridge.build_workbench_summary", lambda _c: {"ok": False})
+
+    t0 = 1_797_500_000.0
+    # 1. Initial point at 96%
+    record_mobile_heartbeat_and_poll_outbox(
+        store,
+        cfg,
+        {"host": "Phone", "appVersion": "1.4.14", "connected": True, "battery": 96, "notifCount": 10, "notifSuppressed": 5},
+        now_ts=t0,
+    )
+    # 2. Same battery 3m later -> NOT appended (zero log bloat)
+    record_mobile_heartbeat_and_poll_outbox(
+        store,
+        cfg,
+        {"host": "Phone", "appVersion": "1.4.14", "connected": True, "battery": 96, "notifCount": 12, "notifSuppressed": 14},
+        now_ts=t0 + 180.0,
+    )
+    # 3. Hourly anchor at +3600s with same 96% -> appended with notifDelta=+5, suppressedDelta=+20
+    record_mobile_heartbeat_and_poll_outbox(
+        store,
+        cfg,
+        {"host": "Phone", "appVersion": "1.4.14", "connected": True, "battery": 96, "notifCount": 15, "notifSuppressed": 25},
+        now_ts=t0 + 3600.0,
+    )
+    # 4. Battery drops to 95% at +7200s (after phone service restarted & counter reset to 3)
+    record_mobile_heartbeat_and_poll_outbox(
+        store,
+        cfg,
+        {"host": "Phone", "appVersion": "1.4.14", "connected": True, "battery": 95, "notifCount": 3, "notifSuppressed": 9},
+        now_ts=t0 + 7200.0,
+    )
+
+    lines = (tmp_path / BATTERY_HISTORY_FILE).read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 3
+    recs = [json.loads(ln) for ln in lines]
+    assert [r["reason"] for r in recs] == ["initial", "hourly", "battery_change"]
+    assert recs[1]["notifDelta"] == 5 and recs[1]["suppressedDelta"] == 20
+    # Counter reset (15 -> 3) cleanly counts +3 instead of negative delta
+    assert recs[2]["notifDelta"] == 3 and recs[2]["suppressedDelta"] == 9
+
+    summary = summarize_battery_history(tmp_path, lookback_hours=24.0, now_ts=t0 + 7260.0)
+    assert summary["points"] == 3
+    assert summary["startBattery"] == 96 and summary["latestBattery"] == 95
+    assert summary["dropPct"] == 1
+    assert summary["elapsedHours"] == 2.0
+    assert summary["drainRatePctPerHr"] == 0.5
+    assert summary["notifForwarded"] == 8
+    assert summary["notifSuppressed"] == 29
+
+
+
 
 
 
