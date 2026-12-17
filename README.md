@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
 [![Version](https://img.shields.io/badge/version-v2.2.0%20(Sleep%20Calibration%20%2B%203--Tool%20MCP)-0284c7.svg)](DEV_LOG.md)
 [![Device](https://img.shields.io/badge/device-Mi%20Band%2011%20(4.100.161)-334155.svg)](#验证矩阵单测覆盖-vs-实机验证边界)
-[![Tests](https://img.shields.io/badge/pytest-99%20passed-059669.svg)](#验证矩阵单测覆盖-vs-实机验证边界)
+[![Tests](https://img.shields.io/badge/pytest-101%20passed-059669.svg)](#验证矩阵单测覆盖-vs-实机验证边界)
 
 > **中文简介：** 基于小米手环与边缘 NAS 的**穿戴式体征遥测与院外健康数字孪生管线**——打通 BLE/二进制协议采集、28 天 EWMA 生理负荷建模与 MCP 长期记忆工作台。
 >
@@ -21,7 +21,7 @@
 ## Core Architecture & Capabilities
 
 - **Wearable Protocol & OS Boundary Engineering (穿戴协议解析与底层边界验证):** Verified Xiaomi V2 `SPORTS` binary parsing (`WorkoutSummaryParser`, `WorkoutDetailsParser`, `WorkoutGpsParser`) via Gadgetbridge and mapped Vela `.rpk` background sensor whitelist constraints on Mi Band 11 (`M2616B1`), pairing native BLE Heart Rate Broadcast (`0x180D/0x2A37`) with an offline ESP32-C3 10Hz GNSS pod architecture for high-frequency outdoor telemetry.
-- **Edge Telemetry Daemon, Physiological Calibration & Load Modeling (边缘遥测、生理校准与负荷建模):** Deployed `miband-ble-daemon` / Android SPPv2 headless bridge, SQLite storage (`football.db` / `health_raw.db`), `.gpx` inbox watcher, `SleepDetails v6` beat-to-beat IBI (`0x01`) + 1 Hz motion (`0x00`) spectral/RSA extraction (`v6_highfreq.py`), HMM + Viterbi sleep calibration (`sleep_calibrator.py`), and a 28-day EWMA / Plews `LnRMSSD` (7d SWC/CV) / 14-day Sleep Regularity Index (`SRI`) readiness engine on NAS (`:8788`), verified by **99/99 passing `pytest` suites**.
+- **Edge Telemetry Daemon, Physiological Calibration & Load Modeling (边缘遥测、生理校准与负荷建模):** Deployed `miband-ble-daemon` / Android SPPv2 headless bridge, SQLite storage (`football.db` / `health_raw.db`), `.gpx` inbox watcher, `SleepDetails v6` beat-to-beat IBI (`0x01`) + 1 Hz motion (`0x00`) spectral/RSA extraction (`v6_highfreq.py`), HMM + Viterbi sleep calibration (`sleep_calibrator.py`), and a 28-day EWMA / Plews `LnRMSSD` (7d SWC/CV) / 14-day Sleep Regularity Index (`SRI`) readiness engine on NAS (`:8788`), verified by **101/101 passing `pytest` suites**.
 - **Out-of-Hospital Digital Twin, 3-Tool MCP Server & Governed Memory Closed-Loop (院外数字孪生、极简 3 工具 MCP 与可回滚长期记忆闭环):** Ships a zero-dependency **MCP JSON-RPC 2.0 server (`miband-mcp v2.2.0`, 3 orthogonal tools: `miband.query` / `miband.memory` / `miband.intervene` to prevent LLM attention pollution)**, tenant/scope-isolated **MR-Mem TrueSpan v4.1.1 (`:8882`)** + **Statebar-MCP (`:8765`)** bridges with **Human-in-the-Loop Action Record certification (`DRAFT → EDITED → APPROVED → COMMITTED`) & physical `/v1/memory/purge` rollback/amendment**, and a 6-layer safety-guarded proactive health intervention engine (1-command reproducible demo in `scripts/demo_agent_closed_loop.py`).
 
 ---
@@ -206,7 +206,7 @@ miband11-personal-terminal/
 │   ├── tools/                    # Windows PC 60s 活跃心跳脚本与计划任务安装脚本
 │   ├── deploy/                   # systemd 用户服务模板（ble-daemon 备链 / web-console 主服务）
 │   ├── compose.yaml              # Docker 编排（HTTP serve + SMB inbox 兜底导入）
-│   └── tests/                    # 99 个单元测试（协议/v6 MAD IBI 与 1Hz/呼吸正念/Sports/HMM 睡眠校准与可回滚/LnRMSSD SWC/SRI 统计门控/3 工具 MCP/Agent 治理）
+│   └── tests/                    # 101 个单元测试（协议/v6 MAD IBI 与 1Hz/呼吸正念/Sports/HMM 睡眠校准与可回滚/LnRMSSD SWC/SRI 统计门控/3 工具 MCP/Agent 治理）
 ├── android-bridge/               # 零依赖 Kotlin SPPv2 手机无头桥（RFCOMM 探针、加密握手、RPK/OTA/通知/Connected-GPS + 协议单测）
 ├── rpk-shared/                   # 4 套快应用公共通信库（interconnect.js：统一连接状态机、JSON 解帧、发送封装与 150ms autoClose）
 ├── band-health-rpk/              # Vela 快应用「个人健康 v0.5.13」（主睡眠周期饮水与补给刷新修复 / 额外小睡钻取 / 150ms 自动回退）
@@ -274,7 +274,7 @@ miband-sync install-rpk path/to/com.jason.healthband.debug.0.5.13.rpk
 
 | 验证层级 | 证据来源 | 覆盖内容 |
 | :--- | :--- | :--- |
-| **自动化单测（99 passed）** | `miband-sync/tests/`（`pytest -q`）+ `android-bridge/` 跨语言协议测试 + `rpk-shared/` ESM 断言 | SPPv2 帧拼包/断帧/CRC 重同步、跨语言 HKDF/AES-CCM/CTR 黄金向量、`SleepDetails v6`（含 `hdr_len==17`、10 分钟 HRV RMSSD 及 **`v6_highfreq.py` 逐拍 IBI `0x01` 频域 LF/HF + RSA 呼吸率与 1Hz `0x00` 腕动解码**）、`DailyDetails v4`（`is_worn` 修复、4 态分类与 `ACTIVE` 尾部 10m 收敛）、原生「呼吸」密集心率流提取与高心率警报隔离、`TYPE_SPORTS` 解析、**`sleep_calibrator.py`（HMM Viterbi 全局解码、禁非法跳变转移矩阵、去微觉醒滞回、Cohen's $\kappa$）与 `raw_store` 重叠防回滚 / Health Connect `client_record_id` 原位替换**、**Plews `LnRMSSD` 7 日 SWC/CV（交感饱和预警）与 Phillips/Windred 14 天睡眠规律指数 `SRI`**、Health Connect `schemaVersion: 2` 导出与步数对齐、7 源全天行为时间轴分类器（含书房办公内确定性 `desk_break` 切分）、`DeskCoach`、`SmartSpo2Scheduler` 粘滞自愈、WatchFace V2 编译门禁、**`miband-mcp v2.2.0` 3 正交工具 JSON-RPC 2.0 协议、MR-Mem 准入闸门/防自批/物理 `/v1/memory/purge` 回滚与原子修订 `r+1`、6 重纵深护栏覆盖 LLM** |
+| **自动化单测（101 passed）** | `miband-sync/tests/`（`pytest -q`）+ `android-bridge/` 跨语言协议测试 + `rpk-shared/` ESM 断言 | SPPv2 帧拼包/断帧/CRC 重同步、跨语言 HKDF/AES-CCM/CTR 黄金向量、`SleepDetails v6`（含 `hdr_len==17`、10 分钟 HRV RMSSD 及 **`v6_highfreq.py` 逐拍 IBI `0x01` 频域 LF/HF + RSA 呼吸率与 1Hz `0x00` 腕动解码**）、`DailyDetails v4`（`is_worn` 修复、4 态分类与 `ACTIVE` 尾部 10m 收敛）、原生「呼吸」密集心率流提取与高心率警报隔离、`TYPE_SPORTS` 解析、**`sleep_calibrator.py`（HMM Viterbi 全局解码、禁非法跳变转移矩阵、去微觉醒滞回、Cohen's $\kappa$）与 `raw_store` 重叠防回滚 / Health Connect `client_record_id` 原位替换**、**Plews `LnRMSSD` 7 日 SWC/CV（交感饱和预警）与 Phillips/Windred 14 天睡眠规律指数 `SRI`**、Health Connect `schemaVersion: 2` 导出与步数对齐、7 源全天行为时间轴分类器（含书房办公内确定性 `desk_break` 切分）、`DeskCoach`、`SmartSpo2Scheduler` 粘滞自愈、WatchFace V2 编译门禁、**`miband-mcp v2.2.0` 3 正交工具 JSON-RPC 2.0 协议、MR-Mem 准入闸门/防自批/物理 `/v1/memory/purge` 回滚与原子修订 `r+1`、6 重纵深护栏覆盖 LLM** |
 | **实机验证（Mi Band 11 + Android 15 + NAS + PC）** | 物理小米手环 11 (`4.100.161`) + vivo X Fold5 (Android 15 / OriginOS 5) + 家庭 NAS | 手机 SPPv2（`中枢 v1.4.12`）稳定直连并退役 Gadgetbridge；手机通知亮屏转发、无头 RPK/表盘无线 OTA（实刷 `band-health-rpk v0.5.13`）、原生「呼吸」正念连续两日入库导出、**12-16 睡眠去滞回（清醒 `113m→6m`）与 12-17 边界补齐 + 4 阶段重建（`01:53→05:57 / 244m`，13 点 HRV `46ms`）实机验证且免疫旧截断包覆写**、Health Connect 全字段同步入 Google Health、主睡眠切换自动归零补给/饮水、`GET_SPO2` 现场排障关闭粘滞 `mode=2`、双轮 16s 3 轴 20Hz 步态标定、**NAS 实机 `miband-mcp v2.2.0`（3 工具）stdio 与 `/api/agent/{status,evaluate}` 联调（真机 EWMA 检测 + MR-Mem `:8882` / Statebar `:8765` 实时探活与优雅降级）** |
 
 ---

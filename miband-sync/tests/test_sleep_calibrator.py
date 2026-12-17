@@ -559,3 +559,187 @@ def test_mad_ibi_cleaning_1hz_dehysteresis_and_calibration_rollback(tmp_path: Pa
     assert restored[0]["total_min"] == 166
     assert restored[0]["source"] == "mobile_spp"
     assert store.query_sleep_stages(_ts_ms(2026, 12, 17, 1, 50), _ts_ms(2026, 12, 17, 6, 0), device_id=DEV) == []
+
+
+def test_web_console_sleep_calibrate_and_revert_endpoint(tmp_path: Path) -> None:
+    import json
+    import threading
+    import urllib.error
+    import urllib.request
+    from dataclasses import replace
+    from http.server import ThreadingHTTPServer
+
+    from miband_sync.web_console import make_console_handler
+
+    cfg = replace(Config.from_env(tmp_path), device_id=DEV, timezone="Asia/Shanghai")
+    store = HealthRawStore(cfg.raw_db_path)
+    raw_st = _ts_ms(2026, 12, 17, 2, 48)
+    raw_wk = _ts_ms(2026, 12, 17, 5, 34)
+    store.upsert_sleep_sessions(
+        [
+            SleepSessionRow(
+                device_id=DEV,
+                start_ts_ms=raw_st,
+                wakeup_ts_ms=raw_wk,
+                into_bed_ts_ms=raw_st,
+                wake_date="2026-12-17",
+                is_awake=1,
+                total_min=166,
+                deep_min=None,
+                light_min=None,
+                rem_min=None,
+                awake_min=None,
+                hrv_avg=39,
+                hrv_min=21,
+                hrv_max=54,
+                source="mobile_spp",
+            )
+        ]
+    )
+    act_rows = [
+        ActivityMinuteRow(
+            device_id=DEV,
+            ts_ms=_ts_ms(2026, 12, 17, 1, 50) + k * 60_000,
+            local_date="2026-12-17",
+            steps=0,
+            heart_rate=62,
+            spo2=98,
+            stress=None,
+            distance_cm=0,
+            active_calories=0,
+            energy=None,
+            raw_intensity=0,
+            raw_kind=7,
+            is_worn=1,
+            source="mobile_spp",
+        )
+        for k in range(260)
+    ]
+    store.upsert_activity_minutes(act_rows)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_console_handler(cfg, store))
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    def _post(path: str, payload: dict) -> tuple[int, dict]:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}{path}",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as err:
+            return err.code, json.loads(err.read().decode("utf-8"))
+
+    try:
+        # Missing calibrationId -> 400
+        st_bad, body_bad = _post("/api/mobile/sleep/revert", {})
+        assert st_bad == 400
+        assert body_bad["ok"] is False
+
+        # Calibrate via HTTP -> returns calibrationId
+        st_cal, body_cal = _post(
+            "/api/mobile/sleep/calibrate",
+            {
+                "date": "2026-12-17",
+                "newStartTsMs": _ts_ms(2026, 12, 17, 1, 57),
+                "newWakeupTsMs": _ts_ms(2026, 12, 17, 5, 57),
+                "mode": "reconstruct",
+            },
+        )
+        assert st_cal == 200
+        assert body_cal["ok"] is True
+        cal_id = int(body_cal["calibrationId"])
+        assert cal_id > 0
+
+        # Revert via HTTP -> restores exact original session
+        st_rev, body_rev = _post("/api/mobile/sleep/revert", {"calibrationId": cal_id})
+        assert st_rev == 200
+        assert body_rev["ok"] is True
+        assert body_rev["restoredSessions"] == 1
+        restored = store.query_sleep_sessions(since="2026-12-17", device_id=DEV)
+        assert len(restored) == 1
+        assert restored[0]["start_ts_ms"] == raw_st
+        assert restored[0]["total_min"] == 166
+        assert restored[0]["source"] == "mobile_spp"
+
+        # Repeating revert is idempotent
+        st_dup, body_dup = _post("/api/mobile/sleep/revert", {"calibrationId": cal_id})
+        assert st_dup == 200
+        assert body_dup["alreadyReverted"] is True
+
+        # Non-existent calibrationId -> 400
+        st_nf, body_nf = _post("/api/mobile/sleep/revert", {"calibrationId": 999999})
+        assert st_nf == 400
+        assert body_nf["ok"] is False
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_cli_utf8_no_bom_and_calibrate_rollback_args(tmp_path: Path, capsys) -> None:
+    import json
+    from miband_sync import cli
+
+    # Regression guard: cli.py must never have a UTF-8 BOM or mojibake default Chinese names
+    cli_path = Path(cli.__file__)
+    cli_bytes = cli_path.read_bytes()
+    assert not cli_bytes.startswith(b"\xef\xbb\xbf")
+    cli_text = cli_bytes.decode("utf-8")
+    assert 'default="个人中枢"' in cli_text
+    assert cli_text.count('default="个人中枢"') == 2
+
+    # End-to-end CLI --list-history and --revert
+    cfg = Config.from_env(tmp_path)
+    store = HealthRawStore(cfg.raw_db_path)
+    raw_st = _ts_ms(2026, 12, 17, 2, 48)
+    raw_wk = _ts_ms(2026, 12, 17, 5, 34)
+    store.upsert_sleep_sessions(
+        [
+            SleepSessionRow(
+                device_id=cfg.device_id,
+                start_ts_ms=raw_st,
+                wakeup_ts_ms=raw_wk,
+                into_bed_ts_ms=raw_st,
+                wake_date="2026-12-17",
+                is_awake=1,
+                total_min=166,
+                deep_min=None,
+                light_min=None,
+                rem_min=None,
+                awake_min=None,
+                hrv_avg=39,
+                hrv_min=21,
+                hrv_max=54,
+                source="mobile_spp",
+            )
+        ]
+    )
+    cal = store.calibrate_sleep_session(
+        cfg.device_id,
+        start_ts_ms=_ts_ms(2026, 12, 17, 1, 57),
+        wakeup_ts_ms=_ts_ms(2026, 12, 17, 5, 57),
+        wake_date="2026-12-17",
+        total_min=240,
+        deep_min=60,
+        light_min=120,
+        rem_min=60,
+        awake_min=0,
+        stages=[],
+    )
+    cal_id = int(cal["calibration_id"])
+
+    rc_hist = cli.main(["--data-dir", str(tmp_path), "calibrate-sleep", "--list-history"])
+    assert rc_hist == 0
+    hist_out = json.loads(capsys.readouterr().out)
+    assert hist_out["ok"] is True
+    assert any(int(h["id"]) == cal_id for h in hist_out["history"])
+
+    rc_rev = cli.main(["--data-dir", str(tmp_path), "calibrate-sleep", "--revert", str(cal_id)])
+    assert rc_rev == 0
+    rev_out = json.loads(capsys.readouterr().out)
+    assert rev_out["ok"] is True
+    assert rev_out["restoredSessions"] == 1

@@ -1,4 +1,4 @@
-﻿"""Command-line entrypoint for miband-sync."""
+"""Command-line entrypoint for miband-sync."""
 
 from __future__ import annotations
 
@@ -194,14 +194,14 @@ def main(argv: list[str] | None = None) -> int:
     p_wfb = sub.add_parser("build-watchface", help="Build live JasonHub Lua watchface seeded with current Health + WorkBench data")
     p_wfb.add_argument("--out", default="", help="Output .face path (default: <data_dir>/rpk/jason_hub_v1.face)")
     p_wfb.add_argument("--id", default="167299100", help="Numeric watchface ID")
-    p_wfb.add_argument("--name", default="涓汉涓灑", help="Watchface display name")
+    p_wfb.add_argument("--name", default="个人中枢", help="Watchface display name")
     p_wfb.add_argument("--install", action="store_true", help="Also OTA-install directly onto Mi Band 11")
     p_wfb.add_argument("--activate", action="store_true", help="Also activate after install")
 
     p_ntf = sub.add_parser("notify", help="Push a native MiWear notification + vibration directly to Mi Band 11")
     p_ntf.add_argument("--title", required=True, help="Notification title (max 32 chars)")
     p_ntf.add_argument("--body", default="", help="Notification body (max 240 chars)")
-    p_ntf.add_argument("--app-name", default="涓汉涓灑", help="App display name")
+    p_ntf.add_argument("--app-name", default="个人中枢", help="App display name")
     p_ntf.add_argument("--mac", default="", help="Override MIBAND_BLE_MAC")
     p_ntf.add_argument("--timeout", type=float, default=15.0, help="Connect timeout seconds")
 
