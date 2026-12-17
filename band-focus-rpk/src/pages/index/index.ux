@@ -133,8 +133,8 @@
             <text class="{{ todayKbSets > 0 ? 'kb-done-pill' : 'kb-todo-pill' }}">{{ todayKbSets > 0 ? '✓ 已练' : '待练' }}</text>
           </div>
           <text class="kb-stat" if="{{ todayKbSets > 0 }}">今日 {{ todayKbReps }}次 · {{ todayKbVolKg }}kg</text>
-          <text class="kb-stat-sub" if="{{ todayKbSets === 0 }}" onclick="adjustKbWeight(1)">点此+1kg · 摇摆/深蹲/推举</text>
-          <text class="guide-sub mt6" onclick="adjustKbWeight(1)">当前 {{ kbWeightKg }}kg(点+1) · 防双计</text>
+          <text class="kb-stat-sub" if="{{ todayKbSets === 0 }}">摇摆 / 深蹲 / 推举</text>
+          <text class="guide-sub mt6" onclick="adjustKbWeight(1)">点此+1kg ({{ kbWeightKg }}kg) · 防双计</text>
         </div>
 
         <div class="dur-row" if="{{ kbPhase === 'idle' }}">
@@ -205,37 +205,6 @@ import vibrator from "@system.vibrator";
 import brightness from "@system.brightness";
 import app from "@system.app";
 
-// Keep interconnect & signed kettlebell counter inline in this single-page QuickApp so Vela
-// webpack emits zero external module wrapper overhead (Mi Band 11 QuickJS OOMs above ~225KB/page;
-// exact mirror of unit-tested `rpk-shared/kettlebell.js`).
-function connectInterconnect(api, opts) {
-  const cfg = opts || {};
-  const setSt = (s) => { if (cfg.onStatus) cfg.onStatus(s); };
-  try {
-    const c = api.instance();
-    c.getReadyState({
-      success: (r) => {
-        const ok = !!(r && r.status === 1);
-        setSt(ok ? "在线" : "离线");
-        if (ok && cfg.onReady) cfg.onReady();
-      },
-      fail: () => setSt("本地")
-    });
-    c.onopen = () => { setSt("在线"); if (cfg.onReady) cfg.onReady(); };
-    c.onclose = () => setSt("离线");
-    c.onmessage = (e) => {
-      if (!e || e.data === undefined || e.data === null) return;
-      let m = e.data;
-      if (typeof m === "string") { try { m = JSON.parse(m); } catch (_) { return; } }
-      if (m && cfg.onMessage) { try { cfg.onMessage(m); } catch (_) {} }
-    };
-    return c;
-  } catch (_) { setSt("本地"); return null; }
-}
-function sendInterconnectJson(c, d) {
-  if (!c) return false;
-  try { c.send({ data: d }); return true; } catch (_) { return false; }
-}
 function createKettlebellCounter(startMs, g0) {
   return {
     startMs, g0: g0 || 9.3, calSum: 0, calCount: 0, magEma: null,
@@ -244,9 +213,7 @@ function createKettlebellCounter(startMs, g0) {
   };
 }
 function feedKettlebellSample(k, x, y, z, now) {
-  const ax = Number(x) || 0;
-  const ay = Number(y) || 0;
-  const az = Number(z) || 0;
+  const ax = Number(x) || 0, ay = Number(y) || 0, az = Number(z) || 0;
   const mag = Math.sqrt(ax * ax + ay * ay + az * az);
   if (now - k.startMs < 600) {
     if (mag >= 7.5 && mag <= 11.5) { k.calSum += mag; k.calCount++; k.g0 = k.calSum / k.calCount; }
@@ -552,72 +519,78 @@ export default {
 
   initConn() {
     if (this.conn) return;
-    this.conn = connectInterconnect(interconnect, {
-      onStatus: (st) => {
-        this.connStatus = st;
-      },
-      onReady: () => this.syncFocusState(),
-      onMessage: (msg) => {
-        if (msg && msg.kind === "focus_state") {
-          this.connStatus = "在线";
-          this.nowId = msg.nowId || "";
-          this.nowTitle = msg.nowTitle || "";
-          this.seatedMin = Number(msg.seatedMin) || 0;
-          this.waterRem = msg.waterRem !== undefined ? Number(msg.waterRem) : this.waterRem;
-          this.todayPomodoros = Number(msg.todayPomodoros) || 0;
-          this.todayBreaks = Number(msg.todayBreaks) || 0;
-          this.todayKbSets = Number(msg.todayKbSets) || 0;
-          this.todayKbReps = Number(msg.todayKbReps) || 0;
-          this.todayKbVolKg = Number(msg.todayKbVolKg) || 0;
-          if (msg.kbWeightKg) this.kbWeightKg = Number(msg.kbWeightKg) || this.kbWeightKg;
-          this.stressVal = msg.stressVal ? Number(msg.stressVal) : 0;
-          this.stressLevel = msg.stressLevel || "none";
-          this.stressHint = msg.stressHint || "";
-          this.stressRecMin = Number(msg.stressRecMin) || 0;
-          if (!this.focusRunning && !this.userPickedDur && this.stressLevel === "warn" && this.stressRecMin === 15 && this.presetMin > 15) {
-            this.presetMin = 15;
-          }
-          if (this.stressLevel !== "high") {
-            this.stressWarnedOnce = false;
-          }
-          if (msg.lastFocusScore && msg.lastFocusScore.score !== undefined) {
-            const sc = msg.lastFocusScore;
-            this.lastScoreText = "上次 " + sc.score + "分(" + (sc.grade || "A") + ") · " + (sc.relLabel || "");
-            this.lastScoreSub = sc.summary || "";
-          }
-          if (msg.active && msg.active.endTsMs && msg.active.endTsMs > Date.now()) {
-            this.focusEndTsMs = msg.active.endTsMs;
-            this.focusRunning = true;
-            this.cancelIdleAutoExit();
-            this.ensureFocusTicker();
-          } else if (this.focusRunning && this.focusEndTsMs <= Date.now()) {
-            this.focusRunning = false;
-            this.focusEndTsMs = 0;
-          }
-          if (msg.pendingAlert && msg.pendingAlert.title) {
-            const pa = msg.pendingAlert;
-            this.alertTitle = pa.title || "";
-            this.alertBody = pa.body || "";
-            if (pa.tab && this.breakPhase !== "running" && this.kbPhase !== "running") {
-              this.tab = pa.tab;
+    try {
+      this.conn = interconnect.instance();
+      this.conn.getReadyState({
+        success: (res) => {
+          this.connStatus = res && res.status === 1 ? "在线" : "离线";
+          if (res && res.status === 1) this.syncFocusState();
+        },
+        fail: () => { this.connStatus = "本地"; }
+      });
+      this.conn.onopen = () => { this.connStatus = "在线"; this.syncFocusState(); };
+      this.conn.onclose = () => { this.connStatus = "离线"; };
+      this.conn.onmessage = (evt) => {
+        try {
+          const msg = typeof evt.data === "string" ? JSON.parse(evt.data) : evt.data;
+          if (msg && msg.kind === "focus_state") {
+            this.connStatus = "在线";
+            this.nowId = msg.nowId || "";
+            this.nowTitle = msg.nowTitle || "";
+            this.seatedMin = Number(msg.seatedMin) || 0;
+            this.waterRem = msg.waterRem !== undefined ? Number(msg.waterRem) : this.waterRem;
+            this.todayPomodoros = Number(msg.todayPomodoros) || 0;
+            this.todayBreaks = Number(msg.todayBreaks) || 0;
+            this.todayKbSets = Number(msg.todayKbSets) || 0;
+            this.todayKbReps = Number(msg.todayKbReps) || 0;
+            this.todayKbVolKg = Number(msg.todayKbVolKg) || 0;
+            if (msg.kbWeightKg) this.kbWeightKg = Number(msg.kbWeightKg) || this.kbWeightKg;
+            this.stressVal = msg.stressVal ? Number(msg.stressVal) : 0;
+            this.stressLevel = msg.stressLevel || "none";
+            this.stressHint = msg.stressHint || "";
+            this.stressRecMin = Number(msg.stressRecMin) || 0;
+            if (!this.focusRunning && !this.userPickedDur && this.stressLevel === "warn" && this.stressRecMin === 15 && this.presetMin > 15) {
+              this.presetMin = 15;
             }
-            this.scheduleIdleAutoExit(IDLE_AUTO_EXIT_MS);
-            this.buzz("short");
-            this.showToast(pa.title);
-          } else if (_expiredWakeTimer && !this.isSessionBusy() && _idleDeadlineMs > 0 && Date.now() >= _idleDeadlineMs) {
-            this.exitToWatchface();
-            return;
+            if (this.stressLevel !== "high") this.stressWarnedOnce = false;
+            if (msg.lastFocusScore && msg.lastFocusScore.score !== undefined) {
+              const sc = msg.lastFocusScore;
+              this.lastScoreText = "上次 " + sc.score + "分(" + (sc.grade || "A") + ") · " + (sc.relLabel || "");
+              this.lastScoreSub = sc.summary || "";
+            }
+            if (msg.active && msg.active.endTsMs && msg.active.endTsMs > Date.now()) {
+              this.focusEndTsMs = msg.active.endTsMs;
+              this.focusRunning = true;
+              this.cancelIdleAutoExit();
+              this.ensureFocusTicker();
+            } else if (this.focusRunning && this.focusEndTsMs <= Date.now()) {
+              this.focusRunning = false;
+              this.focusEndTsMs = 0;
+            }
+            if (msg.pendingAlert && msg.pendingAlert.title) {
+              const pa = msg.pendingAlert;
+              this.alertTitle = pa.title || "";
+              this.alertBody = pa.body || "";
+              if (pa.tab && this.breakPhase !== "running" && this.kbPhase !== "running") this.tab = pa.tab;
+              this.scheduleIdleAutoExit(IDLE_AUTO_EXIT_MS);
+              this.buzz("short");
+              this.showToast(pa.title);
+            } else if (_expiredWakeTimer && !this.isSessionBusy() && _idleDeadlineMs > 0 && Date.now() >= _idleDeadlineMs) {
+              this.exitToWatchface();
+              return;
+            }
+            this.saveLocal();
+            this.refreshFocusDisplay();
+            if (msg.actionResult) this.showToast(msg.actionResult);
           }
-          this.saveLocal();
-          this.refreshFocusDisplay();
-          if (msg.actionResult) this.showToast(msg.actionResult);
-        }
-      }
-    });
+        } catch (e) {}
+      };
+    } catch (e) { this.connStatus = "本地"; }
   },
 
   sendCmd(data) {
-    sendInterconnectJson(this.conn, data);
+    if (!this.conn) return;
+    try { this.conn.send({ data: data }); } catch (e) {}
   },
 
   syncFocusState() {
