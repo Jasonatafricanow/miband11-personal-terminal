@@ -446,28 +446,33 @@ class HealthRawStore:
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(device_id, start_ts_ms) DO UPDATE SET
             wakeup_ts_ms   = CASE
-                               WHEN sleep_sessions.source = 'manual_calibrated' AND excluded.source != 'manual_calibrated'
+                               WHEN sleep_sessions.source IN ('manual_calibrated', 'algo_calibrated')
+                                 AND excluded.source NOT IN ('manual_calibrated', 'algo_calibrated')
                                THEN sleep_sessions.wakeup_ts_ms
                                ELSE COALESCE(excluded.wakeup_ts_ms, sleep_sessions.wakeup_ts_ms)
                              END,
             into_bed_ts_ms = COALESCE(sleep_sessions.into_bed_ts_ms, excluded.into_bed_ts_ms),
             wake_date      = CASE
-                               WHEN sleep_sessions.source = 'manual_calibrated' AND excluded.source != 'manual_calibrated'
+                               WHEN sleep_sessions.source IN ('manual_calibrated', 'algo_calibrated')
+                                 AND excluded.source NOT IN ('manual_calibrated', 'algo_calibrated')
                                THEN sleep_sessions.wake_date
                                ELSE excluded.wake_date
                              END,
             is_awake       = CASE
-                               WHEN sleep_sessions.source = 'manual_calibrated' AND excluded.source != 'manual_calibrated'
+                               WHEN sleep_sessions.source IN ('manual_calibrated', 'algo_calibrated')
+                                 AND excluded.source NOT IN ('manual_calibrated', 'algo_calibrated')
                                THEN sleep_sessions.is_awake
                                ELSE excluded.is_awake
                              END,
             total_min      = CASE
-                               WHEN sleep_sessions.source = 'manual_calibrated' AND excluded.source != 'manual_calibrated'
+                               WHEN sleep_sessions.source IN ('manual_calibrated', 'algo_calibrated')
+                                 AND excluded.source NOT IN ('manual_calibrated', 'algo_calibrated')
                                THEN sleep_sessions.total_min
                                ELSE COALESCE(excluded.total_min, sleep_sessions.total_min)
                              END,
             deep_min       = CASE
-                               WHEN sleep_sessions.source = 'manual_calibrated' AND excluded.source != 'manual_calibrated'
+                               WHEN sleep_sessions.source IN ('manual_calibrated', 'algo_calibrated')
+                                 AND excluded.source NOT IN ('manual_calibrated', 'algo_calibrated')
                                THEN sleep_sessions.deep_min
                                WHEN (COALESCE(excluded.deep_min, 0) + COALESCE(excluded.light_min, 0) + COALESCE(excluded.rem_min, 0)) > 0
                                  AND (COALESCE(excluded.deep_min, 0) + COALESCE(excluded.light_min, 0) + COALESCE(excluded.rem_min, 0))
@@ -476,7 +481,8 @@ class HealthRawStore:
                                ELSE COALESCE(sleep_sessions.deep_min, excluded.deep_min)
                              END,
             light_min      = CASE
-                               WHEN sleep_sessions.source = 'manual_calibrated' AND excluded.source != 'manual_calibrated'
+                               WHEN sleep_sessions.source IN ('manual_calibrated', 'algo_calibrated')
+                                 AND excluded.source NOT IN ('manual_calibrated', 'algo_calibrated')
                                THEN sleep_sessions.light_min
                                WHEN (COALESCE(excluded.deep_min, 0) + COALESCE(excluded.light_min, 0) + COALESCE(excluded.rem_min, 0)) > 0
                                  AND (COALESCE(excluded.deep_min, 0) + COALESCE(excluded.light_min, 0) + COALESCE(excluded.rem_min, 0))
@@ -485,7 +491,8 @@ class HealthRawStore:
                                ELSE COALESCE(sleep_sessions.light_min, excluded.light_min)
                              END,
             rem_min        = CASE
-                               WHEN sleep_sessions.source = 'manual_calibrated' AND excluded.source != 'manual_calibrated'
+                               WHEN sleep_sessions.source IN ('manual_calibrated', 'algo_calibrated')
+                                 AND excluded.source NOT IN ('manual_calibrated', 'algo_calibrated')
                                THEN sleep_sessions.rem_min
                                WHEN (COALESCE(excluded.deep_min, 0) + COALESCE(excluded.light_min, 0) + COALESCE(excluded.rem_min, 0)) > 0
                                  AND (COALESCE(excluded.deep_min, 0) + COALESCE(excluded.light_min, 0) + COALESCE(excluded.rem_min, 0))
@@ -494,7 +501,8 @@ class HealthRawStore:
                                ELSE COALESCE(sleep_sessions.rem_min, excluded.rem_min)
                              END,
             awake_min      = CASE
-                               WHEN sleep_sessions.source = 'manual_calibrated' AND excluded.source != 'manual_calibrated'
+                               WHEN sleep_sessions.source IN ('manual_calibrated', 'algo_calibrated')
+                                 AND excluded.source NOT IN ('manual_calibrated', 'algo_calibrated')
                                THEN sleep_sessions.awake_min
                                WHEN (COALESCE(excluded.deep_min, 0) + COALESCE(excluded.light_min, 0) + COALESCE(excluded.rem_min, 0)) > 0
                                  AND (COALESCE(excluded.deep_min, 0) + COALESCE(excluded.light_min, 0) + COALESCE(excluded.rem_min, 0))
@@ -503,7 +511,8 @@ class HealthRawStore:
                                ELSE COALESCE(sleep_sessions.awake_min, excluded.awake_min)
                              END,
             hrv_avg        = CASE
-                               WHEN sleep_sessions.source = 'manual_calibrated' AND excluded.source != 'manual_calibrated'
+                               WHEN sleep_sessions.source IN ('manual_calibrated', 'algo_calibrated')
+                                 AND excluded.source NOT IN ('manual_calibrated', 'algo_calibrated')
                                  AND sleep_sessions.hrv_avg IS NOT NULL
                                THEN sleep_sessions.hrv_avg
                                WHEN sleep_sessions.hrv_min IS NOT NULL AND sleep_sessions.hrv_max IS NOT NULL
@@ -513,7 +522,8 @@ class HealthRawStore:
                                ELSE COALESCE(excluded.hrv_avg, sleep_sessions.hrv_avg)
                              END,
             hrv_min        = CASE
-                               WHEN sleep_sessions.source = 'manual_calibrated' AND excluded.source != 'manual_calibrated'
+                               WHEN sleep_sessions.source IN ('manual_calibrated', 'algo_calibrated')
+                                 AND excluded.source NOT IN ('manual_calibrated', 'algo_calibrated')
                                  AND sleep_sessions.hrv_min IS NOT NULL
                                THEN sleep_sessions.hrv_min
                                WHEN sleep_sessions.hrv_min IS NOT NULL AND excluded.hrv_min IS NOT NULL
@@ -521,7 +531,8 @@ class HealthRawStore:
                                ELSE COALESCE(excluded.hrv_min, sleep_sessions.hrv_min)
                              END,
             hrv_max        = CASE
-                               WHEN sleep_sessions.source = 'manual_calibrated' AND excluded.source != 'manual_calibrated'
+                               WHEN sleep_sessions.source IN ('manual_calibrated', 'algo_calibrated')
+                                 AND excluded.source NOT IN ('manual_calibrated', 'algo_calibrated')
                                  AND sleep_sessions.hrv_max IS NOT NULL
                                THEN sleep_sessions.hrv_max
                                WHEN sleep_sessions.hrv_max IS NOT NULL AND excluded.hrv_max IS NOT NULL
@@ -529,7 +540,8 @@ class HealthRawStore:
                                ELSE COALESCE(excluded.hrv_max, sleep_sessions.hrv_max)
                              END,
             source         = CASE
-                               WHEN sleep_sessions.source = 'manual_calibrated' AND excluded.source != 'manual_calibrated'
+                               WHEN sleep_sessions.source IN ('manual_calibrated', 'algo_calibrated')
+                                 AND excluded.source NOT IN ('manual_calibrated', 'algo_calibrated')
                                THEN sleep_sessions.source
                                ELSE excluded.source
                              END,
@@ -537,9 +549,9 @@ class HealthRawStore:
         """
         with self._connect() as conn:
             # Guard against incoming raw BLE/SPP rows whose start_ts_ms shifted relative to an
-            # existing manual_calibrated session (e.g. band re-syncs truncated 02:48->05:34 after
-            # we calibrated it to 01:55->05:57). Skipping overlapping non-calibrated rows prevents
-            # ghost duplicate rows from reappearing in sleep_sessions.
+            # existing manual_calibrated / algo_calibrated session (e.g. band re-syncs truncated
+            # 02:48->05:34 after we calibrated it to 01:55->05:57). Skipping overlapping raw rows
+            # prevents ghost duplicate rows from reappearing in sleep_sessions.
             dev_ids = sorted({item[0] for item in batch})
             cal_ranges: dict[str, list[tuple[int, int]]] = {}
             for dev in dev_ids:
@@ -547,7 +559,7 @@ class HealthRawStore:
                     """
                     SELECT start_ts_ms, wakeup_ts_ms, total_min
                     FROM sleep_sessions
-                    WHERE device_id = ? AND source = 'manual_calibrated'
+                    WHERE device_id = ? AND source IN ('manual_calibrated', 'algo_calibrated')
                     """,
                     (dev,),
                 ).fetchall()
@@ -562,7 +574,7 @@ class HealthRawStore:
             for item in batch:
                 dev, st_ms, wk_ms = item[0], int(item[1]), item[2]
                 t_min, src = item[6], item[14]
-                if src != "manual_calibrated" and cal_ranges.get(dev):
+                if src not in ("manual_calibrated", "algo_calibrated") and cal_ranges.get(dev):
                     eff_wk = int(wk_ms) if wk_ms is not None else (st_ms + max(1, int(t_min or 60)) * 60_000)
                     overlaps_cal = any(
                         st_ms < c_wk and eff_wk > c_st for c_st, c_wk in cal_ranges[dev]
@@ -592,6 +604,7 @@ class HealthRawStore:
         hrv_max: int | None = None,
         stages: Iterable[SleepStageRow] | None = None,
         client_record_id: str | None = None,
+        source_label: str = "manual_calibrated",
     ) -> dict[str, Any]:
         """Calibrate a sleep session's boundaries/stages and protect it from automatic overwrite.
 
@@ -604,6 +617,7 @@ class HealthRawStore:
         wk_ms = int(wakeup_ts_ms)
         if wk_ms <= st_ms:
             raise ValueError("wakeup_ts_ms must be greater than start_ts_ms")
+        eff_source = source_label if source_label in ("manual_calibrated", "algo_calibrated") else "manual_calibrated"
         eff_total = int(total_min) if total_min is not None else max(1, int(round((wk_ms - st_ms) / 60_000.0)))
         now = utc_now_iso()
         stage_list = list(stages) if stages is not None else None
@@ -715,7 +729,7 @@ class HealthRawStore:
                     device_id, start_ts_ms, wakeup_ts_ms, into_bed_ts_ms, wake_date,
                     is_awake, total_min, deep_min, light_min, rem_min, awake_min,
                     hrv_avg, hrv_min, hrv_max, client_record_id, source, updated_at
-                ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual_calibrated', ?)
+                ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(device_id, start_ts_ms) DO UPDATE SET
                     wakeup_ts_ms     = excluded.wakeup_ts_ms,
                     into_bed_ts_ms   = excluded.into_bed_ts_ms,
@@ -730,7 +744,7 @@ class HealthRawStore:
                     hrv_min          = excluded.hrv_min,
                     hrv_max          = excluded.hrv_max,
                     client_record_id = excluded.client_record_id,
-                    source           = 'manual_calibrated',
+                    source           = excluded.source,
                     updated_at       = excluded.updated_at
                 """,
                 (
@@ -748,6 +762,7 @@ class HealthRawStore:
                     eff_hrv_min,
                     eff_hrv_max,
                     eff_client_id,
+                    eff_source,
                     now,
                 ),
             )

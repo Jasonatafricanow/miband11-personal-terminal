@@ -763,3 +763,115 @@ def test_empirical_psg_transition_matrix_and_trans_weight_sensitivity() -> None:
     path_heavy_tw = viterbi_decode_sleep_stages(emissions, trans_weight=2.0)
     assert STAGE_CODE_AWAKE in path_light_tw[14:16]
     assert path_heavy_tw[14:16].count(STAGE_CODE_AWAKE) <= path_light_tw[14:16].count(STAGE_CODE_AWAKE)
+
+
+def test_auto_calibrate_recent_sleep_and_overwrite_protection(tmp_path: Path) -> None:
+    from miband_sync.sleep_calibrator import auto_calibrate_recent_sleep_sessions
+
+    cfg = Config.from_env(tmp_path)
+    store = HealthRawStore(cfg.raw_db_path)
+
+    # Seed an unstaged 3h firmware sleep (14:10..17:10) with realistic HR/HRV activity minutes
+    st_ms = _ts_ms(2026, 12, 17, 14, 10)
+    wk_ms = _ts_ms(2026, 12, 17, 17, 10)
+    store.upsert_sleep_sessions(
+        [
+            SleepSessionRow(
+                device_id=cfg.device_id,
+                start_ts_ms=st_ms,
+                wakeup_ts_ms=wk_ms,
+                into_bed_ts_ms=st_ms,
+                wake_date="2026-12-17",
+                is_awake=1,
+                total_min=180,
+                deep_min=0,
+                light_min=0,
+                rem_min=0,
+                awake_min=0,
+                hrv_avg=52,
+                hrv_min=25,
+                hrv_max=74,
+                source="mobile_spp",
+            )
+        ]
+    )
+    act_rows = []
+    for m in range(180):
+        hr = 58 if 20 <= m < 65 else (66 if 100 <= m < 135 else 62)
+        act_rows.append(
+            ActivityMinuteRow(
+                device_id=cfg.device_id,
+                ts_ms=st_ms + m * 60_000,
+                local_date="2026-12-17",
+                steps=0,
+                heart_rate=hr,
+                spo2=None,
+                stress=18,
+                distance_cm=0,
+                active_calories=0,
+                energy=0,
+                raw_intensity=0,
+                raw_kind=7,
+                source="mobile_spp",
+                is_worn=1,
+            )
+        )
+    store.upsert_activity_minutes(act_rows)
+
+    now_ms = _ts_ms(2026, 12, 17, 17, 25)
+    cals = auto_calibrate_recent_sleep_sessions(
+        store,
+        cfg.device_id,
+        tz=TZ,
+        raw_bin_dir=tmp_path / "raw_bin",
+        now_ms=now_ms,
+    )
+    assert len(cals) == 1
+    cal = cals[0]
+    assert cal["mode"] == "reconstruct"
+    assert cal["after"]["source"] == "algo_calibrated"
+    assert cal["after"]["stagesCount"] >= 2
+    assert (cal["after"]["deepMin"] or 0) + (cal["after"]["lightMin"] or 0) + (cal["after"]["remMin"] or 0) > 100
+    # Original Health Connect client_record_id preserved for zero-duplicate in-place replace
+    assert cal["recordId"] == f"miband11:sleep:{st_ms}"
+
+    # 1. Second auto-calibrate run must be a no-op (already `algo_calibrated`)
+    assert auto_calibrate_recent_sleep_sessions(
+        store, cfg.device_id, tz=TZ, raw_bin_dir=tmp_path / "raw_bin", now_ms=now_ms + 600_000
+    ) == []
+
+    # 2. Subsequent raw firmware re-sync (unstaged) must NOT overwrite `algo_calibrated`!
+    resync_written = store.upsert_sleep_sessions(
+        [
+            SleepSessionRow(
+                device_id=cfg.device_id,
+                start_ts_ms=st_ms,
+                wakeup_ts_ms=wk_ms,
+                into_bed_ts_ms=st_ms,
+                wake_date="2026-12-17",
+                is_awake=1,
+                total_min=180,
+                deep_min=0,
+                light_min=0,
+                rem_min=0,
+                awake_min=0,
+                hrv_avg=52,
+                hrv_min=None,
+                hrv_max=None,
+                source="mobile_spp",
+            )
+        ]
+    )
+    assert resync_written == 0
+    with store._connect() as conn:
+        rows_after = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM sleep_sessions WHERE device_id = ? AND start_ts_ms >= ?",
+                (cfg.device_id, st_ms - 3600_000),
+            ).fetchall()
+        ]
+    assert len(rows_after) == 1
+    assert rows_after[0]["source"] == "algo_calibrated"
+    assert (rows_after[0]["deep_min"] or 0) + (rows_after[0]["light_min"] or 0) + (rows_after[0]["rem_min"] or 0) > 100
+

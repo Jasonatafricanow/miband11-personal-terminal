@@ -1,6 +1,6 @@
 # 小米手环 11 去云端个人终端 — 完整开发与踩坑日志
 
-> 本文档完整记录从零接管 **Xiaomi Smart Band 11（`miwear.watch.q66cn` / 固件 `4.100.161`）** 到演进至 **项目主版本 `v2.2.0`（2026-12-17，全 19 个开发阶段，单测 `110 passed`）** 的全周期迭代、硬核踩坑全景复盘与后续路线（所有个人隐私标识已脱敏）。
+> 本文档完整记录从零接管 **Xiaomi Smart Band 11（`miwear.watch.q66cn` / 固件 `4.100.161`）** 到演进至 **项目主版本 `v2.2.0`（2026-12-17，全 19 个开发阶段，单测 `111 passed`）** 的全周期迭代、硬核踩坑全景复盘与后续路线（所有个人隐私标识已脱敏）。
 >
 > **版本口径说明**：
 > - **项目与后端主版本**：`v1.0.0 → v1.6.x`（NAS 蓝牙与腕端闭环）→ `v2.0.0`（手机无头 SPPv2 接管与 7 源时间轴）→ `v2.1.0`（AI Agent / MR-Mem 准入回滚治理闭环与工程清债）→ **`v2.2.0`**（Health Connect 全链路加固、MCP 3 工具收束、高频生理校准引擎、双基准临床 PSG 验证、Connected-GPS 步频耦合去噪与 Phone ⇄ NAS 自动接力）
@@ -31,7 +31,7 @@
 | **阶段十六** | `v1.6.0 – v1.6.2` | 2026-12-16 | 旗舰视觉与原生应用折叠、智能静息血氧开窗、2KB RPK 硬预算、10 文件分页安全 ACK、表盘 `v4.16` 距睡计时 | `56 passed` |
 | **阶段十七** | `v1.7.0 → v2.0.0` | 2026-12-16 | Android 纯 Kotlin `android-bridge` SPPv2 接管并退役 Gadgetbridge、Health Connect v2 + 睡眠 HRV + 原生「呼吸」正念拆包、7 源全天时间轴与血氧粘滞排障 | `80 passed` |
 | **阶段十八** | `v2.1.0` | 2026-12-16 | AI Agent 主动干预闭环、MR-Mem 准入/物理 `/v1/memory/purge` 回滚治理、全仓工程清债（`http_utils`/`web_console`/`rpk-shared`）、久坐防静默与 `desk_break` 微活动切分 | `93 passed` |
-| **阶段十九** | **`v2.2.0`** | **2026-12-17** | 睡眠分期防覆写 & 手机 `中枢 v1.4.15`（本地保险箱 + Connected-GPS 60s 断流根治 + 重连 `GET_SPO2` 巡检 + 亮屏免震/30s 防连震 + 零功耗亮灭屏埋点）、**`miband-mcp v2.2.0` 3 正交工具**、**双基准临床 PSG（Walch N=31 + SLPDB N=18 呼吸暂停）离线 LOSO 验证**、**`TYPE_SPORTS` 1 Hz `Details v9` + 步频耦合 ZUPT GPS 去噪**、**Phone ⇄ NAS 自动接力、电量打点与自适应卧床休息识别** | **`110 passed`** |
+| **阶段十九** | **`v2.2.0`** | **2026-12-17** | 睡眠分期防覆写 & 手机 `中枢 v1.4.15`（本地保险箱 + Connected-GPS 60s 断流根治 + 重连 `GET_SPO2` 巡检 + 亮屏免震/30s 防连震 + 零功耗亮灭屏埋点 + 睡眠校对自动原位更新 Health Connect）、**`miband-mcp v2.2.0` 3 正交工具**、**双基准临床 PSG（Walch N=31 + SLPDB N=18 呼吸暂停）离线 LOSO 验证**、**`TYPE_SPORTS` 1 Hz `Details v9` + 步频耦合 ZUPT GPS 去噪**、**Phone ⇄ NAS 自动接力、电量打点、自适应卧床识别与入库自动睡眠校对闭环** | **`111 passed`** |
 
 ---
 
@@ -429,7 +429,8 @@
 9. **Phone ⇄ NAS 自动主站接力租约 + 手机重连 `GET_SPO2` 巡检自愈（`中枢 v1.4.14` · `108 passed`）**：
    - **NAS 端自动 RFCOMM Ch5 租约仲裁（`daemon.py` + `cli.py`）**：新增 `evaluate_master_lease()`、`write_nas_master_state()` 与 `--phone-failover-timeout 1200`（默认 20 分钟）。手机桥在线时 NAS 守护进程静默保持 `STANDBY`（写 `nas_master_state.json`，零 RFCOMM 触碰、零抢链）；手机断连或心跳超 20 分钟自动拉起接管；手机恢复在线 15 秒内主动断链让权；已在 NAS 实机启动 `miband-ble-daemon.service` 并实证进入 `{"mode":"standby","reason":"phone_master_active"}`，补齐全生命周期状态机回归单测（`108 passed`）。
    - **Android 端重连 `GET_SPO2 (type=8, subtype=8)` 自愈巡检 + 通知防震动轰炸阀（`中枢 v1.4.14` / `android-bridge/`）**：补齐 `MiWearProto.encodeHealthGetSpo2()` / `decodeHealthSpo2Mode()` 与 `MiWearSppSession.getSpo2Mode()` 跨语言协议与单测，`BandBridgeService` 每次重连握手后主动查表并在非授权窗强关粘滞 `mode=2`；同步针对上午实机取证（87 分钟内微信连发 119 次、74% 间隔 `≤15s`）在 `BandNotificationFilter` 与 `BandNotificationListenerService` 新增 **手机亮屏自动静音（`PowerManager.isInteractive`）** 与 **同会话 30 秒防连震冷却（自动剥离未读数后缀，来电始终豁免）**，并随心跳向 NAS 上报 `notifCount` / `notifSuppressed`；NAS `mobile_bridge.py` 新增按电量变化/整点增量落盘的 `battery_history.jsonl` 及 `summarize_battery_history()`，全套单测增至 `109 passed`。
-   - **自适应个人心率基线「卧床休息 / 卧床刷手机 / 闭目静休」识别（`mobile_bridge.py` + `中枢 v1.4.15` · `110 passed`）**：基于当日睡中与书房办公实测心率自动计算个人静卧过渡带上限（实盘 12-17 睡中 64 vs 书房 90 → 阈值 `80.9 bpm`），叠加连续 ≥12m 零/低步数与腕动轻静门控，无需陀螺仪即精准补全全天 5 段共 218 分钟卧床休息（睡前躺平、醒后赖床、午睡前放松）；手机端 `中枢 v1.4.15` 新增零权限零射频唤醒 `PhoneScreenMonitor`（过滤 `<15s` 通知亮屏瞥视，随 3m 心跳静默捎带 `phone_screen_on/off`），在 NAS 自动拆分 `卧床刷手机` 与 `闭目静休`。
+   - **自适应个人心率基线「卧床休息 / 卧床刷手机 / 闭目静休」识别（`mobile_bridge.py` + `中枢 v1.4.15`）**：基于当日睡中与书房办公实测心率自动计算个人静卧过渡带上限（实盘 12-17 睡中 64 vs 书房 90 → 阈值 `80.9 bpm`），叠加连续 ≥12m 零/低步数与腕动轻静门控，无需陀螺仪即精准补全全天 5 段共 225 分钟卧床休息（睡前躺平、醒后赖床、午睡前放松）；手机端 `中枢 v1.4.15` 新增零权限零射频唤醒 `PhoneScreenMonitor`（过滤 `<15s` 通知亮屏瞥视，随 3m 心跳静默捎带 `phone_screen_on/off`），在 NAS 自动拆分 `卧床刷手机` 与 `闭目静休`。
+   - **全自动入库睡眠校对 → 手机原位重绘 Google Health 闭环（`sleep_calibrator.py` + `mobile_bridge.py` + `raw_store.py` + `中枢 v1.4.15` · `111 passed`）**：以后每次睡醒经手机桥上传 `raw-bin` 至 NAS 后，`ingest_mobile_raw_bins()` 立即调用 `auto_calibrate_recent_sleep_sessions()` 以我们自研 PSG 标定 HMM + 10ms IBI + 1Hz 腕动引擎自动优化校对原厂睡眠（写 `algo_calibrated` 并防后续旧包覆盖、保留无损回滚快照与原 `client_record_id`）；并在返回 `calibratedSleeps > 0` 时由手机 `BandBridgeService` 立即触发 `HealthConnectSyncManager.syncIncremental(forceReplaceSleep = true)`，自动先删后插把校对后的 4 阶段睡眠无重复原位更新至 Google Health Connect（同步实机校准当日下午 `14:10→17:11` 3h 无分期睡眠，输出 `D=37/L=98/R=40/W=6` 完整 19 段两周期结构）。
 
 ---
 

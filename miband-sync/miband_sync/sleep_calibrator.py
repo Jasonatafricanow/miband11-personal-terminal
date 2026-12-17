@@ -722,6 +722,8 @@ def apply_sleep_calibration(
     new_wakeup_ts_ms: int | None = None,
     mode: str = "auto",
     raw_bin_dir: Path | str | None = None,
+    source_label: str = "manual_calibrated",
+    prefer_self_algorithm: bool = False,
 ) -> dict[str, Any]:
     """Calibrate an existing sleep session's boundaries and/or stages using persisted raw telemetry.
 
@@ -799,13 +801,29 @@ def apply_sleep_calibration(
         hrv_max = orig.get("hrv_max")
 
     span_min = max(1, int(round((eff_wake - eff_start) / 60_000.0)))
+    eff_start_min = eff_start // 60_000
+    eff_end_min = eff_wake // 60_000
+    ibi_cov = sum(1 for m in (v6_hf.get("ibiByMin") or {}) if eff_start_min <= m < eff_end_min)
+    mot_cov = sum(1 for m in (v6_hf.get("motion1hzByMin") or {}) if eff_start_min <= m < eff_end_min)
+
     eff_mode = mode.strip().lower()
     if eff_mode == "auto":
-        if not fw_stages:
+        has_long_fw_awake = False
+        for i_fw, fws in enumerate(fw_stages):
+            if int(fws.get("stage_code") or 0) == STAGE_CODE_AWAKE:
+                t_a = int(fws["ts_ms"])
+                t_b = int(fw_stages[i_fw + 1]["ts_ms"]) if (i_fw + 1 < len(fw_stages)) else orig_wake
+                if (t_b - t_a) >= 10 * 60_000:
+                    has_long_fw_awake = True
+                    break
+        sig_boundary_shift = (orig_start - eff_start) >= 5 * 60_000 or (eff_wake - orig_wake) >= 5 * 60_000
+        if not fw_stages or sig_boundary_shift:
+            eff_mode = "reconstruct"
+        elif prefer_self_algorithm and (ibi_cov >= 25 or mot_cov >= 25 or len(act_rows) >= 30):
             eff_mode = "reconstruct"
         else:
             fw_awake = int(orig.get("awake_min") or 0)
-            eff_mode = "dehysteresis" if (fw_awake / float(span_min)) > 0.15 else "boundaries_only"
+            eff_mode = "dehysteresis" if ((fw_awake / float(span_min)) > 0.10 or has_long_fw_awake) else "boundaries_only"
 
     new_stages: list[SleepStageRow] | None = None
     deep_min = orig.get("deep_min")
@@ -839,11 +857,6 @@ def apply_sleep_calibration(
         deep_min, light_min, rem_min, awake_min = totals["deep"], totals["light"], totals["rem"], totals["awake"]
         net_sleep_min = max(1, deep_min + light_min + rem_min)
 
-    eff_start_min = eff_start // 60_000
-    eff_end_min = eff_wake // 60_000
-    ibi_cov = sum(1 for m in (v6_hf.get("ibiByMin") or {}) if eff_start_min <= m < eff_end_min)
-    mot_cov = sum(1 for m in (v6_hf.get("motion1hzByMin") or {}) if eff_start_min <= m < eff_end_min)
-
     wake_date = datetime.fromtimestamp(eff_wake / 1000.0, tz=timezone.utc).astimezone(tz).strftime("%Y-%m-%d")
     preserved_record_id = str(orig.get("client_record_id") or f"miband11:sleep:{orig_start}")
     updated = store.calibrate_sleep_session(
@@ -861,6 +874,7 @@ def apply_sleep_calibration(
         hrv_max=hrv_max,
         stages=new_stages,
         client_record_id=preserved_record_id,
+        source_label=source_label,
     )
     return {
         "ok": True,
@@ -887,6 +901,7 @@ def apply_sleep_calibration(
         "after": {
             "startTsMs": eff_start,
             "wakeupTsMs": eff_wake,
+            "wakeDate": wake_date,
             "spanMin": span_min,
             "totalMin": updated.get("total_min"),
             "deepMin": updated.get("deep_min"),
@@ -897,5 +912,80 @@ def apply_sleep_calibration(
             "hrvMin": updated.get("hrv_min"),
             "hrvMax": updated.get("hrv_max"),
             "stagesCount": len(new_stages) if new_stages is not None else len(fw_stages),
+            "source": source_label,
         },
     }
+
+
+def auto_calibrate_recent_sleep_sessions(
+    store: HealthRawStore,
+    device_id: str,
+    *,
+    tz: ZoneInfo,
+    raw_bin_dir: Path | str | None = None,
+    lookback_hours: float = 36.0,
+    settle_min: int = 5,
+    now_ms: int | None = None,
+) -> list[dict[str, Any]]:
+    """Automatically run our PSG-calibrated HMM + 1 Hz + 10 ms IBI sleep engine on newly ingested raw sessions.
+
+    - Never overwrites existing `manual_calibrated` or `algo_calibrated` sessions.
+    - Waits until `wakeup_ts_ms` is at least `settle_min` in the past and sufficient minute activity
+      or `SleepDetails v6` high-frequency evidence is present in the store.
+    - Always snapshots pre-calibration state into `sleep_calibration_history` (lossless rollback) and
+      preserves original `client_record_id` so Android Health Connect updates in-place with zero duplicates.
+    """
+    cur_ms = int(datetime.now(timezone.utc).timestamp() * 1000) if now_ms is None else int(now_ms)
+    since_ms = cur_ms - int(float(lookback_hours) * 3600_000)
+    settle_cutoff_ms = cur_ms - max(0, int(settle_min)) * 60_000
+
+    with store._connect() as conn:
+        candidates = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT start_ts_ms, wakeup_ts_ms, total_min, source
+                FROM sleep_sessions
+                WHERE device_id = ?
+                  AND COALESCE(wakeup_ts_ms, start_ts_ms) >= ?
+                  AND COALESCE(wakeup_ts_ms, start_ts_ms) <= ?
+                  AND source NOT IN ('manual_calibrated', 'algo_calibrated')
+                ORDER BY start_ts_ms ASC
+                """,
+                (device_id, since_ms, settle_cutoff_ms),
+            ).fetchall()
+        ]
+
+    eff_raw_bin_dir = Path(raw_bin_dir) if raw_bin_dir else (store.db_path.parent / "raw_bin")
+    results: list[dict[str, Any]] = []
+    for cand in candidates:
+        st_ms = int(cand["start_ts_ms"])
+        wk_ms = int(cand["wakeup_ts_ms"] or (st_ms + int(cand.get("total_min") or 0) * 60_000))
+        span_min = max(0, int(round((wk_ms - st_ms) / 60_000.0)))
+        if span_min < 25:
+            continue
+        act_rows, _ = store.get_activity_window(device_id, st_ms, wk_ms)
+        v6_hf = load_v6_highfreq_for_window(eff_raw_bin_dir, st_ms, wk_ms)
+        st_m = st_ms // 60_000
+        wk_m = wk_ms // 60_000
+        v6_cov = max(
+            sum(1 for m in (v6_hf.get("ibiByMin") or {}) if st_m <= m < wk_m),
+            sum(1 for m in (v6_hf.get("motion1hzByMin") or {}) if st_m <= m < wk_m),
+        )
+        if len(act_rows) < max(15, int(span_min * 0.45)) and v6_cov < max(15, int(span_min * 0.30)):
+            continue
+        try:
+            res = apply_sleep_calibration(
+                store,
+                device_id,
+                tz=tz,
+                raw_start_ts_ms=st_ms,
+                mode="auto",
+                raw_bin_dir=eff_raw_bin_dir,
+                source_label="algo_calibrated",
+                prefer_self_algorithm=True,
+            )
+            results.append(res)
+        except Exception:
+            continue
+    return results
