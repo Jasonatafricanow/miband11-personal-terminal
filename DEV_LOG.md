@@ -1,6 +1,6 @@
 # 小米手环 11 去云端个人终端 — 完整开发与踩坑日志
 
-> 本文档完整记录从零接管 **Xiaomi Smart Band 11（`miwear.watch.q66cn` / 固件 `4.100.161`）** 到演进至 **项目主版本 `v2.2.0`（2026-12-17，全 19 个开发阶段，单测 `95 passed`）** 的全周期迭代、硬核踩坑全景复盘与后续路线（所有个人隐私标识已脱敏）。
+> 本文档完整记录从零接管 **Xiaomi Smart Band 11（`miwear.watch.q66cn` / 固件 `4.100.161`）** 到演进至 **项目主版本 `v2.2.0`（2026-12-17，全 19 个开发阶段，单测 `98 passed`）** 的全周期迭代、硬核踩坑全景复盘与后续路线（所有个人隐私标识已脱敏）。
 >
 > **版本口径说明**：
 > - **项目与后端主版本**：`v1.0.0 → v1.6.x`（NAS 蓝牙与腕端闭环）→ `v2.0.0`（手机无头 SPPv2 接管与 7 源时间轴）→ `v2.1.0`（AI Agent / MR-Mem 准入回滚治理闭环与工程清债）→ **`v2.2.0`**（Health Connect 全链路加固、MCP 3 工具收束与生理证据睡眠校准引擎）
@@ -31,7 +31,7 @@
 | **阶段十六** | `v1.6.0 – v1.6.2` | 2026-12-16 | 旗舰视觉与原生应用折叠、智能静息血氧开窗、2KB RPK 硬预算、10 文件分页安全 ACK、表盘 `v4.16` 距睡计时 | `56 passed` |
 | **阶段十七** | `v1.7.0 → v2.0.0` | 2026-12-16 | Android 纯 Kotlin `android-bridge` SPPv2 接管并退役 Gadgetbridge、Health Connect v2 + 睡眠 HRV + 原生「呼吸」正念拆包、7 源全天时间轴与血氧粘滞排障 | `80 passed` |
 | **阶段十八** | `v2.1.0` | 2026-12-16 | AI Agent 主动干预闭环、MR-Mem 准入/物理 `/v1/memory/purge` 回滚治理、全仓工程清债（`http_utils`/`web_console`/`rpk-shared`）、久坐防静默与 `desk_break` 微活动切分 | `93 passed` |
-| **阶段十九** | **`v2.2.0`** | **2026-12-17** | 睡眠分期防覆写修复 & 手机 `中枢 v1.4.12` 本地 `.bin` 保险箱、**`miband-mcp v2.2.0` 9→3 正交工具收束**、**生理证据睡眠边界校准 / 去微觉醒滞回 / 4 阶段重建引擎（`sleep_calibrator.py`）与防重叠回滚护栏** | **`95 passed`** |
+| **阶段十九** | **`v2.2.0`** | **2026-12-17** | 睡眠分期防覆写修复 & 手机 `中枢 v1.4.12` 本地 `.bin` 保险箱、**`miband-mcp v2.2.0` 9→3 正交工具收束**、**`v6` 隐藏逐拍 IBI (`0x01`) + 1Hz 腕动 (`0x00`) 解码、HMM Viterbi 睡眠校准与 Plews `LnRMSSD` / 14 天 `SRI`** | **`98 passed`** |
 
 ---
 
@@ -407,8 +407,13 @@
      - **去微觉醒滞回（`dehysteresis`）**：针对手环偶发震动/翻身后长达 18–33 分钟的假性 `AWAKE` 粘滞，逐分钟核查步数、腕动强度与心率，保留真实起身/翻身微醒片段，将其余零步低心率静卧段恢复为 `LIGHT`（实测 12-16 睡眠表观清醒由 `113m / 33.4%` 校准回真实 `6m / 1.8%`，净睡 `332m` 并完整保留全段 HRV `55ms [21–81]`）；
      - **边界补齐与 4 阶段生理重建（`detect_calibrated_boundaries` + `reconstruct`）**：结合睡前呼吸正念结束时刻、分钟级心率/运动/压力、`raw_kind=7` 及 10 分钟级睡眠 HRV RMSSD，自动前后扫回被固件漏记的入睡/醒来窗口并重建 `DEEP / LIGHT / REM / AWAKE` 分期（实测 12-17 由固件截断的 `02:48→05:34 / 166m 无分期` 校准为 `01:53→05:57 / 244m`，深睡 `49m (20.1%)`、浅睡 `130m (53.3%)`、REM `65m (26.6%)`、完整 13 点 HRV `46ms (21–78)`，顺利跨过 3 小时主睡眠周期阈值并安全保留当日已打卡饮水记录）。
    - **防回滚、防重叠重复与 Health Connect 原位替换**：`raw_store.py` 新增 `manual_calibrated` 时间区间重叠护栏与 `algo_calibrated` 分期保护（实机模拟重新同步旧截断包 `02:48→05:34` 返回 `0` 行不产生幽灵重复），并持久化保留原 `client_record_id` 使手机端 `中枢 v1.4.12` 自动先删后插完成 Google Health 原位更新；提供 CLI `calibrate-sleep` 与 HTTP `POST /api/mobile/sleep/calibrate`，新增 `tests/test_sleep_calibrator.py`，全套单测增至 **`95 passed`**。
-4. **文档与契约全面收口（非破坏性声明 + 一致性对齐）**：
-   - 在 README 顶部补充双语「非破坏性、100% 可逆与原厂边界声明」（零硬刷固件、重装官方 App 即可恢复出厂）；统一 `README.md`、`DEV_LOG.md` 与 `docs/AI_AGENT_CLOSED_LOOP.md` 的项目主版本（`v2.2.0`）、MCP 协议版本（`miband-mcp v2.2.0` / 3 工具）、测试基线（`95 passed`）与已闭环卡点状态。
+4. **隐藏高频信号开采 + HMM Viterbi v2 + 运动科学恢复度与昼夜节律指标落地（`v6_highfreq.py` / `sleep_calibrator.py` / `intervention_agent.py`）**：
+   - **逆向开采 `SleepDetails v6` 隐藏高频遥测（零额外耗电）**：在 NAS 既有 `00_08_01_v6.bin` `fb fa fc ff` 扩展块中证实并解码两路高频原生流——**`type=0x01` 逐拍 PPG IBI（10 ms 精度，每 10 分钟块累加耗时精确 `596.8–597.8s`，时间戳验证为块起始点 MAE `1.22 bpm`）** 与 **`type=0x00` 1 Hz 2-bit 腕动/姿态流（150B=600s，`2=静卧/1=微动/0=翻身`）**；新增零依赖纯 Python `v6_highfreq.py` 提取频域 `LF/HF`、`HF_norm`、Poincaré `SD1/SD2` 及 RSA/EDR 衍生呼吸率与规律度（实机 12-17 夜间平均呼吸率 `11.7 bpm [9.1..18.1]`）。
+   - **升级 HMM + Viterbi 全局 4 阶段解码（`sleep_calibrator.py` v2）**：用生理转移矩阵（强惩罚 `AWAKE→REM`、`DEEP→REM`、`REM→DEEP`）+ Borbély 双过程超日节律先验替代独立 5 分钟窗，实机重跑 12-17（融合 87m 逐拍 IBI + 180m 1Hz 腕动）消除醒前虚假深睡段，输出 `01:53→05:57 / 244m`（深 `67m` · 浅 `110m` · REM `67m` · 清醒 `0m`，13 段）；新增 `compute_cohen_kappa()` 并在 12-13/14/15 完整原厂夜跑通内部自检。
+   - **运动科学 `LnRMSSD` (7d SWC/CV) + 14 天睡眠规律指数 `SRI`**：依据 *Plews & Buchheit* 体系接入自然对数 `LnRMSSD`、7 日滚动均值/变异系数 `CV` 与个人最小有意义变化带 `SWC (±0.5 SD)`（实机 12-17 `LnRMSSD 3.829 vs SWC_low 3.997, z=-2.61, 7d CV 2.38%` 成功捕获此前固定 `-20%` 阈值漏掉的 `-19.6%` 自主神经抑制）；依据 *Phillips (2017) / Windred (2024)* 接入无边界畸变的连续 24h 匹配 `SRI (0–100)` 与循环睡眠中点标准差（实机 12-17 `SRI=31.4`, 中点漂移 `284.8 min`），全套单测增至 **`98 passed`**。
+   - **外部 PSG 离线验证前期就绪**：已将 PhysioNet 开源临床黄金基准数据集 **Walch Sleep-Accel (2019, 31 例 Apple Watch + 30s PSG, 125 文件 / 2.35 GB)** 全量下载至独立研究目录并通过 100% SHA-256 校验，下一步将按小米手环 11 量化精度开展离线 PSG 交叉验证。
+5. **文档与契约全面收口（非破坏性声明 + 一致性对齐）**：
+   - 在 README 顶部补充双语「非破坏性、100% 可逆与原厂边界声明」（零硬刷固件、重装官方 App 即可恢复出厂）；统一 `README.md`、`DEV_LOG.md` 与 `docs/AI_AGENT_CLOSED_LOOP.md` 的项目主版本（`v2.2.0`）、MCP 协议版本（`miband-mcp v2.2.0` / 3 工具）、测试基线（`98 passed`）与已闭环卡点状态。
 
 ---
 

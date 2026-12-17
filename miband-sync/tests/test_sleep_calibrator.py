@@ -7,6 +7,11 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from miband_sync.config import Config
+from miband_sync.intervention_agent import (
+    compute_ewma_readiness,
+    compute_hrv_autonomic_metrics,
+    compute_sleep_regularity_index,
+)
 from miband_sync.mobile_bridge import export_health_connect_delta
 from miband_sync.raw_store import (
     ActivityMinuteRow,
@@ -22,8 +27,15 @@ from miband_sync.sleep_calibrator import (
     STAGE_CODE_LIGHT,
     STAGE_CODE_REM,
     apply_sleep_calibration,
+    compute_cohen_kappa,
     detect_calibrated_boundaries,
     find_sleep_start_for_date,
+    reconstruct_physiological_stages,
+    viterbi_decode_sleep_stages,
+)
+from miband_sync.v6_highfreq import (
+    extract_minute_ibi_features,
+    parse_v6_highfreq_blocks,
 )
 
 TZ = ZoneInfo("Asia/Shanghai")
@@ -307,3 +319,161 @@ def test_truncated_sleep_boundary_extension_reconstruct_and_overwrite_guard(tmp_
     assert sl_exp["wakeupTsMs"] == _ts_ms(2026, 12, 17, 5, 57)
     stage_names = {s["stageName"] for s in sl_exp["stages"]}
     assert {"DEEP", "LIGHT", "REM"}.issubset(stage_names)
+
+
+def test_v6_highfreq_ibi_rsa_and_1hz_motion_parsing() -> None:
+    import math
+    import struct
+    import zlib
+
+    # Build a realistic synthetic 00_08_01_v6.bin containing:
+    # 1) A type=0x00 1Hz 2-bit wrist motion block (150B = 600s: first 120s active 0x00, rest still 0xAA)
+    # 2) A type=0x01 beat-to-beat 10ms IBI block with clean 0.25 Hz (15 bpm) RSA sinusoidal modulation
+    ts0 = _ts_ms(2026, 12, 17, 2, 0) // 1000
+    buf = bytearray(b"\x00" * 70)
+
+    # 0x00 1Hz motion block (150 bytes = 600s)
+    mot_payload = bytes([0x00] * 30 + [0xAA] * 120)
+    buf += b"\xfb\xfa\xfc\xff" + bytes([17]) + struct.pack("<Q", ts0 * 10**9) + bytes([0x00, 0x00]) + struct.pack(">H", len(mot_payload))
+    buf += mot_payload
+
+    # 0x01 beat-to-beat IBI block (600 beats ~10 min at 60 bpm + 0.25Hz RSA wave -> 15 breaths/min)
+    ibi_bytes = bytearray()
+    t_cum = 0.0
+    for _ in range(600):
+        ibi_ms = 1000.0 + 40.0 * math.sin(2.0 * math.pi * 0.25 * t_cum)
+        ibi_bytes.append(int(round(ibi_ms / 10.0)))
+        t_cum += ibi_ms / 1000.0
+    buf += b"\xfb\xfa\xfc\xff" + bytes([17]) + struct.pack("<Q", ts0 * 10**9) + bytes([0x01, 0x01]) + struct.pack(">H", len(ibi_bytes))
+    buf += ibi_bytes
+
+    crc = zlib.crc32(buf) & 0xFFFFFFFF
+    buf += struct.pack("<I", crc)
+
+    parsed = parse_v6_highfreq_blocks(bytes(buf))
+    assert parsed["ibiBlockCount"] == 1
+    assert parsed["motionBlockCount"] == 1
+    assert len(parsed["ibiBeats"]) >= 550
+
+    m0 = ts0 // 60
+    assert parsed["motion1hzByMin"][m0]["activePct"] == 1.0
+    assert parsed["motion1hzByMin"][m0 + 5]["motionPct"] == 0.0
+
+    feats = extract_minute_ibi_features(parsed["ibiBeats"], window_sec=180)
+    assert (m0 + 4) in feats
+    f_mid = feats[m0 + 4]
+    assert 58.0 <= f_mid["ibiHr"] <= 62.0
+    assert f_mid["hfNorm"] >= 0.70  # Pure 0.25Hz RSA sits cleanly inside HF (0.15..0.40Hz)
+    assert 13.5 <= f_mid["respRateBpm"] <= 16.5  # Recovered ~15 breaths/min!
+    assert f_mid["respRegularity"] >= 0.65
+
+
+def test_hmm_viterbi_transition_constraints_and_cohen_kappa() -> None:
+    # Sequence: 15m LIGHT -> 45m DEEP -> 10m LIGHT -> 35m REM -> 15m LIGHT
+    emissions: list[tuple[float, float, float, float]] = []
+    for i in range(120):
+        if i < 15:
+            emissions.append((-1.0, 1.5, -1.0, -1.5))
+        elif i < 60:
+            emissions.append((-2.0, 0.2, 2.2, -1.5))
+        elif i < 70:
+            emissions.append((-1.5, 1.8, -0.5, -0.5))
+        elif i < 105:
+            emissions.append((-2.0, 0.2, -1.5, 2.2))
+        else:
+            emissions.append((-1.0, 1.5, -1.0, -1.0))
+
+    decoded = viterbi_decode_sleep_stages(emissions, elapsed_mins=list(range(120)))
+    assert len(decoded) == 120
+    assert STAGE_CODE_DEEP in decoded
+    assert STAGE_CODE_REM in decoded
+    # Verify zero physiologically impossible direct DEEP -> REM or AWAKE -> REM transitions
+    for a, b in zip(decoded, decoded[1:]):
+        assert not (a == STAGE_CODE_DEEP and b == STAGE_CODE_REM)
+        assert not (a == STAGE_CODE_AWAKE and b == STAGE_CODE_REM)
+
+    perfect = compute_cohen_kappa(decoded, decoded)
+    assert perfect["accuracy"] == 1.0
+    assert perfect["kappa"] == 1.0
+
+
+def test_lnrmssd_swc_cv_and_14d_sri_regularity(tmp_path: Path) -> None:
+    cfg = Config.from_env(tmp_path)
+    cfg = Config(**{**cfg.__dict__, "device_id": DEV})
+    store = HealthRawStore(cfg.raw_db_path)
+
+    # 1. Plews LnRMSSD / SWC / sympathetic saturation test
+    history_sat = [
+        {"date": f"2026-12-{d:02d}", "sleepHrvMs": 62 if d <= 8 else (60 if d <= 10 else 44)}
+        for d in range(1, 16)
+    ]
+    auto_sat = compute_hrv_autonomic_metrics(history_sat, "2026-12-15")
+    assert auto_sat["currentLnRmssd"] is not None
+    assert auto_sat["swcLow"] is not None
+    assert auto_sat["currentLnRmssd"] < auto_sat["swcLow"]
+    assert auto_sat["autonomicStatus"] in ("suppressed", "sympathetic_saturation_risk")
+
+    # Perfectly flat suppressed 7-day window triggers sympathetic_saturation_risk (low CV < 2.2%)
+    history_flat = [{"date": f"2026-12-{d:02d}", "sleepHrvMs": 65 if d % 2 == 0 else 58} for d in range(1, 10)]
+    history_flat += [{"date": f"2026-12-{d:02d}", "sleepHrvMs": 42} for d in range(10, 17)]
+    auto_flat = compute_hrv_autonomic_metrics(history_flat, "2026-12-16")
+    assert auto_flat["rolling7dCvPct"] == 0.0
+    assert auto_flat["autonomicStatus"] == "sympathetic_saturation_risk"
+
+    # 2. Phillips 2017 / Windred 2024 Sleep Regularity Index (SRI)
+    # Seed 6 perfectly regular nights: 23:00 -> 07:00 every day -> SRI == 100.0
+    rows = []
+    for day in range(10, 16):
+        st = _ts_ms(2026, 12, day, 23, 0)
+        wk = _ts_ms(2026, 12, day + 1, 7, 0)
+        rows.append(
+            SleepSessionRow(
+                device_id=DEV,
+                start_ts_ms=st,
+                wakeup_ts_ms=wk,
+                into_bed_ts_ms=st,
+                wake_date=f"2026-12-{day + 1:02d}",
+                is_awake=1,
+                total_min=480,
+                deep_min=100,
+                light_min=260,
+                rem_min=120,
+                awake_min=0,
+                hrv_avg=58,
+                hrv_min=40,
+                hrv_max=78,
+                source="mobile_spp",
+            )
+        )
+    store.upsert_sleep_sessions(rows)
+    sri_perf = compute_sleep_regularity_index(store, cfg, as_of_date="2026-12-16", window_days=14)
+    assert sri_perf["consecutivePairs"] >= 4
+    assert sri_perf["sriScore"] == 100.0
+    assert sri_perf["tier"] == "excellent"
+    assert sri_perf["midpointSdMin"] == 0.0
+
+    # Verify compute_ewma_readiness exposes both hrvAutonomic and sleepRegularity
+    readiness = compute_ewma_readiness(store, cfg, as_of_date="2026-12-16")
+    assert readiness["hrvAutonomic"]["rolling7dSamples"] >= 5
+    assert readiness["sleepRegularity"]["sriScore"] == 100.0
+
+    # Irregular alternating schedule (shifts 6h every night) yields low SRI and high midpoint SD
+    store_irr = HealthRawStore(tmp_path / "raw_irr.db")
+    cfg_irr = Config(**{**cfg.__dict__, "raw_db_path": tmp_path / "raw_irr.db"})
+    irr_rows = []
+    for day in range(10, 16):
+        st = _ts_ms(2026, 12, day, 23, 0) + (0 if day % 2 == 0 else 6 * 3600_000)
+        wk = st + 420 * 60_000
+        wk_date = datetime.fromtimestamp(wk / 1000.0, tz=TZ).strftime("%Y-%m-%d")
+        irr_rows.append(
+            SleepSessionRow(
+                device_id=DEV, start_ts_ms=st, wakeup_ts_ms=wk, into_bed_ts_ms=st,
+                wake_date=wk_date, is_awake=1, total_min=420,
+                deep_min=80, light_min=240, rem_min=100, awake_min=0,
+                hrv_avg=52, hrv_min=35, hrv_max=70, source="mobile_spp",
+            )
+        )
+    store_irr.upsert_sleep_sessions(irr_rows)
+    sri_irr = compute_sleep_regularity_index(store_irr, cfg_irr, as_of_date="2026-12-16", window_days=14)
+    assert sri_irr["sriScore"] is not None and sri_irr["sriScore"] < 55.0
+    assert sri_irr["midpointSdMin"] is not None and sri_irr["midpointSdMin"] > 120.0
