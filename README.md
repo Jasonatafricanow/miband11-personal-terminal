@@ -3,7 +3,7 @@
 **English** | [简体中文完整文档](README.zh-CN.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-v2.2.0-0284c7.svg)](DEV_LOG.md)
+[![Release](https://img.shields.io/badge/release-v2.2.0-0284c7.svg)](https://github.com/Jasonatafricanow/miband11-personal-terminal/releases/tag/v2.2.0)
 [![Device](https://img.shields.io/badge/Mi%20Band%2011-4.100.161-334155.svg)](#verification-matrix)
 [![Tests](https://img.shields.io/badge/pytest-109%20passed-059669.svg)](#verification-matrix)
 
@@ -123,11 +123,12 @@ This project is calibrated specifically for **Xiaomi Smart Band 11 (`miwear.watc
 
 ---
 
-## Safety & License
+## Safety, Versioning & License
 
-1. **AuthKey recovery**: Factory-resetting the band or unpairing in Mi Fitness does **not** brick the device — it only rotates the 16-byte AuthKey; re-pairing and updating your local key file restores full operation.
-2. **Privacy**: All MAC addresses, LAN IPs, device IDs, and sample metrics in this public repo are anonymized placeholders; real credentials live strictly in local `.env` / restricted key files.
-3. **Credits**: Bluetooth handshake framing, Protobuf field IDs, and chunking mechanics build on research from [Gadgetbridge](https://codeberg.org/Freeyourgadget/Gadgetbridge) and community WatchFace V2 documentation.
+1. **Versioning scheme**: Repository, `miband-sync` package, and `miband-mcp` server follow semver (`v2.2.0`, published under GitHub Releases). Wrist UI components evolve on their own counters — e.g., the custom Lua watchface "Personal Hub" started at `v4.2` in the initial commit and is currently `v4.16`.
+2. **AuthKey recovery**: Factory-resetting the band or unpairing in Mi Fitness does **not** brick the device — it only rotates the 16-byte AuthKey; re-pairing and updating your local key file restores full operation.
+3. **Privacy**: All MAC addresses, LAN IPs, device IDs, and sample metrics in this public repo are anonymized placeholders; real credentials live strictly in local `.env` / restricted key files.
+4. **Credits**: Bluetooth handshake framing, Protobuf field IDs, and chunking mechanics build on research from [Gadgetbridge](https://codeberg.org/Freeyourgadget/Gadgetbridge) and community WatchFace V2 documentation.
 
 Released under the [MIT License](LICENSE).
 
