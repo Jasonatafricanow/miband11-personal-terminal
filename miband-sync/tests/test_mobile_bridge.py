@@ -914,6 +914,107 @@ def test_battery_history_logs_changes_hourly_anchors_and_notif_deltas(tmp_path: 
     assert summary["notifSuppressed"] == 29
 
 
+def test_timeline_bed_rest_adaptive_hr_and_phone_screen_split(tmp_path: Path, monkeypatch) -> None:
+    from miband_sync.desk_coach import PC_PRESENCE_HISTORY_FILE
+    from miband_sync.mobile_bridge import append_mobile_timeline_events, build_day_activity_timeline
+    from miband_sync.raw_store import ActivityMinuteRow, SleepSessionRow
+
+    cfg = Config.from_env(tmp_path)
+    store = HealthRawStore(tmp_path / "health_raw.db")
+    monkeypatch.setattr("miband_sync.mobile_bridge.fetch_health_connect_nutrition_bundle", lambda _c, days=3: {"meals": []})
+
+    day = "2026-12-17"
+    t0 = int(datetime.fromisoformat(f"{day}T00:00:00+08:00").timestamp() * 1000)
+    rows: list[ActivityMinuteRow] = []
+
+    def _act(m: int, *, hr: int, steps: int = 0, stress: int = 20, raw_intensity: int = 0, raw_kind: int = 1) -> ActivityMinuteRow:
+        return ActivityMinuteRow(
+            device_id=cfg.device_id,
+            ts_ms=t0 + m * 60_000,
+            local_date=day,
+            steps=steps,
+            heart_rate=hr,
+            spo2=None,
+            stress=stress,
+            distance_cm=0,
+            active_calories=0,
+            energy=0,
+            raw_intensity=raw_intensity,
+            raw_kind=raw_kind,
+            source="mobile_spp",
+            is_worn=1,
+        )
+
+    # 02:00..05:00 sleep (HR 64, steps 0, int 0, kind 7)
+    for m in range(120, 300):
+        rows.append(_act(m, hr=64, stress=18, raw_intensity=0, raw_kind=7))
+    store.upsert_sleep_sessions(
+        [
+            SleepSessionRow(
+                device_id=cfg.device_id,
+                start_ts_ms=t0 + 120 * 60_000,
+                wakeup_ts_ms=t0 + 300 * 60_000,
+                into_bed_ts_ms=t0 + 120 * 60_000,
+                wake_date=day,
+                total_min=180,
+                deep_min=45,
+                light_min=100,
+                rem_min=35,
+                awake_min=0,
+                is_awake=0,
+                source="mobile_spp",
+            )
+        ]
+    )
+
+    # 09:00..11:00 PC desk work (HR 90, steps 0)
+    pc_lines = []
+    for m in range(540, 660):
+        rows.append(_act(m, hr=90, stress=36, raw_intensity=1 if m % 4 == 0 else 0, raw_kind=1))
+        pc_lines.append(json.dumps({"ts": (t0 + m * 60_000) / 1000.0, "active": True, "locked": False, "idleSec": 10}))
+    (tmp_path / PC_PRESENCE_HISTORY_FILE).write_text("\n".join(pc_lines) + "\n", encoding="utf-8")
+
+    # 12:00..13:00 bed rest: first 30m scrolling phone (HR 74, int=1 every 4m), next 30m quiet eyes-closed (HR 67, int=0)
+    for m in range(720, 750):
+        rows.append(_act(m, hr=74, stress=22, raw_intensity=1 if m % 4 == 0 else 0, raw_kind=1))
+    for m in range(750, 780):
+        rows.append(_act(m, hr=67, stress=19, raw_intensity=0, raw_kind=1))
+
+    # 15:00..15:30 upright sitting away from PC with desk-level HR 89 -> must NOT be mislabeled bed_rest!
+    for m in range(900, 930):
+        rows.append(_act(m, hr=89, stress=34, raw_intensity=1 if m % 3 == 0 else 0, raw_kind=1))
+
+    store.upsert_activity_minutes(rows)
+
+    # Case 1: Without phone screen telemetry -> detects single 60m bed_rest, excludes 15:00 HR=89 sitting
+    tl1 = build_day_activity_timeline(store, cfg, date_str=day)
+    beds1 = [s for s in tl1["segments"] if s["kind"] == "bed_rest"]
+    assert len(beds1) == 1
+    assert beds1[0]["start"] == "12:00" and beds1[0]["end"] == "13:00"
+    assert tl1["summary"]["bedRestMin"] == 60
+
+    # Case 2: With phone screen_on 12:00..12:30 -> splits cleanly into `卧床刷手机` + `闭目静休`!
+    append_mobile_timeline_events(
+        cfg,
+        [
+            {"tsMs": t0 + 720 * 60_000, "kind": "phone_screen_on", "label": "screen"},
+            {"tsMs": t0 + 750 * 60_000, "kind": "phone_screen_off", "label": "screen"},
+        ],
+    )
+    tl2 = build_day_activity_timeline(store, cfg, date_str=day)
+    beds2 = [s for s in tl2["segments"] if s["kind"] == "bed_rest"]
+    assert len(beds2) == 2
+    assert beds2[0]["restSubKind"] == "bed_phone"
+    assert "卧床刷手机" in beds2[0]["title"]
+    assert beds2[0]["phoneScreenMin"] == 30
+    assert beds2[1]["restSubKind"] == "bed_quiet"
+    assert "闭目静休" in beds2[1]["title"]
+    assert beds2[1]["phoneScreenMin"] == 0
+    assert tl2["summary"]["bedRestMin"] == 60
+    assert tl2["summary"]["bedPhoneMin"] == 30
+
+
+
 
 
 

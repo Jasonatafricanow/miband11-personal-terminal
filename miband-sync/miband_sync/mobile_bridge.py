@@ -2001,6 +2001,224 @@ def build_day_activity_timeline(
         for sl_a, sl_b in _subtract_intervals((b_a, b_b), higher_priority_ranges, min_len_ms=5 * 60_000):
             _add_seg(sl_a, sl_b, "desk_work", "书房办公", place="书房", source="pc_heartbeat+band")
 
+    # 9. Adaptive Bed Rest / Lying-Down Rest (`bed_rest`: distinguishes `卧床刷手机` vs `闭目静休` vs `卧床休息`)
+    # Uses personal same-day sleep HR and desk-work HR baselines + zero/low-step continuity (>=12m)
+    # + optional Android phone screen-on/off events (`phone_screen_on` / `phone_screen_off`).
+    def _med(vals: list[float]) -> float:
+        sv = sorted(vals)
+        n = len(sv)
+        mid = n // 2
+        return float(sv[mid]) if (n % 2 == 1) else 0.5 * (sv[mid - 1] + sv[mid])
+
+    sleep_ranges_for_ref = [(seg["startTsMs"], seg["endTsMs"]) for seg in segments if seg["kind"] in ("sleep_main", "sleep_nap")]
+    desk_ranges_for_ref = [(seg["startTsMs"], seg["endTsMs"]) for seg in segments if seg["kind"] == "desk_work"]
+    sleep_hrs = [
+        float(r["heart_rate"])
+        for r in act_rows
+        if r.get("heart_rate") and int(r["heart_rate"]) > 0 and int(r.get("is_worn") if r.get("is_worn") is not None else 1) != 0
+        and any(a <= int(r.get("ts_ms") or 0) <= b for a, b in sleep_ranges_for_ref)
+    ]
+    desk_hrs = [
+        float(r["heart_rate"])
+        for r in act_rows
+        if r.get("heart_rate") and int(r["heart_rate"]) > 0 and int(r.get("steps") or 0) == 0
+        and int(r.get("is_worn") if r.get("is_worn") is not None else 1) != 0
+        and any(a <= int(r.get("ts_ms") or 0) <= b for a, b in desk_ranges_for_ref)
+    ]
+    sleep_hr_ref = _med(sleep_hrs) if len(sleep_hrs) >= 15 else float(rhr_base)
+    desk_hr_ref = _med(desk_hrs) if len(desk_hrs) >= 10 else None
+    if desk_hr_ref is not None and desk_hr_ref >= sleep_hr_ref + 10.0:
+        bed_hr_ceil = min(desk_hr_ref - 6.0, sleep_hr_ref + 0.65 * (desk_hr_ref - sleep_hr_ref))
+    else:
+        bed_hr_ceil = sleep_hr_ref + 15.0
+    bed_hr_ceil = max(58.0, min(92.0, bed_hr_ceil))
+
+    # Reconstruct phone screen-on intervals from `mob_events`
+    screen_intervals: list[tuple[int, int]] = []
+    has_screen_telemetry = False
+    scr_open_ms: int | None = None
+    for ev in mob_events:
+        k = str(ev.get("kind") or "")
+        ts_e = int(ev.get("tsMs") or 0)
+        if k == "phone_screen_on":
+            has_screen_telemetry = True
+            if scr_open_ms is None:
+                scr_open_ms = ts_e
+        elif k == "phone_screen_off":
+            has_screen_telemetry = True
+            if scr_open_ms is not None and ts_e > scr_open_ms:
+                a_c = max(s_ms, scr_open_ms)
+                b_c = min(e_ms, ts_e)
+                if b_c > a_c:
+                    screen_intervals.append((a_c, b_c))
+            scr_open_ms = None
+    if scr_open_ms is not None:
+        a_c = max(s_ms, scr_open_ms)
+        b_c = min(e_ms, now_ms, scr_open_ms + 3 * 3600_000)
+        if b_c > a_c:
+            screen_intervals.append((a_c, b_c))
+
+    def _minute_screen_on(ts_ms: int) -> bool:
+        m_end = ts_ms + 60_000
+        for sa, sb in screen_intervals:
+            ov = min(m_end, sb) - max(ts_ms, sa)
+            if ov >= 20_000:
+                return True
+        return False
+
+    bed_blockers = [(seg["startTsMs"], seg["endTsMs"]) for seg in segments]
+
+    def _is_bed_blocked(ts_ms: int) -> bool:
+        return any(a <= ts_ms < b for a, b in bed_blockers)
+
+    def _has_blocker_between(a_ms: int, b_ms: int) -> bool:
+        return any(ba < b_ms and bb > a_ms for ba, bb in bed_blockers)
+
+    bed_runs: list[list[dict[str, Any]]] = []
+    cur_bed: list[dict[str, Any]] = []
+    for r in act_rows:
+        ts_m = int(r.get("ts_ms") or 0)
+        if _is_bed_blocked(ts_m):
+            if cur_bed:
+                bed_runs.append(cur_bed)
+                cur_bed = []
+            continue
+        worn_m = int(r.get("is_worn") if r.get("is_worn") is not None else 1)
+        hr_m = int(r.get("heart_rate") or 0)
+        st_m = int(r.get("steps") or 0)
+        int_m = int(r.get("raw_intensity") or 0)
+        is_cand = (
+            worn_m != 0
+            and 35 <= hr_m <= (bed_hr_ceil + 5.0)
+            and st_m <= 5
+            and int_m <= 2
+        )
+        if is_cand:
+            if not cur_bed:
+                cur_bed = [r]
+            else:
+                prev_ts = int(cur_bed[-1]["ts_ms"])
+                gap_ms = ts_m - prev_ts
+                if gap_ms <= 3 * 60_000 and not _has_blocker_between(prev_ts + 60_000, ts_m):
+                    cur_bed.append(r)
+                else:
+                    bed_runs.append(cur_bed)
+                    cur_bed = [r]
+        else:
+            # Allow a single brief reposition/shift minute if run resumes immediately without blocker
+            if cur_bed and (ts_m - int(cur_bed[-1]["ts_ms"])) > 3 * 60_000:
+                bed_runs.append(cur_bed)
+                cur_bed = []
+    if cur_bed:
+        bed_runs.append(cur_bed)
+
+    def _emit_bed_slice(sub_rows: list[dict[str, Any]], *, screen_flags: list[bool] | None) -> None:
+        if len(sub_rows) < 12:
+            return
+        a_ms = int(sub_rows[0]["ts_ms"])
+        b_ms = int(sub_rows[-1]["ts_ms"]) + 60_000
+        for ba, _bb in bed_blockers:
+            if a_ms < ba < b_ms:
+                b_ms = ba
+        dur_m = max(1, int(round((b_ms - a_ms) / 60_000.0)))
+        if dur_m < 12:
+            return
+        full_win = [x for x in act_rows if a_ms <= int(x.get("ts_ms") or 0) < b_ms]
+        if not full_win:
+            return
+        hrs = [float(x["heart_rate"]) for x in full_win if x.get("heart_rate") and int(x["heart_rate"]) > 0]
+        if len(hrs) < 10:
+            return
+        med_hr = _med(hrs)
+        if med_hr > bed_hr_ceil:
+            return
+        tot_steps = sum(int(x.get("steps") or 0) for x in full_win)
+        zero_ratio = sum(1 for x in full_win if int(x.get("steps") or 0) == 0) / float(len(full_win))
+        if zero_ratio < 0.85 or tot_steps > max(25, dur_m):
+            return
+        intens = [int(x.get("raw_intensity") or 0) for x in full_win]
+        mean_int = sum(intens) / float(len(intens))
+        if mean_int > 0.65:
+            return
+        int_pos_ratio = sum(1 for v in intens if v > 0) / float(len(intens))
+        avg_hr_i = int(round(sum(hrs) / float(len(hrs))))
+
+        if screen_flags is not None:
+            scr_min = sum(1 for f in screen_flags if f)
+            scr_ratio = scr_min / float(max(1, len(screen_flags)))
+            if scr_ratio >= 0.35:
+                sub_kind = "bed_phone"
+                title = f"卧床刷手机 (均心率 {avg_hr_i} · 亮屏 {scr_min}分)"
+            elif scr_ratio <= 0.15 and int_pos_ratio <= 0.20:
+                sub_kind = "bed_quiet"
+                title = f"闭目静休 (均心率 {avg_hr_i})"
+            else:
+                sub_kind = "bed_rest"
+                title = f"卧床休息 (均心率 {avg_hr_i} · 亮屏 {scr_min}分)" if scr_min > 0 else f"卧床休息 (均心率 {avg_hr_i})"
+            src = "band_hr+phone_screen"
+            extra = {
+                "restSubKind": sub_kind,
+                "phoneScreenMin": scr_min,
+                "wristActivePct": round(int_pos_ratio * 100.0, 1),
+            }
+        else:
+            if int_pos_ratio <= 0.10 and med_hr <= (sleep_hr_ref + 8.0):
+                sub_kind = "bed_quiet"
+                title = f"卧床静休 (均心率 {avg_hr_i})"
+            else:
+                sub_kind = "bed_rest"
+                title = f"卧床休息 (均心率 {avg_hr_i})"
+            src = "band_hr+motion"
+            extra = {
+                "restSubKind": sub_kind,
+                "wristActivePct": round(int_pos_ratio * 100.0, 1),
+            }
+        _add_seg(a_ms, b_ms, "bed_rest", title, place="家", source=src, extra=extra)
+
+    for run in bed_runs:
+        if len(run) < 12:
+            continue
+        if not has_screen_telemetry:
+            _emit_bed_slice(run, screen_flags=None)
+            continue
+
+        # Smooth brief <=3 min screen blinks inside a bed_rest block, then split ONLY when
+        # contiguous screen-ON (>=15m) and screen-OFF (>=15m) sub-blocks both exist cleanly.
+        raw_flags = [_minute_screen_on(int(x["ts_ms"])) for x in run]
+        sm_flags = list(raw_flags)
+        n_f = len(sm_flags)
+        i = 0
+        while i < n_f:
+            j = i
+            while j < n_f and sm_flags[j] == sm_flags[i]:
+                j += 1
+            if (j - i) <= 3 and i > 0 and j < n_f and sm_flags[i - 1] == sm_flags[j]:
+                for k_i in range(i, j):
+                    sm_flags[k_i] = sm_flags[i - 1]
+            i = j
+
+        # Identify major runs of smoothed screen state
+        sub_spans: list[tuple[int, int, bool]] = []
+        i = 0
+        while i < n_f:
+            j = i
+            while j < n_f and sm_flags[j] == sm_flags[i]:
+                j += 1
+            sub_spans.append((i, j, sm_flags[i]))
+            i = j
+        major_spans = [sp for sp in sub_spans if (sp[1] - sp[0]) >= 15]
+        if len(major_spans) >= 2 and any(sp[2] for sp in major_spans) and any(not sp[2] for sp in major_spans):
+            # Merge any short trailing/leading transitional sliver into its neighboring major span
+            merged_bounds: list[tuple[int, int]] = []
+            for idx_m, (sa, sb, _st) in enumerate(major_spans):
+                lo = 0 if idx_m == 0 else sa
+                hi = n_f if idx_m == len(major_spans) - 1 else major_spans[idx_m + 1][0]
+                merged_bounds.append((lo, hi))
+            for lo, hi in merged_bounds:
+                _emit_bed_slice(run[lo:hi], screen_flags=raw_flags[lo:hi])
+        else:
+            _emit_bed_slice(run, screen_flags=raw_flags)
+
     segments.sort(key=lambda s: (s["startTsMs"], s["endTsMs"]))
     total_steps = sum(int(r.get("steps") or 0) for r in act_rows)
     band_steps = total_steps
@@ -2079,6 +2297,8 @@ def build_day_activity_timeline(
         "walkMin": sum(int(s["durationMin"]) for s in segments if s["kind"] == "walk"),
         "walkSteps": sum(int(s["steps"]) for s in segments if s["kind"] == "walk"),
         "workoutMin": sum(int(s["durationMin"]) for s in segments if s["kind"] == "workout"),
+        "bedRestMin": sum(int(s["durationMin"]) for s in segments if s["kind"] == "bed_rest"),
+        "bedPhoneMin": sum(int(s.get("phoneScreenMin") or 0) for s in segments if s["kind"] == "bed_rest"),
         "breathingMin": sum(int(s["durationMin"]) for s in segments if s["kind"] == "breathing"),
         "hrAlertCount": sum(1 for s in segments if s["kind"] == "hr_alert"),
         "mealCount": len(meal_clusters),
