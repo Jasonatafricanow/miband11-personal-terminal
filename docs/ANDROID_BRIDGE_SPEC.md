@@ -259,10 +259,10 @@ implementation("androidx.health.connect:connect-client:1.1.0-alpha11")
 4. **已上线六大无头透传能力（手机不做业务计算）**：
    - **RPK 透传**：收到 `CMD_TYPE_RPK (39)` `subtype=9` 消息 → `POST /_miband/api/mobile/band/rpk` → 将返回的 `reply` 经 `subtype=9` 发回手环；断网时把 `log_water`/`log_dose`/`focus_break_done` 暂存手机队列，恢复网络补发。
    - **健康与运动分页同步**：每 20 分钟（及运动结束时）发送 `FETCH_TODAY (8,1)` + `FETCH_PAST (8,2)`，下载 `.bin` 后批量 `POST /_miband/api/mobile/band/raw-bin`，**确认 NAS 返回 `ok: true` 后**再对超过 20–30 分钟的历史切片发送 `FETCH_ACK (8,5)`（保留最新 `<20m` 切片不 ACK），突破手环 10 文件分页上限。
-   - **指令轮询与血氧自愈**：每 3 分钟 `POST /_miband/api/mobile/band/heartbeat`，拿到 `commands` 后本地执行原生通知、`launch_rpk`（含主睡眠周期静默刷新）或 `SET_SPO2(mode=2|0)`（超时自愈防红光粘滞）。
+   - **指令轮询、血氧重连巡检自愈与 Phone ⇄ NAS 自动主站接力（`v1.4.14`）**：每 3 分钟 `POST /_miband/api/mobile/band/heartbeat`，拿到 `commands` 后本地执行原生通知、`launch_rpk`（含主睡眠周期静默刷新）或 `SET_SPO2(mode=2|0)`；每次重连握手后主动执行 `GET_SPO2 (type=8, subtype=8)` 巡检，非授权血氧窗口若读到粘滞 `mode=2` 立即强关 `mode=0`。NAS 端 `miband-ble-daemon` 默认启用 `--phone-failover-timeout 1200`（20 分钟租约仲裁）：手机桥在线期间 NAS 静默保持 `STANDBY`（零 RFCOMM 抢链），手机断连或心跳超 20 分钟自动接管，手机恢复在线 15 秒内主动断链让权。
    - **手机通知转发**：通过 `NotificationListenerService` 将白名单应用通知按 MiWear 原生亮屏格式转发至手环。
    - **免电脑无线 OTA**：通过 NAS outbox 指令直接拉取 `.rpk` / `.face` 二进制并走 Channel-2 分片推送到手环安装。
-   - **按需 Connected-GPS + 低功耗环境感知**：检测到手环系统运动启动时按需开启手机定位回推经纬度（`foregroundServiceType="connectedDevice|location"`）；日常通过零权限 Home-LAN 与车载蓝牙连接态上报在家/外出/驾车事件喂给 NAS 7 源行为时间轴。
+   - **按需 Connected-GPS（状态机优先 + 两层去噪）与低功耗环境感知（`v1.4.13`）**：以手环 `WorkoutStatus`（`START/PAUSE/RESUME/STOP`）为权威状态源——`START`/`RESUME` 开启定位并重置锚点，`PAUSE` 真关 `LocationManager` GPS 零耗电零室内漂移，`STOP`/断连即时停机；手机端前置 Layer 1 门控（精度 `≤25m`、步行速度上限 `≤8.0 km/h`），NAS 端叠加 Layer 2（1 Hz `Details v9` 步频耦合 ZUPT + 恢复首个有效点无跳变重锚定）；日常通过零权限 Home-LAN 与车载蓝牙连接态上报在家/外出/驾车事件喂给 NAS 7 源行为时间轴。
 
 ---
 

@@ -852,3 +852,100 @@ class SmartSpo2Scheduler:
         if count_as_done:
             self.last_done_at = cur
         self._save()
+
+
+MOBILE_HOST_STATE_FILE = "mobile_host_state.json"
+NAS_MASTER_STATE_FILE = "nas_master_state.json"
+
+
+def evaluate_master_lease(
+    data_dir: Path,
+    *,
+    now_ts: float | None = None,
+    phone_timeout_sec: float = 1200.0,
+) -> dict[str, Any]:
+    """Arbitrate single-master RFCOMM Channel 5 ownership between Phone Bridge and NAS Standby.
+
+    - If `phone_timeout_sec <= 0` or no `mobile_host_state.json` exists -> NAS connects normally (`nas_default`).
+    - If Phone Bridge reported `connected=True` within `phone_timeout_sec` (default 20 min) ->
+      Phone holds the lease (`owner="phone"`, `nasShouldConnect=False`); NAS stays in silent standby
+      so there is ZERO Bluetooth RFCOMM contention.
+    - If Phone Bridge explicitly disconnected (`connected=False`) or heartbeat aged past `phone_timeout_sec` ->
+      NAS automatically fails over (`owner="nas_failover"`, `nasShouldConnect=True`) until phone returns.
+    """
+    cur = float(time.time() if now_ts is None else now_ts)
+    if phone_timeout_sec <= 0:
+        return {
+            "owner": "nas_forced",
+            "nasShouldConnect": True,
+            "phoneConnected": False,
+            "phoneAgeSec": None,
+            "reason": "failover_lease_disabled",
+        }
+
+    p = Path(data_dir) / MOBILE_HOST_STATE_FILE
+    if not p.is_file():
+        return {
+            "owner": "nas_default",
+            "nasShouldConnect": True,
+            "phoneConnected": False,
+            "phoneAgeSec": None,
+            "reason": "no_phone_bridge_registered",
+        }
+    try:
+        rec = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(rec, dict):
+            raise ValueError("not dict")
+    except Exception:
+        return {
+            "owner": "nas_default",
+            "nasShouldConnect": True,
+            "phoneConnected": False,
+            "phoneAgeSec": None,
+            "reason": "phone_state_unreadable",
+        }
+
+    phone_ts = float(rec.get("ts") or 0.0)
+    age = max(0.0, cur - phone_ts) if phone_ts > 0.0 else 1e9
+    phone_conn = bool(rec.get("connected", False))
+    if phone_conn and age < float(phone_timeout_sec):
+        return {
+            "owner": "phone",
+            "nasShouldConnect": False,
+            "phoneConnected": True,
+            "phoneAgeSec": round(age, 1),
+            "reason": "phone_master_active",
+        }
+    reason = "phone_disconnected" if not phone_conn else "phone_heartbeat_stale"
+    return {
+        "owner": "nas_failover",
+        "nasShouldConnect": True,
+        "phoneConnected": phone_conn,
+        "phoneAgeSec": round(age, 1) if phone_ts > 0.0 else None,
+        "reason": reason,
+    }
+
+
+def write_nas_master_state(data_dir: Path, *, mode: str, reason: str, now_ts: float | None = None) -> None:
+    """Persist lightweight NAS standby/failover state atomically for dashboard & Agent visibility."""
+    path = Path(data_dir) / NAS_MASTER_STATE_FILE
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    cur = float(time.time() if now_ts is None else now_ts)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(
+            {"mode": str(mode), "reason": str(reason), "ts": round(cur, 1)},
+            ensure_ascii=False,
+            indent=2,
+        ) + "\n"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+

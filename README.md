@@ -5,7 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
 [![Version](https://img.shields.io/badge/version-v2.2.0-0284c7.svg)](DEV_LOG.md)
 [![Device](https://img.shields.io/badge/Mi%20Band%2011-4.100.161-334155.svg)](#verification-matrix)
-[![Tests](https://img.shields.io/badge/pytest-107%20passed-059669.svg)](#verification-matrix)
+[![Tests](https://img.shields.io/badge/pytest-108%20passed-059669.svg)](#verification-matrix)
 
 **Turn a $30 stock Xiaomi Smart Band 11 into a cloud-free, local-first personal terminal & AI health pipeline — direct SPPv2 Bluetooth, 10 ms beat-to-beat IBI / 1 Hz motion sleep calibration, custom Lua/LVGL watchfaces, and a 3-tool MCP server on your own NAS.**
 
@@ -23,7 +23,7 @@
 | --- | --- | --- |
 | **Data Ownership & Cloud** | Vendor cloud account required; raw `.bin` files locked | **Zero vendor cloud**; raw `.bin` vault + SQLite (`health_raw.db`) live on your NAS |
 | **Hidden High-Freq Telemetry** | Only coarse summary charts exposed | Extracts `SleepDetails v6` **10 ms beat-to-beat IBI (`0x01`)**, **1 Hz 2-bit wrist motion (`0x00`)**, native breathing streams, and 1 Hz `Details v9` workouts |
-| **Sleep Calibration & Validation** | `<3h` naps drop stages; micro-arousal lag over-counts awake time | **HMM + Viterbi 4-stage calibration** with 1 Hz dehysteresis, lossless rollback (`--revert`), and **PhysioNet Walch 2019 (N=31 / 220.4h) 31-fold LOSO PSG audit** |
+| **Sleep Calibration & Validation** | `<3h` naps drop stages; micro-arousal lag over-counts awake time | **HMM + Viterbi 4-stage calibration** with 1 Hz dehysteresis, lossless rollback (`--revert`), and **dual PhysioNet PSG LOSO audits (Walch N=31 + SLPDB N=18 apnea / 305.4h)** |
 | **AI Agent & Watch Extensibility** | Closed UI, no local agent API | Zero-dependency **3-tool MCP server (`miband-mcp v2.2.0`)** + 6-layer safety guardrails + pure-Python WatchFace V2 Lua/LVGL compiler + 4 Vela QuickApps + Health Connect v2 sync |
 
 ---
@@ -38,7 +38,7 @@ python scripts/demo_agent_closed_loop.py
 
 The script synthesizes a 14-day baseline + HRV-drop stress day, boots local protocol stubs for MR-Mem TrueSpan v4.1.1 and Statebar-MCP, and runs real **MCP JSON-RPC 2.0** calls proving: **sleep guardrail block → awake desk-stress intervention using recalled memory → cooldown suppression → receipt writeback & recall**.
 
-To run the full offline unit test suite (`107 passed`):
+To run the full offline unit test suite (`108 passed`):
 
 ```bash
 cd miband-sync
@@ -63,11 +63,13 @@ flowchart LR
 
 ### Core Capabilities
 
-- **Zero-Cloud SPPv2 Bluetooth Bridge (`android-bridge/` + `miband-sync/`)**: Reuses your locally extracted 16-byte AuthKey (no factory reset required) over BT Classic SPP RFCOMM Channel 5 (`SPPv2 0xA5A5 + CRC-16`, `HKDF-SHA256 + AES-128-CCM/CTR`). The phone acts strictly as a headless transport (20m paginated `.bin` sync with 30-day local vault, RPK proxy, phone notification forwarding, wireless watchface/RPK OTA, on-demand Connected-GPS, and Google Health Connect v2 sync); all computation stays on the NAS. A Python `miband-ble-daemon` stays ready as cold standby.
-- **Hidden High-Frequency Signal Extraction & Clinical PSG Calibration (`v6_highfreq.py`, `sleep_calibrator.py`)**:
+- **Zero-Cloud SPPv2 Bluetooth Bridge & Auto-Failover (`android-bridge/` + `miband-sync/`)**: Reuses your locally extracted 16-byte AuthKey (no factory reset required) over BT Classic SPP RFCOMM Channel 5 (`SPPv2 0xA5A5 + CRC-16`, `HKDF-SHA256 + AES-128-CCM/CTR`). The phone acts strictly as a headless transport (20m paginated `.bin` sync with 30-day local vault, RPK proxy, phone notification forwarding, wireless watchface/RPK OTA, on-demand Connected-GPS, reconnect `GET_SPO2` patrol, and Google Health Connect v2 sync); all computation stays on the NAS. `miband-ble-daemon` runs in automatic **Phone ⇄ NAS lease standby** (`--phone-failover-timeout 1200`): silent zero-contention `STANDBY` while the phone is active, automatic failover after 20 min phone disconnect/silence, and immediate yield within 15 s on phone return.
+- **Hidden High-Frequency Signal Extraction & Dual-Benchmark Clinical PSG Calibration (`v6_highfreq.py`, `sleep_calibrator.py`)**:
   - Decodes stock `SleepDetails v6` beat-to-beat IBI (`type=0x01`, 10 ms precision) with `[350, 1600] ms` physiological bounds + 21-beat MAD artifact rejection to compute `LF/HF`, `HF_norm`, Poincaré `SD1/SD2`, and RSA-derived breathing rate — at zero extra band battery cost.
   - Decodes `type=0x00` 1 Hz 2-bit wrist motion (`maxBoutSec`) to separate 3–4 s turn-overs from sustained wakefulness, feeding a Borbély-prior HMM + Viterbi 4-stage sleep calibrator with overlap-overwrite protection and 1-command lossless rollback (`calibrate-sleep --revert <id>`).
-  - Validated offline on **PhysioNet Walch (2019) N=31 (220.4 h) clinical PSG** via 31-fold LOSO cross-validation (`eval_walch_psg.py`), confirming zero quantization loss for 1 Hz 2-bit motion vs 50 Hz (`GBDT+PV tw=0.25`: 4-stage $\kappa = 0.399$, 3-stage $75.7\%$, 2-stage $92.0\%$; see [docs/PSG_VALIDATION_REPORT.md](docs/PSG_VALIDATION_REPORT.md)).
+  - Validated offline across **two open-access PhysioNet clinical PSG benchmarks (49 recordings / 305.4 h)** ([docs/PSG_VALIDATION_REPORT.md](docs/PSG_VALIDATION_REPORT.md)):
+    - **Walch (2019, N=31 / 220.4 h, 31-fold LOSO, `eval_walch_psg.py`)**: confirms zero quantization loss for 1 Hz 2-bit wrist motion vs 50 Hz (`GBDT+PV tw=0.25`: 4-stage $\kappa = 0.399$, 3-stage $75.7\%$, 2-stage $92.0\%$).
+    - **SLPDB Sleep-Apnea PSG (18 recordings / 16 patients / 85.0 h / 368k R-peaks, 16-patient group LOSO, `eval_slpdb_psg.py`)**: proves Mi Band 11's 10 ms `0x01` IBI quantization preserves `r = 0.996–1.000` feature fidelity vs 4 ms clinical ECG with zero staging loss, **doubles cardiac-only staging κ (`+99.8%` 4-stage / `+108.8%` 3-stage)** over coarse ~0.2 Hz HR, and independently replicates `tw = 0.25–0.50` as optimal under severe apnea fragmentation.
   - Computes 28-day EWMA load, Plews & Buchheit `LnRMSSD` (7-day SWC/CV), and 14-day Sleep Regularity Index (`SRI` with `consecutivePairs >= 6` statistical gate), plus 1 Hz `TYPE_SPORTS` `Details v9` cadence-coupled ZUPT GPS denoising (`xiaomi_sports.py`).
 - **Minimal 3-Tool MCP Server & Governed Memory (`miband-mcp v2.2.0`)**:
   - Deliberately consolidated into **3 orthogonal JSON-RPC 2.0 tools** to avoid LLM tool-schema attention pollution: `miband.query` (read-only telemetry & readiness), `miband.memory` (scoped MR-Mem recall + owner-token-gated `DRAFT → EDITED → APPROVED → COMMITTED` admission & fail-closed physical `/v1/memory/purge` rollback), and `miband.intervene` (6-layer guardrails: sleep, meeting, away/driving, cooldown, daily budget, non-diagnostic).
@@ -91,27 +93,29 @@ This project is calibrated specifically for **Xiaomi Smart Band 11 (`miwear.watc
 | Boundary | Observed Limit | Current Mitigation |
 | --- | --- | --- |
 | **No built-in GNSS / Gyroscope** | Standard Mi Band 11 has no standalone GPS; Vela exposes 20 Hz 3-axis accelerometer only (`gyro = 0 samples`, step callback returns `code=203`). | On-demand phone Connected-GPS for workouts; planned ESP32-C3 10 Hz GNSS + foot IMU pod ([spec](docs/FOOTBALL_POD_HARDWARE_SPEC.md)). |
-| **SpO2 `mode=2` sticky red LED** | Firmware `4.100.161` ignores custom SpO2 intervals; a dropped BT link during close leaves `mode=2` stuck (~10%+ extra drain/half-day). | `SmartSpo2Scheduler` persistence fence & heartbeat watchdog auto-issues `SET_SPO2(0)`. |
+| **SpO2 `mode=2` sticky red LED** | Firmware `4.100.161` ignores custom SpO2 intervals; a dropped BT link during close leaves `mode=2` stuck (~10%+ extra drain/half-day). | `SmartSpo2Scheduler` persistence fence + phone reconnect `GET_SPO2 (8,8)` self-healing patrol auto-forces `SET_SPO2(0)`. |
 | **`<3h` nap staging & wake lag** | Stock firmware omits `TYPE17` stages for `<180m` naps and over-extends post-movement awake flags. | `sleep_calibrator.py` 1 Hz dehysteresis + HMM reconstruction + lossless rollback + Health Connect in-place replace. |
 | **`@system.interconnect` 2 KB cap** | Payloads over ~2,048 B are silently dropped by firmware without error callbacks. | `compact_summary_for_rpk()` enforces a hard `<1,750 B` budget with unit-test gates. |
-| **Single RFCOMM Ch5 master** | Phone bridge and NAS `ble-daemon` cannot hold SPP Ch5 simultaneously. | Phone runs as primary master; NAS daemon stays cold standby (auto-failover planned in Phase 3). |
+| **Single RFCOMM Ch5 master** | Phone bridge and NAS `ble-daemon` cannot hold SPP Ch5 simultaneously. | Automatic **Phone ⇄ NAS lease failover** (`evaluate_master_lease`, 20m timeout): NAS stays in silent `STANDBY` while phone is active and yields within 15s on return. |
 
 ---
 
 ## Verification Matrix
 
-- **Automated tests (`107 passed`)**: `miband-sync/tests/` (`pytest -q`) + `android-bridge/` cross-language SPPv2/HKDF/AES-CCM golden vectors + `rpk-shared/` ESM assertions covering protocol framing, `SleepDetails v6` IBI/1Hz decoding, `TYPE_SPORTS` 1Hz + ZUPT GPS denoising, HMM sleep calibration & rollback, `LnRMSSD`/SRI, Health Connect v2 export, 7-source timeline, WatchFace V2 compiler, and `miband-mcp v2.2.0` 3-tool governance & 6-layer guardrails.
-- **On-device verification**: Physical Mi Band 11 (`4.100.161`) + Android 15 phone + home NAS running continuous `raw-bin` sync, wireless OTA, native breathing capture, real-night sleep dehysteresis & 1 Hz HMM calibration synced cleanly to Google Health Connect, outdoor 1 Hz Connected-GPS walk validation (`40 KB` `01_16_00_v9.bin`), and live `miband-mcp v2.2.0` NAS integration.
+- **Automated tests (`108 passed`)**: `miband-sync/tests/` (`pytest -q`) + `android-bridge/` cross-language SPPv2/HKDF/AES-CCM/GET_SPO2 golden vectors + `rpk-shared/` ESM assertions covering protocol framing, `SleepDetails v6` IBI/1Hz decoding, `TYPE_SPORTS` 1Hz + ZUPT GPS denoising, HMM sleep calibration & rollback, `LnRMSSD`/SRI, Phone ⇄ NAS master lease failover, Health Connect v2 export, 7-source timeline, WatchFace V2 compiler, and `miband-mcp v2.2.0` 3-tool governance & 6-layer guardrails.
+- **Clinical PSG benchmarks (`49 recordings / 305.4 h`)**: Offline strict LOSO cross-validation on **PhysioNet Walch 2019 (N=31 / 220.4 h)** + **PhysioNet SLPDB sleep-apnea PSG (18 recordings / 16 patients / 85.0 h / 368k beats)** ([docs/PSG_VALIDATION_REPORT.md](docs/PSG_VALIDATION_REPORT.md)).
+- **On-device verification**: Physical Mi Band 11 (`4.100.161`) + Android 15 phone + home NAS running continuous `raw-bin` sync, wireless OTA, native breathing capture, real-night sleep dehysteresis & 1 Hz HMM calibration synced cleanly to Google Health Connect, outdoor 1 Hz Connected-GPS walk validation (`40 KB` `01_16_00_v9.bin`), live NAS `STANDBY` automatic failover lease, and live `miband-mcp v2.2.0` NAS integration.
 - **In progress**: 48–72 h clean OTA-free phone-master battery baseline (`target <= 0.25%/h`) and multi-sport outdoor Connected-GPS verification.
 
 ---
 
 ## Repository Map & Further Reading
 
-- `miband-sync/` — Python backend (SPPv2 protocol, binary parsers, HMM sleep calibrator, 7-source timeline, WatchFace V2 compiler, `miband-mcp v2.2.0`, NAS console `:8788`, 107 tests)
-- `android-bridge/` — Zero-dependency Kotlin SPPv2 headless phone bridge + protocol tests
+- `miband-sync/` — Python backend (SPPv2 protocol, binary parsers, HMM sleep calibrator, 7-source timeline, WatchFace V2 compiler, Phone ⇄ NAS failover lease, `miband-mcp v2.2.0`, NAS console `:8788`, 108 tests)
+- `android-bridge/` — Zero-dependency Kotlin SPPv2 headless phone bridge (`GET_SPO2` patrol + protocol tests)
 - `band-{health,workbench,focus,football}-rpk/` & `rpk-shared/` — 4 Vela QuickApps + shared interconnect library
-- [docs/PSG_VALIDATION_REPORT.md](docs/PSG_VALIDATION_REPORT.md) — PhysioNet Walch (2019, N=31 / 220.4 h) clinical PSG 31-fold LOSO validation
+- `scripts/` — `demo_agent_closed_loop.py` · `eval_walch_psg.py` (Walch N=31 LOSO) · `eval_slpdb_psg.py` (SLPDB 16-patient apnea & 10ms IBI LOSO) · `render_showcase.py`
+- [docs/PSG_VALIDATION_REPORT.md](docs/PSG_VALIDATION_REPORT.md) — Dual-benchmark clinical PSG validation (Walch N=31 + SLPDB N=18 apnea / 305.4 h)
 - [docs/AI_AGENT_CLOSED_LOOP.md](docs/AI_AGENT_CLOSED_LOOP.md) — `miband-mcp v2.2.0` contract, MR-Mem isolation, and 6-layer guardrails
 - [docs/ANDROID_BRIDGE_SPEC.md](docs/ANDROID_BRIDGE_SPEC.md) — Phone bridge protocol & Health Connect `schemaVersion: 2`
 - [docs/BATTERY_OPTIMIZATION_REPORT.md](docs/BATTERY_OPTIMIZATION_REPORT.md) — Multi-round battery & SpO2 audit
