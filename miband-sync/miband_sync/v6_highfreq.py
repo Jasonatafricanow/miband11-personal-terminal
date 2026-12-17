@@ -39,22 +39,32 @@ def _decode_block_ts_sec(ts_raw: int) -> int:
 def clean_ibi_series(
     beats: list[tuple[float, float]],
     *,
-    min_ibi_ms: float = 320.0,
-    max_ibi_ms: float = 1750.0,
-    max_rel_jump: float = 0.25,
+    min_ibi_ms: float = 350.0,
+    max_ibi_ms: float = 1600.0,
+    mad_window: int = 21,
+    mad_k: float = 3.5,
+    mad_floor_ms: float = 45.0,
 ) -> list[tuple[float, float]]:
-    """Filter non-physiological PPG artifacts & ectopic single-beat spikes (>25% vs 5-beat median)."""
+    """Filter PPG artifacts & missed-beat/ectopic spikes via physiological bounds + sliding-window MAD.
+
+    Rejects non-physiological IBIs outside `[350, 1600]` ms (e.g. missed-beat 2000–2500ms double intervals)
+    and beats deviating from the local 21-beat median by more than `max(45ms, 3.5 * 1.4826 * MAD)`.
+    """
     in_bounds = [(t, ibi) for t, ibi in beats if min_ibi_ms <= ibi <= max_ibi_ms]
     if len(in_bounds) < 5:
         return in_bounds
     in_bounds.sort(key=lambda x: x[0])
     cleaned: list[tuple[float, float]] = []
     n = len(in_bounds)
+    half = max(2, int(mad_window) // 2)
     for i, (t, ibi) in enumerate(in_bounds):
-        lo = max(0, i - 2)
-        hi = min(n, i + 3)
-        med = statistics.median(in_bounds[k][1] for k in range(lo, hi))
-        if med > 0 and abs(ibi - med) / med <= max_rel_jump:
+        lo = max(0, i - half)
+        hi = min(n, i + half + 1)
+        win = [in_bounds[k][1] for k in range(lo, hi)]
+        med = statistics.median(win)
+        mad = statistics.median(abs(x - med) for x in win)
+        thresh = max(mad_floor_ms, mad_k * 1.4826 * mad)
+        if abs(ibi - med) <= thresh:
             cleaned.append((t, ibi))
     return cleaned
 
@@ -107,21 +117,33 @@ def parse_v6_highfreq_blocks(data: bytes) -> dict[str, Any]:
         elif blk_type == 0x00 and plen == 150 and valid_ts:
             # 150 bytes = 600 × 2-bit symbols (1 Hz over 10 min): 2=still, 1=micro, 0=active turn
             sec_offset = 0
+            cur_bout = 0
             for byte in payload:
                 for shift in (0, 2, 4, 6):
                     sym = (byte >> shift) & 0x03
                     m_idx = (ts_s + sec_offset) // 60
                     slot = motion_by_min.get(m_idx)
                     if slot is None:
-                        slot = {"totalSec": 0.0, "activeSec": 0.0, "microSec": 0.0, "stillSec": 0.0}
+                        slot = {
+                            "totalSec": 0.0,
+                            "activeSec": 0.0,
+                            "microSec": 0.0,
+                            "stillSec": 0.0,
+                            "maxBoutSec": 0.0,
+                        }
                         motion_by_min[m_idx] = slot
                     slot["totalSec"] += 1.0
                     if sym == 0:
                         slot["activeSec"] += 1.0
+                        cur_bout += 1
                     elif sym == 1:
                         slot["microSec"] += 1.0
+                        cur_bout += 1
                     else:
                         slot["stillSec"] += 1.0
+                        cur_bout = 0
+                    if float(cur_bout) > slot["maxBoutSec"]:
+                        slot["maxBoutSec"] = float(cur_bout)
                     sec_offset += 1
             motion_blocks += 1
 
@@ -278,11 +300,12 @@ def extract_minute_ibi_features(
         ibi_hr_sd = math.sqrt(sum((x - mean_ihr) ** 2 for x in ihrs) / float(len(ihrs)))
 
         sdnn = math.sqrt(sum((x - mean_ibi) ** 2 for x in ibis) / float(len(ibis)))
-        # Only compute successive beat diffs across contiguous beats (dt < 2.2 s)
+        # Only compute successive beat diffs across contiguous beats (0.3..1.8 s) with physiological diff <= 160 ms
         s_diffs = [
             win[k + 1][1] - win[k][1]
             for k in range(len(win) - 1)
-            if 0.25 <= (win[k + 1][0] - win[k][0]) <= 2.2
+            if 0.30 <= (win[k + 1][0] - win[k][0]) <= 1.80
+            and abs(win[k + 1][1] - win[k][1]) <= 160.0
         ]
         if len(s_diffs) < 20:
             continue

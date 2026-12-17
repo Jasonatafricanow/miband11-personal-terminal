@@ -55,6 +55,20 @@ CREATE TABLE IF NOT EXISTS sleep_stages (
 CREATE INDEX IF NOT EXISTS idx_sleep_stages_ts
     ON sleep_stages (ts_ms);
 
+CREATE TABLE IF NOT EXISTS sleep_calibration_history (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_id           TEXT NOT NULL,
+    created_at          TEXT NOT NULL,
+    mode                TEXT NOT NULL,
+    calibrated_start_ms INTEGER NOT NULL,
+    calibrated_wake_ms  INTEGER NOT NULL,
+    prev_sessions_json  TEXT NOT NULL,
+    prev_stages_json    TEXT NOT NULL,
+    reverted_at         TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_sleep_cal_hist_dev
+    ON sleep_calibration_history (device_id, calibrated_start_ms);
+
 CREATE TABLE IF NOT EXISTS activity_minutes (
     device_id           TEXT NOT NULL,
     ts_ms               INTEGER NOT NULL,
@@ -601,6 +615,46 @@ class HealthRawStore:
             if eff_client_id is None:
                 eff_client_id = f"miband11:sleep:{st_ms}"
 
+            # Snapshot pre-calibration sessions & stages so calibration is 100% reversible (never one-way!)
+            prev_sessions_snap = [dict(r) for r in ([prev] if prev is not None else []) + list(overlaps)]
+            snap_lo = st_ms
+            snap_hi = wk_ms
+            for ps in prev_sessions_snap:
+                ps_st = int(ps["start_ts_ms"])
+                ps_wk = int(ps["wakeup_ts_ms"] or (ps_st + int(ps.get("total_min") or 60) * 60_000))
+                snap_lo = min(snap_lo, ps_st)
+                snap_hi = max(snap_hi, ps_wk)
+            prev_stages_snap = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT device_id, ts_ms, stage_code, stage_name, source, updated_at
+                    FROM sleep_stages
+                    WHERE device_id = ? AND ts_ms >= ? AND ts_ms <= ?
+                    ORDER BY ts_ms ASC
+                    """,
+                    (device_id, snap_lo, snap_hi),
+                ).fetchall()
+            ]
+            cal_cur = conn.execute(
+                """
+                INSERT INTO sleep_calibration_history (
+                    device_id, created_at, mode, calibrated_start_ms, calibrated_wake_ms,
+                    prev_sessions_json, prev_stages_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    device_id,
+                    now,
+                    "calibrate_sleep_session",
+                    st_ms,
+                    wk_ms,
+                    json.dumps(prev_sessions_snap, ensure_ascii=False),
+                    json.dumps(prev_stages_snap, ensure_ascii=False),
+                ),
+            )
+            cal_history_id = int(cal_cur.lastrowid)
+
             # Remove superseded overlapping rows before inserting calibrated row
             stage_lo = st_ms
             stage_hi = wk_ms
@@ -695,7 +749,138 @@ class HealthRawStore:
                 "SELECT * FROM sleep_sessions WHERE device_id = ? AND start_ts_ms = ?",
                 (device_id, st_ms),
             ).fetchone()
-            return dict(row) if row else {}
+            out = dict(row) if row else {}
+            out["calibration_id"] = cal_history_id
+            return out
+
+    def list_sleep_calibration_history(
+        self,
+        device_id: str,
+        *,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        """Return recent reversible sleep calibration snapshots for audit / rollback."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, device_id, created_at, mode, calibrated_start_ms, calibrated_wake_ms, reverted_at
+                FROM sleep_calibration_history
+                WHERE device_id = ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (device_id, int(limit)),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def revert_sleep_calibration(
+        self,
+        device_id: str,
+        calibration_id: int,
+    ) -> dict[str, Any]:
+        """Roll back a calibrated sleep session to its exact pre-calibration sessions & stages snapshot."""
+        now = utc_now_iso()
+        with self._connect() as conn:
+            rec = conn.execute(
+                "SELECT * FROM sleep_calibration_history WHERE device_id = ? AND id = ?",
+                (device_id, int(calibration_id)),
+            ).fetchone()
+            if rec is None:
+                raise ValueError(f"Calibration history id={calibration_id} not found")
+            if rec["reverted_at"]:
+                return {"ok": True, "alreadyReverted": True, "calibrationId": int(calibration_id)}
+
+            cal_st = int(rec["calibrated_start_ms"])
+            cal_wk = int(rec["calibrated_wake_ms"])
+            prev_sessions = json.loads(rec["prev_sessions_json"] or "[]")
+            prev_stages = json.loads(rec["prev_stages_json"] or "[]")
+
+            # Remove the calibrated session & its stages
+            conn.execute(
+                "DELETE FROM sleep_sessions WHERE device_id = ? AND start_ts_ms = ?",
+                (device_id, cal_st),
+            )
+            conn.execute(
+                "DELETE FROM sleep_stages WHERE device_id = ? AND ts_ms >= ? AND ts_ms <= ?",
+                (device_id, cal_st, cal_wk),
+            )
+
+            # Restore exact pre-calibration sessions & stages
+            for ps in prev_sessions:
+                conn.execute(
+                    """
+                    INSERT INTO sleep_sessions (
+                        device_id, start_ts_ms, wakeup_ts_ms, into_bed_ts_ms, wake_date,
+                        is_awake, total_min, deep_min, light_min, rem_min, awake_min,
+                        hrv_avg, hrv_min, hrv_max, client_record_id, source, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(device_id, start_ts_ms) DO UPDATE SET
+                        wakeup_ts_ms     = excluded.wakeup_ts_ms,
+                        into_bed_ts_ms   = excluded.into_bed_ts_ms,
+                        wake_date        = excluded.wake_date,
+                        is_awake         = excluded.is_awake,
+                        total_min        = excluded.total_min,
+                        deep_min         = excluded.deep_min,
+                        light_min        = excluded.light_min,
+                        rem_min          = excluded.rem_min,
+                        awake_min        = excluded.awake_min,
+                        hrv_avg          = excluded.hrv_avg,
+                        hrv_min          = excluded.hrv_min,
+                        hrv_max          = excluded.hrv_max,
+                        client_record_id = excluded.client_record_id,
+                        source           = excluded.source,
+                        updated_at       = excluded.updated_at
+                    """,
+                    (
+                        ps["device_id"],
+                        int(ps["start_ts_ms"]),
+                        ps.get("wakeup_ts_ms"),
+                        ps.get("into_bed_ts_ms"),
+                        ps["wake_date"],
+                        int(ps.get("is_awake") or 0),
+                        ps.get("total_min"),
+                        ps.get("deep_min"),
+                        ps.get("light_min"),
+                        ps.get("rem_min"),
+                        ps.get("awake_min"),
+                        ps.get("hrv_avg"),
+                        ps.get("hrv_min"),
+                        ps.get("hrv_max"),
+                        ps.get("client_record_id"),
+                        ps.get("source") or "mobile_spp",
+                        now,
+                    ),
+                )
+            for st in prev_stages:
+                conn.execute(
+                    """
+                    INSERT INTO sleep_stages (device_id, ts_ms, stage_code, stage_name, source, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(device_id, ts_ms) DO UPDATE SET
+                        stage_code = excluded.stage_code,
+                        stage_name = excluded.stage_name,
+                        source     = excluded.source,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        st["device_id"],
+                        int(st["ts_ms"]),
+                        int(st["stage_code"]),
+                        str(st["stage_name"]),
+                        str(st.get("source") or "mobile_spp"),
+                        now,
+                    ),
+                )
+            conn.execute(
+                "UPDATE sleep_calibration_history SET reverted_at = ? WHERE id = ?",
+                (now, int(calibration_id)),
+            )
+            return {
+                "ok": True,
+                "calibrationId": int(calibration_id),
+                "restoredSessions": len(prev_sessions),
+                "restoredStages": len(prev_stages),
+            }
 
     def upsert_sleep_stages(self, rows: Iterable[SleepStageRow]) -> int:
         now = utc_now_iso()

@@ -421,9 +421,9 @@ def test_lnrmssd_swc_cv_and_14d_sri_regularity(tmp_path: Path) -> None:
     assert auto_flat["autonomicStatus"] == "sympathetic_saturation_risk"
 
     # 2. Phillips 2017 / Windred 2024 Sleep Regularity Index (SRI)
-    # Seed 6 perfectly regular nights: 23:00 -> 07:00 every day -> SRI == 100.0
+    # Seed 8 perfectly regular nights (>= 6 consecutive 24h pairs -> statisticallyValid=True, SRI == 100.0)
     rows = []
-    for day in range(10, 16):
+    for day in range(8, 16):
         st = _ts_ms(2026, 12, day, 23, 0)
         wk = _ts_ms(2026, 12, day + 1, 7, 0)
         rows.append(
@@ -447,7 +447,8 @@ def test_lnrmssd_swc_cv_and_14d_sri_regularity(tmp_path: Path) -> None:
         )
     store.upsert_sleep_sessions(rows)
     sri_perf = compute_sleep_regularity_index(store, cfg, as_of_date="2026-12-16", window_days=14)
-    assert sri_perf["consecutivePairs"] >= 4
+    assert sri_perf["consecutivePairs"] >= 6
+    assert sri_perf["statisticallyValid"] is True
     assert sri_perf["sriScore"] == 100.0
     assert sri_perf["tier"] == "excellent"
     assert sri_perf["midpointSdMin"] == 0.0
@@ -457,7 +458,7 @@ def test_lnrmssd_swc_cv_and_14d_sri_regularity(tmp_path: Path) -> None:
     assert readiness["hrvAutonomic"]["rolling7dSamples"] >= 5
     assert readiness["sleepRegularity"]["sriScore"] == 100.0
 
-    # Irregular alternating schedule (shifts 6h every night) yields low SRI and high midpoint SD
+    # Irregular alternating schedule (<6 pairs -> statisticallyValid=False, tier='preliminary', low SRI)
     store_irr = HealthRawStore(tmp_path / "raw_irr.db")
     cfg_irr = Config(**{**cfg.__dict__, "raw_db_path": tmp_path / "raw_irr.db"})
     irr_rows = []
@@ -475,5 +476,86 @@ def test_lnrmssd_swc_cv_and_14d_sri_regularity(tmp_path: Path) -> None:
         )
     store_irr.upsert_sleep_sessions(irr_rows)
     sri_irr = compute_sleep_regularity_index(store_irr, cfg_irr, as_of_date="2026-12-16", window_days=14)
+    assert sri_irr["statisticallyValid"] is False
+    assert sri_irr["tier"] == "preliminary"
     assert sri_irr["sriScore"] is not None and sri_irr["sriScore"] < 55.0
     assert sri_irr["midpointSdMin"] is not None and sri_irr["midpointSdMin"] > 120.0
+
+
+def test_mad_ibi_cleaning_1hz_dehysteresis_and_calibration_rollback(tmp_path: Path) -> None:
+    from miband_sync.sleep_calibrator import dehysteresis_firmware_stages
+    from miband_sync.v6_highfreq import clean_ibi_series
+
+    # 1. MAD IBI cleaning removes missed-beat 2100ms double-IBIs and sudden 620ms ectopic spikes
+    beats = [(float(i), 1000.0 + (20.0 if i % 2 == 0 else -20.0)) for i in range(60)]
+    beats[15] = (15.0, 2100.0)  # missed beat artifact
+    beats[30] = (30.0, 620.0)   # ectopic spike
+    cleaned = clean_ibi_series(beats)
+    cleaned_vals = [v for _, v in cleaned]
+    assert 2100.0 not in cleaned_vals
+    assert 620.0 not in cleaned_vals
+    assert len(cleaned) == 58
+
+    # 2. 1Hz dehysteresis keeps a 20s sustained arousal bout as AWAKE while pruning a 3s sleep twitch
+    st_ms = _ts_ms(2026, 12, 16, 12, 0)
+    wk_ms = st_ms + 60 * 60_000
+    st_m = st_ms // 60_000
+    act_rows = [
+        {"ts_ms": (st_m + k) * 60_000, "steps": 0, "heart_rate": 64, "raw_intensity": 0, "raw_kind": 7}
+        for k in range(60)
+    ]
+    fw_stages = [
+        {"ts_ms": st_ms, "stage_code": STAGE_CODE_LIGHT, "stage_name": "LIGHT"},
+        {"ts_ms": st_ms + 10 * 60_000, "stage_code": STAGE_CODE_AWAKE, "stage_name": "AWAKE"},  # 20m fw AWAKE
+        {"ts_ms": st_ms + 30 * 60_000, "stage_code": STAGE_CODE_LIGHT, "stage_name": "LIGHT"},
+    ]
+    v6_hf = {
+        "ibiByMin": {},
+        "motion1hzByMin": {
+            # Minute +10: only 3s twitch -> pruned! Minute +15: 20s sustained bout -> kept AWAKE!
+            st_m + 10: {"totalSec": 60.0, "activeSec": 3.0, "microSec": 1.0, "stillSec": 56.0, "maxBoutSec": 3.0, "motionPct": 0.06, "activePct": 0.05},
+            st_m + 15: {"totalSec": 60.0, "activeSec": 22.0, "microSec": 3.0, "stillSec": 35.0, "maxBoutSec": 20.0, "motionPct": 0.39, "activePct": 0.37},
+        },
+    }
+    _, totals = dehysteresis_firmware_stages(
+        DEV, start_ts_ms=st_ms, wakeup_ts_ms=wk_ms, firmware_stages=fw_stages, activity_rows=act_rows, v6_highfreq=v6_hf
+    )
+    assert totals["awake"] == 1
+    assert totals["light"] == 59
+
+    # 3. Reversible calibration rollback restores exact pre-calibration session & stages
+    store = HealthRawStore(tmp_path / "rb.db")
+    raw_st = _ts_ms(2026, 12, 17, 2, 48)
+    raw_wk = _ts_ms(2026, 12, 17, 5, 34)
+    store.upsert_sleep_sessions(
+        [
+            SleepSessionRow(
+                device_id=DEV, start_ts_ms=raw_st, wakeup_ts_ms=raw_wk, into_bed_ts_ms=raw_st,
+                wake_date="2026-12-17", is_awake=1, total_min=166,
+                deep_min=None, light_min=None, rem_min=None, awake_min=None,
+                hrv_avg=39, hrv_min=21, hrv_max=54, source="mobile_spp",
+            )
+        ]
+    )
+    cal = store.calibrate_sleep_session(
+        DEV,
+        start_ts_ms=_ts_ms(2026, 12, 17, 1, 57),
+        wakeup_ts_ms=_ts_ms(2026, 12, 17, 5, 57),
+        wake_date="2026-12-17",
+        total_min=240,
+        deep_min=60, light_min=120, rem_min=60, awake_min=0,
+        stages=[SleepStageRow(DEV, _ts_ms(2026, 12, 17, 1, 57), STAGE_CODE_LIGHT, "LIGHT", "algo_calibrated")],
+    )
+    cal_id = int(cal["calibration_id"])
+    assert len(store.query_sleep_sessions(since="2026-12-17", device_id=DEV)) == 1
+    assert store.query_sleep_sessions(since="2026-12-17", device_id=DEV)[0]["source"] == "manual_calibrated"
+
+    rev = store.revert_sleep_calibration(DEV, cal_id)
+    assert rev["ok"] is True
+    assert rev["restoredSessions"] == 1
+    restored = store.query_sleep_sessions(since="2026-12-17", device_id=DEV)
+    assert len(restored) == 1
+    assert restored[0]["start_ts_ms"] == raw_st
+    assert restored[0]["total_min"] == 166
+    assert restored[0]["source"] == "mobile_spp"
+    assert store.query_sleep_stages(_ts_ms(2026, 12, 17, 1, 50), _ts_ms(2026, 12, 17, 6, 0), device_id=DEV) == []
