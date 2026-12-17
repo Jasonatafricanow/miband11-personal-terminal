@@ -1,6 +1,6 @@
 # 小米手环 11 去云端个人终端 — 完整开发与踩坑日志
 
-> 本文档完整记录从零接管 **Xiaomi Smart Band 11（`miwear.watch.q66cn` / 固件 `4.100.161`）** 到演进至 **项目主版本 `v2.2.0`（2026-12-17，全 19 个开发阶段，单测 `105 passed`）** 的全周期迭代、硬核踩坑全景复盘与后续路线（所有个人隐私标识已脱敏）。
+> 本文档完整记录从零接管 **Xiaomi Smart Band 11（`miwear.watch.q66cn` / 固件 `4.100.161`）** 到演进至 **项目主版本 `v2.2.0`（2026-12-17，全 19 个开发阶段，单测 `106 passed`）** 的全周期迭代、硬核踩坑全景复盘与后续路线（所有个人隐私标识已脱敏）。
 >
 > **版本口径说明**：
 > - **项目与后端主版本**：`v1.0.0 → v1.6.x`（NAS 蓝牙与腕端闭环）→ `v2.0.0`（手机无头 SPPv2 接管与 7 源时间轴）→ `v2.1.0`（AI Agent / MR-Mem 准入回滚治理闭环与工程清债）→ **`v2.2.0`**（Health Connect 全链路加固、MCP 3 工具收束、高频生理校准引擎与 Connected-GPS 步频耦合去噪）
@@ -31,7 +31,7 @@
 | **阶段十六** | `v1.6.0 – v1.6.2` | 2026-12-16 | 旗舰视觉与原生应用折叠、智能静息血氧开窗、2KB RPK 硬预算、10 文件分页安全 ACK、表盘 `v4.16` 距睡计时 | `56 passed` |
 | **阶段十七** | `v1.7.0 → v2.0.0` | 2026-12-16 | Android 纯 Kotlin `android-bridge` SPPv2 接管并退役 Gadgetbridge、Health Connect v2 + 睡眠 HRV + 原生「呼吸」正念拆包、7 源全天时间轴与血氧粘滞排障 | `80 passed` |
 | **阶段十八** | `v2.1.0` | 2026-12-16 | AI Agent 主动干预闭环、MR-Mem 准入/物理 `/v1/memory/purge` 回滚治理、全仓工程清债（`http_utils`/`web_console`/`rpk-shared`）、久坐防静默与 `desk_break` 微活动切分 | `93 passed` |
-| **阶段十九** | **`v2.2.0`** | **2026-12-17** | 睡眠分期防覆写 & 手机 `中枢 v1.4.13`（本地保险箱 + Connected-GPS 60s 断流根治 + 提示优化）、**`miband-mcp v2.2.0` 3 正交工具**、**`v6` IBI/1Hz HMM 校准与 Plews `LnRMSSD`/14 天 `SRI`**、**`TYPE_SPORTS` 1 Hz `Details v9` + 步频耦合 ZUPT GPS 去噪** | **`105 passed`** |
+| **阶段十九** | **`v2.2.0`** | **2026-12-17** | 睡眠分期防覆写 & 手机 `中枢 v1.4.13`（本地保险箱 + Connected-GPS 60s 断流根治 + 提示优化）、**`miband-mcp v2.2.0` 3 正交工具**、**`v6` IBI/1Hz HMM 校准与 Plews `LnRMSSD`/14 天 `SRI`**、**`TYPE_SPORTS` 1 Hz `Details v9` + 步频耦合 ZUPT GPS 去噪** | **`106 passed`** |
 
 ---
 
@@ -414,11 +414,14 @@
    - **双轨审计与 MAD 清洗 / 1 Hz 秒级去滞回 / 可回滚快照加固**：实机审计 12-17 全部 9 个 `0x01` 块证实未清洗漏拍伪差会把原始 RMSSD 抬高至 `93–197ms`，升级 `[350, 1600]ms` + 21 拍滑窗 **MAD 剔除** + 严格相邻拍差分后精准回落至 `43.6–63.5ms`（与手环 `inline1` 一致）；1 Hz `type=0x00` 秒级审计证实 12-16 五段原厂 18–33m `AWAKE` 中多段仅有 `3–4s` 翻身微动（`0.2%–1.2%` 活跃），同时检出 12-17 `01:55–01:56` 存在 `27s` 真实连续腕动并自动将入睡边界精准收束至 **`01:57→05:57 / 240m`**（深 `63m` · 浅 `110m` · REM `67m` · 清醒 `0m`）；新增 `sleep_calibration_history` 校准快照表与 `--revert` / `/api/mobile/sleep/revert` 一键无损回退，为 14 天 `SRI` 补齐 `consecutivePairs >= 6` 统计门控（低样本标 `preliminary` 不误报），全套单测增至 **`101 passed`**。
    - **外部 PSG 离线验证前期就绪**：已将 PhysioNet 开源临床黄金基准数据集 **Walch Sleep-Accel (2019, 31 例 Apple Watch + 30s PSG, 125 文件 / 2.35 GB)** 全量下载至独立研究目录并通过 100% SHA-256 校验，下一步将按小米手环 11 量化精度开展离线 PSG 交叉验证。
 5. **文档与契约全面收口（非破坏性声明 + 一致性对齐）**：
-   - 在 README 顶部补充双语「非破坏性、100% 可逆与原厂边界声明」（零硬刷固件、重装官方 App 即可恢复出厂）；统一 `README.md`、`DEV_LOG.md` 与 `docs/AI_AGENT_CLOSED_LOOP.md` 的项目主版本（`v2.2.0`）、MCP 协议版本（`miband-mcp v2.2.0` / 3 工具）、测试基线（`105 passed`）与已闭环卡点状态。
+   - 在 README 顶部补充双语「非破坏性、100% 可逆与原厂边界声明」（零硬刷固件、重装官方 App 即可恢复出厂）；统一 `README.md`、`DEV_LOG.md` 与 `docs/AI_AGENT_CLOSED_LOOP.md` 的项目主版本（`v2.2.0`）、MCP 协议版本（`miband-mcp v2.2.0` / 3 工具）、测试基线（`106 passed`）与已闭环卡点状态。
 6. **真实户外 Connected-GPS 取证、1 Hz `Details v9` 入库对齐、两层可消融 GPS 去噪与 `中枢 v1.4.13`**：
    - **状态机优先根治 Connected-GPS 精确 60 秒断流 Bug**：首轮 27 分钟户外健走实测发现 `01_16_02_v2.bin` 仅录到前 60 秒（`60` 个轨迹点）；取证证实小米手环 11（`4.100.161`）未主动订阅时不推送 `WorkoutLiveStats`，导致 `BandWorkoutGpsBridge` 原 60 秒 `WORKOUT_ALIVE_TIMEOUT_MS` 看门狗精确在第 60 秒掐断手机 GPS。在 `中枢 v1.4.13` 中改为以 `WorkoutStatus`（`START/PAUSE/RESUME/STOP`）为权威状态源：**`PAUSE`（`status=1`）真关 `LocationManager` GPS 零耗电零漂移、`RESUME`（`status=2`）秒级重开并清空旧锚点以首个有效点重锚定**、`STOP` / 断连即时停机（仅保留 4h / 60m 暂停遗忘兜底）；手机端同步前置 Layer 1 门控（流式精度 `≤25m`、陈旧/重复时间戳 `≤10s`、步行模式 `>8.0 km/h` 单秒跳点剔除），并重写蓝牙桥上传完成与 Health Connect 同步结果的分类人话提示与实时界面刷新。
    - **拆包 40 KB `TYPE_SPORTS` `DETAIL_DETAILS v9` 入库 `sport_workout_samples` 与两层可消融 GPS 去噪**：在实测二进制中定位出 23 字节分段头（含 4 字节段间暂停分隔符）与精确 25 字节/秒的 1 Hz 遥测帧（`byte0 & 0x0F` 秒级步数、`byte1` 1 Hz 心率、`u16@+6` 0.1m 距离增量、`u16@+8` 步幅 cm，实测 2 段汇总 `726+809=1,535` 步、`471+327=798m` 与 Summary 100% 吻合）；新增 `sport_workout_samples` 1 Hz SQLite 表将手环秒级生理遥测与 GPS 经纬度按 `ts_sec` 对齐入库（NAS 实盘入库 `1,595` 秒，其中 `60` 秒双源融合、`883` 秒室内零步频）；`xiaomi_sports.py` 实现可独立消融的两层去噪（**Layer 1**：`acc≤25m` + 步行 `≤8.0 km/h` 跳点裁剪，实盘将门口毛刺 `10.57/10.86 → 8.00 km/h`、清除 8 个尖峰；**Layer 2**：1 Hz 零步频 `>=5s` ZUPT 锚定 + **步数恢复首个有效 GPS 点零跳变重锚定**，室内漂移消融测试由 43.9m 压回真实步行 21m 且换门出门无距离跳变）。
-   - **顺带根治 3 处实盘数据瑕疵**：① 修复 `DailySummary v5` `standing` 3 字节为 **24-bit 逐小时站立位图**并加 `0..24` 范围哨兵防护（`12-16: 12846957→11h`、`12-17: 321→3h`，且修复 `upsert_daily_summaries` 允许合法值覆盖旧脏值）；② `append_mobile_timeline_events` 按 `(tsMs, kind)` 写入与读取双层去重（压缩 NAS 重复 `wifi_home_exit/enter`）；③ `build_day_activity_timeline` 优先加载结构化运动并从外出区间扣除重叠运动、将同段餐食自动融合进运动分段（消除 08:01–08:26 外出与 08:01–08:28 户外健走双条叠片），全套单测 **`105 passed`**。
+   - **顺带根治 3 处实盘数据瑕疵**：① 修复 `DailySummary v5` `standing` 3 字节为 **24-bit 逐小时站立位图**并加 `0..24` 范围哨兵防护（`12-16: 12846957→11h`、`12-17: 321→3h`，且修复 `upsert_daily_summaries` 允许合法值覆盖旧脏值）；② `append_mobile_timeline_events` 按 `(tsMs, kind)` 写入与读取双层去重（压缩 NAS 重复 `wifi_home_exit/enter`）；③ `build_day_activity_timeline` 优先加载结构化运动并从外出区间扣除重叠运动、将同段餐食自动融合进运动分段（消除 08:01–08:26 外出与 08:01–08:28 户外健走双条叠片）。
+7. **PhysioNet Walch (2019) N=31 临床 PSG 离线 31 折 LOSO 交叉验证与 HMM 转移矩阵经验标定（[docs/PSG_VALIDATION_REPORT.md](docs/PSG_VALIDATION_REPORT.md)）**：
+   - **硬件忠实 1 Hz 2-bit 量化零损失实证**：将 Walch 31 例（`13,226` 分钟 / `220.4` 小时临床 PSG）50 Hz 腕动严格降采样至小米手环 11 `type=0x00` 1 Hz 2-bit 编码，严格 31 折留一受试者（LOSO）交叉验证显示：`GBDT + Posterior-Viterbi (tw=0.25)` 达 **4 阶段 $\kappa=0.3991$（acc `65.5%`）、3 阶段 $\kappa=0.4544$（acc `75.7%`）、2 阶段 $\kappa=0.5007$（acc `92.0%`）**，与连续 50 Hz 加速度（`4-cls κ=0.3897`）对比**零信息损失**；纯线性无时长依赖 `LogReg + PV (tw=0.25)` 亦达 **4 阶段 $\kappa=0.3846$（3 阶段 `76.0%` / 2 阶段 `92.0%`）**。
+   - **暴露并修复原启发式吃掉清醒段缺陷**：220.4 小时临床 PSG 经验转移矩阵证实 `DEEP↔REM = 0.0000`，同时暴露原手写矩阵把 `* → AWAKE` 压低了 `2–6×`、且 `tw=1.0` 会把 `1–4m` 短暂觉醒召回率压垮至 `7.0%`（碎片化夜 $\kappa$ 跌至 `0.334`）。据此将 `sleep_calibrator.py` 升级为 220h 临床 PSG 经验转移矩阵 + `trans_weight=0.50` + 1 Hz `maxBoutSec>=12s` 觉醒门控（同时实证跨设备时长协变量偏移，不盲贴 8h 实验室权重覆写手环 `0x01` IBI 频谱引擎），零训练生产引擎在 Walch 31 例上 `2-cls κ` 由 `0.159→0.332`（`+108%`）、清醒召回由 `9.9%→24.6%`（`2.5×`），全套单测增至 **`106 passed`**。
 
 ---
 

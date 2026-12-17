@@ -743,3 +743,23 @@ def test_cli_utf8_no_bom_and_calibrate_rollback_args(tmp_path: Path, capsys) -> 
     rev_out = json.loads(capsys.readouterr().out)
     assert rev_out["ok"] is True
     assert rev_out["restoredSessions"] == 1
+
+
+def test_empirical_psg_transition_matrix_and_trans_weight_sensitivity() -> None:
+    from miband_sync.sleep_calibrator import _HMM_TRANS_PROB, viterbi_decode_sleep_stages
+
+    # Rows sum to 1.0, DEEP <-> REM suppressed, and * -> AWAKE calibrated to 220h Walch clinical PSG
+    for row in _HMM_TRANS_PROB:
+        assert abs(sum(row) - 1.0) < 1e-6
+    assert _HMM_TRANS_PROB[2][3] <= 0.001  # DEEP -> REM
+    assert _HMM_TRANS_PROB[3][2] <= 0.001  # REM -> DEEP
+    assert _HMM_TRANS_PROB[1][0] >= 0.03   # LIGHT -> AWAKE no longer 2x over-suppressed
+
+    # Brief 2-min real awakening inside LIGHT sleep: heavy tw=2.0 suppresses it, calibrated tw=0.35 preserves it
+    emissions = [(0.0, 1.0, -0.5, -0.5)] * 30
+    emissions[14] = (2.6, 0.2, -2.0, -2.0)
+    emissions[15] = (2.6, 0.2, -2.0, -2.0)
+    path_light_tw = viterbi_decode_sleep_stages(emissions, trans_weight=0.35)
+    path_heavy_tw = viterbi_decode_sleep_stages(emissions, trans_weight=2.0)
+    assert STAGE_CODE_AWAKE in path_light_tw[14:16]
+    assert path_heavy_tw[14:16].count(STAGE_CODE_AWAKE) <= path_light_tw[14:16].count(STAGE_CODE_AWAKE)
