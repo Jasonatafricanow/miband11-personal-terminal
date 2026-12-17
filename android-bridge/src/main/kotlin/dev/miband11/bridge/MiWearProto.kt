@@ -304,6 +304,14 @@ object MiWearProto {
         return (0 until raw.size step 7).map { i -> raw.copyOfRange(i, i + 7) }
     }
 
+    fun encodeHealthGetSpo2(): ByteArray =
+        encodeCommand(CMD_TYPE_HEALTH, HEALTH_SUBTYPE_GET_SPO2)
+
+    fun decodeHealthSpo2Mode(healthBytes: ByteArray): Int? {
+        val rawSpo2 = parseFields(healthBytes).firstBytes(7) ?: return null
+        return parseFields(rawSpo2).firstVarint(2)?.toInt()
+    }
+
     fun encodeHealthSetSpo2(
         mode: Int,
         interval: Int = 0,

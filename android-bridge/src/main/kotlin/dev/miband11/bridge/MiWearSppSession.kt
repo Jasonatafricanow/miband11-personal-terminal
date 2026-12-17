@@ -258,6 +258,18 @@ class MiWearSppSession(
         )
     }
 
+    /** Query current Mi Band 11 SpO2 monitoring mode (`0=OFF, 1=SLEEP_ONLY, 2=ALL_DAY`). */
+    fun getSpo2Mode(timeoutMs: Long = 4_000L): Int? {
+        val reply = sendRawCommandAndWait(
+            cmdBytes = MiWearProto.encodeHealthGetSpo2(),
+            expectCmdType = MiWearProto.CMD_TYPE_HEALTH,
+            expectSubtype = MiWearProto.HEALTH_SUBTYPE_GET_SPO2,
+            timeoutMs = timeoutMs,
+        ) ?: return null
+        val dec = MiWearProto.decodeCommand(reply)
+        return dec.healthBytes?.let { MiWearProto.decodeHealthSpo2Mode(it) }
+    }
+
     /**
      * Send an arbitrary NAS-encoded MiWear protobuf command and optionally await the raw decrypted
      * reply matching `(expectCmdType, expectSubtype)` (e.g. `DisplayItems GET/SET (2, 29/30)`).

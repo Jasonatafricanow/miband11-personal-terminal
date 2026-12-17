@@ -89,7 +89,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ble = sub.add_parser("ble-probe", help="Phase 2: safe read-only BLE scan & GATT inspector on NAS hci0")
     p_ble.add_argument("--adapter", default="", help="BlueZ adapter (default from MIBAND_BLE_ADAPTER / hci0)")
     p_ble.add_argument("--mac", default="", help="Exact MAC address")
-    p_ble.add_argument("--mac-suffix", default="", help="MAC suffix filter (default: EE:FF)")
+    p_ble.add_argument("--mac-suffix", default="", help="MAC suffix filter (default: FE:45)")
     p_ble.add_argument("--timeout", type=float, default=12.0, help="Scan timeout seconds")
     p_ble.add_argument("--inspect-gatt", action="store_true", help="Connect read-only and list GATT characteristics")
 
@@ -169,6 +169,12 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         default=240,
         help="Seconds to keep SpO2 mode=ALL_DAY open per rest window before turning OFF (default 240 = 4m)",
+    )
+    p_dm.add_argument(
+        "--phone-failover-timeout",
+        type=int,
+        default=1200,
+        help="Seconds of Phone Bridge silence before NAS standby takes over RFCOMM Ch5 (default 1200 = 20m; 0 disables)",
     )
     p_dm.add_argument(
         "--rpk-packages",
@@ -483,7 +489,28 @@ def main(argv: list[str] | None = None) -> int:
                 window_sec=float(args.spo2_window),
             )
 
+            from .daemon import evaluate_master_lease, write_nas_master_state
+
+            last_standby_log_ts = 0.0
             while True:
+                lease = evaluate_master_lease(
+                    config.data_dir,
+                    phone_timeout_sec=float(args.phone_failover_timeout),
+                )
+                if not lease["nasShouldConnect"]:
+                    write_nas_master_state(config.data_dir, mode="standby", reason=lease["reason"])
+                    now_m = time.monotonic()
+                    if now_m - last_standby_log_ts >= 300.0:
+                        log.info(
+                            "Phone master active (age=%ss) — NAS standby yielding RFCOMM Ch5",
+                            lease.get("phoneAgeSec"),
+                        )
+                        last_standby_log_ts = now_m
+                    await asyncio.sleep(15.0)
+                    continue
+
+                write_nas_master_state(config.data_dir, mode="active", reason=lease["reason"])
+                last_standby_log_ts = 0.0
                 loop = asyncio.get_running_loop()
                 rpk_queue: asyncio.Queue[tuple] = asyncio.Queue()
 
@@ -550,7 +577,23 @@ def main(argv: list[str] | None = None) -> int:
                             if res.get("calendar_invalidated"):
                                 last_cal_hash = ""
 
+                    last_lease_check_ts = init_m
                     while not client.disconnected_event.is_set():
+                        # 0a. Phone ⇄ NAS automatic yield: immediately release RFCOMM Ch5 if Phone Bridge returns
+                        if float(args.phone_failover_timeout) > 0 and (time.monotonic() - last_lease_check_ts >= 15.0):
+                            last_lease_check_ts = time.monotonic()
+                            cur_lease = evaluate_master_lease(
+                                config.data_dir,
+                                phone_timeout_sec=float(args.phone_failover_timeout),
+                            )
+                            if not cur_lease["nasShouldConnect"]:
+                                log.info(
+                                    "Phone master returned (age=%ss) — disconnecting NAS failover cleanly",
+                                    cur_lease.get("phoneAgeSec"),
+                                )
+                                write_nas_master_state(config.data_dir, mode="standby", reason="yielded_to_phone")
+                                break
+
                         # 0. Always service queued user/QuickApp commands first so pre-queued manual
                         # opens are never raced by a subsequent auto-push launch.
                         await _drain_rpk_queue()

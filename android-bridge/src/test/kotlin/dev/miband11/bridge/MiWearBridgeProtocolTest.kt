@@ -58,7 +58,10 @@ class MiWearBridgeProtocolTest {
             MiWearCrypto.bytesToHex(MiWearV2Frame.encodeDataFrame(3, MiWearV2Frame.CHANNEL_PROTOBUF, pt, sk, encrypted = true)),
         )
         assertEquals("0808100152042a020800", MiWearCrypto.bytesToHex(MiWearProto.encodeHealthFetchToday(0)))
-        assertEquals("08081009520e3a0c080110021800220408001000", MiWearCrypto.bytesToHex(MiWearProto.encodeHealthSetSpo2(2)))
+        assertEquals("08081008", MiWearCrypto.bytesToHex(MiWearProto.encodeHealthGetSpo2()))
+        val spo2SetBytes = MiWearProto.encodeHealthSetSpo2(2)
+        assertEquals("08081009520e3a0c080110021800220408001000", MiWearCrypto.bytesToHex(spo2SetBytes))
+        assertEquals(2, MiWearProto.decodeHealthSpo2Mode(MiWearProto.decodeCommand(spo2SetBytes).healthBytes!!))
         assertEquals(
             "08141008b2012b4a290a1a0a14636f6d2e6a61736f6e2e6865616c746862616e6412020102120b7b226f6b223a747275657d",
             MiWearCrypto.bytesToHex(
@@ -79,6 +82,28 @@ class MiWearBridgeProtocolTest {
                     timestamp = "20261216T120000",
                 ),
             ),
+        )
+        assertEquals(
+            "080710074a023801",
+            MiWearCrypto.bytesToHex(MiWearProto.encodeNotificationScreenOn(true)),
+        )
+        assertEquals(
+            "08141001b2011912170a0f636f6d2e6a61736f6e2e666f637573100c18c3a702",
+            MiWearCrypto.bytesToHex(MiWearProto.encodeRpkInstall("com.jason.focus", 12, 37827)),
+        )
+        assertEquals(
+            "08161000c2011a0a180840121000112233445566778899aabbccddeeff18c3a702",
+            MiWearCrypto.bytesToHex(
+                MiWearProto.encodeDataUploadRequest(MiWearProto.UPLOAD_TYPE_RPK, key, 37827),
+            ),
+        )
+        assertEquals(
+            "080410043211320f0a0931363732393931323810c0c407",
+            MiWearCrypto.bytesToHex(MiWearProto.encodeWatchfaceInstall("167299128", 123456)),
+        )
+        assertEquals(
+            "08041001320b1209313637323939313238",
+            MiWearCrypto.bytesToHex(MiWearProto.encodeWatchfaceSet("167299128")),
         )
     }
 
@@ -217,5 +242,129 @@ class MiWearBridgeProtocolTest {
         }
         bandThread.join(500)
         assertTrue(bandReplies.any { it.contains("com.jason.healthband") && it.contains("19") })
+    }
+
+    @Test
+    fun mockedRpkInstallChunkUploadAndRawCommandRpc() {
+        val key = MiWearCrypto.hexToBytes("00112233445566778899aabbccddeeff")
+        val appNonce = MiWearCrypto.hexToBytes("0102030405060708090a0b0c0d0e0f10")
+        val devNonce = MiWearCrypto.hexToBytes("f0e0d0c0b0a090807060504030201000")
+        val sk = MiWearCrypto.deriveSessionKeys(key, appNonce, devNonce)
+
+        val phoneToBandOut = PipedOutputStream()
+        val phoneToBandIn = PipedInputStream(phoneToBandOut, 65536)
+        val bandToPhoneOut = PipedOutputStream()
+        val bandToPhoneIn = PipedInputStream(bandToPhoneOut, 65536)
+
+        val transport = object : SppTransport {
+            override fun read(buffer: ByteArray): Int = bandToPhoneIn.read(buffer)
+            override fun write(data: ByteArray) {
+                phoneToBandOut.write(data)
+                phoneToBandOut.flush()
+            }
+            override fun close() {
+                runCatching { phoneToBandOut.close() }
+                runCatching { bandToPhoneIn.close() }
+            }
+        }
+
+        val receivedChunks = mutableListOf<ByteArray>()
+        val bandThread = Thread {
+            val dec = V2StreamDecoder()
+            var bandSeq = 1
+            val buf = ByteArray(4096)
+            fun sendEnc(cmdBytes: ByteArray) {
+                val enc = MiWearV2Frame.encodeFrame(
+                    MiWearV2Frame.PACKET_TYPE_DATA,
+                    bandSeq++,
+                    byteArrayOf(MiWearV2Frame.CHANNEL_PROTOBUF.toByte(), MiWearV2Frame.DATA_OPCODE_ENCRYPTED.toByte()) +
+                        MiWearCrypto.aesCtrCrypt(sk.decryptionKey, sk.decryptionKey, cmdBytes),
+                )
+                bandToPhoneOut.write(enc)
+                bandToPhoneOut.flush()
+            }
+            try {
+                while (true) {
+                    val n = phoneToBandIn.read(buf)
+                    if (n <= 0) break
+                    for (frame in dec.feed(buf.copyOfRange(0, n))) {
+                        when (frame.packetType) {
+                            MiWearV2Frame.PACKET_TYPE_SESSION_CONFIG -> {
+                                bandToPhoneOut.write(MiWearV2Frame.encodeFrame(MiWearV2Frame.PACKET_TYPE_SESSION_CONFIG, 0, byteArrayOf(2)))
+                                bandToPhoneOut.flush()
+                            }
+                            MiWearV2Frame.PACKET_TYPE_DATA -> {
+                                bandToPhoneOut.write(MiWearV2Frame.encodeAckFrame(frame.seq))
+                                bandToPhoneOut.flush()
+                                if (frame.channel == MiWearV2Frame.CHANNEL_DATA) {
+                                    val chunk = frame.dataBody!!
+                                    receivedChunks.add(chunk)
+                                    val total = (chunk[0].toInt() and 0xFF) or ((chunk[1].toInt() and 0xFF) shl 8)
+                                    val num = (chunk[2].toInt() and 0xFF) or ((chunk[3].toInt() and 0xFF) shl 8)
+                                    if (num == total) {
+                                        sendEnc(MiWearProto.encodeCommand(MiWearProto.CMD_TYPE_RPK, MiWearProto.RPK_SUBTYPE_INSTALLED))
+                                    }
+                                    continue
+                                }
+                                val raw = frame.dataBody ?: continue
+                                val body = if (frame.dataOpcode == MiWearV2Frame.DATA_OPCODE_ENCRYPTED) sk.encryptV2(raw) else raw
+                                val cmd = MiWearProto.decodeCommand(body)
+                                when {
+                                    cmd.cmdType == MiWearProto.CMD_TYPE_AUTH && cmd.subtype == MiWearProto.AUTH_SUBTYPE_NONCE -> {
+                                        val devHmac = MiWearCrypto.hmacSha256(sk.decryptionKey, devNonce + appNonce)
+                                        val dv = MiWearProto.pbBytes(1, devNonce) + MiWearProto.pbBytes(2, devHmac)
+                                        val resp = MiWearProto.encodeCommand(MiWearProto.CMD_TYPE_AUTH, MiWearProto.AUTH_SUBTYPE_NONCE, auth = MiWearProto.pbBytes(31, dv))
+                                        bandToPhoneOut.write(MiWearV2Frame.encodeDataFrame(bandSeq++, MiWearV2Frame.CHANNEL_PROTOBUF, resp, encrypted = false))
+                                        bandToPhoneOut.flush()
+                                    }
+                                    cmd.cmdType == MiWearProto.CMD_TYPE_AUTH && cmd.subtype == MiWearProto.AUTH_SUBTYPE_AUTH -> {
+                                        val ok = MiWearProto.encodeCommand(MiWearProto.CMD_TYPE_AUTH, MiWearProto.AUTH_SUBTYPE_AUTH)
+                                        bandToPhoneOut.write(MiWearV2Frame.encodeDataFrame(bandSeq++, MiWearV2Frame.CHANNEL_PROTOBUF, ok, encrypted = false))
+                                        bandToPhoneOut.flush()
+                                    }
+                                    cmd.cmdType == MiWearProto.CMD_TYPE_RPK && cmd.subtype == MiWearProto.RPK_SUBTYPE_INSTALL -> {
+                                        sendEnc(MiWearProto.encodeCommand(MiWearProto.CMD_TYPE_RPK, MiWearProto.RPK_SUBTYPE_INSTALL, rpk = MiWearProto.pbBytes(3, MiWearProto.pbVarint(1, 0))))
+                                    }
+                                    cmd.cmdType == MiWearProto.CMD_TYPE_DATA_UPLOAD && cmd.subtype == MiWearProto.UPLOAD_SUBTYPE_START -> {
+                                        val ackMsg = MiWearProto.pbVarint(2, 0) + MiWearProto.pbVarint(4, 0) + MiWearProto.pbVarint(5, 132)
+                                        sendEnc(MiWearProto.encodeCommand(MiWearProto.CMD_TYPE_DATA_UPLOAD, MiWearProto.UPLOAD_SUBTYPE_START, dataUpload = MiWearProto.pbBytes(2, ackMsg)))
+                                    }
+                                    cmd.cmdType == MiWearProto.CMD_TYPE_RPK && cmd.subtype == MiWearProto.RPK_SUBTYPE_LIST -> {
+                                        val appItem = MiWearProto.pbString(1, "com.jason.focus") + MiWearProto.pbString(5, "专注起身")
+                                        sendEnc(MiWearProto.encodeCommand(MiWearProto.CMD_TYPE_RPK, MiWearProto.RPK_SUBTYPE_LIST, rpk = MiWearProto.pbBytes(1, MiWearProto.pbBytes(1, appItem))))
+                                    }
+                                    cmd.cmdType == MiWearProto.CMD_TYPE_SYSTEM && cmd.subtype == 29 -> {
+                                        val item = MiWearProto.pbString(1, "com.xiaomi.miwear.breath") + MiWearProto.pbString(2, "呼吸放松") + MiWearProto.pbBool(6, true)
+                                        sendEnc(MiWearProto.encodeCommand(MiWearProto.CMD_TYPE_SYSTEM, 29, system = MiWearProto.pbBytes(18, MiWearProto.pbBytes(1, item))))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                // pipe closed
+            }
+        }.apply { isDaemon = true; start() }
+
+        val fakeRpk = ByteArray(300) { (it and 0xFF).toByte() }
+        val session = MiWearSppSession(transport = transport, authKey = key)
+        session.use { s ->
+            s.authenticate(timeoutMs = 5_000L, fixedAppNonce = appNonce)
+            val apps = s.installRpk("com.jason.focus", 12, fakeRpk, timeoutMs = 5_000L)
+            assertEquals(1, apps.size)
+            assertEquals("com.jason.focus", apps[0].appId)
+            assertTrue("Expected multi-chunk upload", receivedChunks.size >= 3)
+
+            val rawReply = s.sendRawCommandAndWait(
+                cmdBytes = MiWearProto.encodeCommand(MiWearProto.CMD_TYPE_SYSTEM, 29),
+                expectCmdType = MiWearProto.CMD_TYPE_SYSTEM,
+                expectSubtype = 29,
+                timeoutMs = 3_000L,
+            )
+            assertNotNull(rawReply)
+            assertTrue(rawReply!!.toString(Charsets.UTF_8).contains("com.xiaomi.miwear.breath"))
+        }
+        bandThread.join(500)
     }
 }

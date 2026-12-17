@@ -10,12 +10,16 @@ from typing import Any
 from miband_sync.config import Config
 from miband_sync.daemon import (
     HEALTH_PKG,
+    MOBILE_HOST_STATE_FILE,
+    NAS_MASTER_STATE_FILE,
     WORKBENCH_PKG,
     AutoPushCoordinator,
     AutoPushStateStore,
     content_hash,
+    evaluate_master_lease,
     handle_rpk_command,
     maybe_auto_push_once,
+    write_nas_master_state,
 )
 from miband_sync.raw_store import HealthRawStore
 from miband_sync.xiaomi_proto import RpkAppRef
@@ -482,5 +486,54 @@ def test_persisted_sweep_and_health_sync_prevent_restart_wake_storm(tmp_path: Pa
     # Sweep & health sync were just persisted -> must NOT fire immediately on restart!
     assert c2.needs_queue_sweep(HEALTH_PKG, _time.monotonic()) is False
     assert c2.get_last_health_sync_age() < 10.0
+
+
+def test_phone_nas_master_failover_lease_lifecycle(tmp_path: Path) -> None:
+    now = 1_797_500_000.0
+
+    # 1. No mobile_host_state.json -> NAS connects by default
+    lease0 = evaluate_master_lease(tmp_path, now_ts=now, phone_timeout_sec=1200.0)
+    assert lease0["owner"] == "nas_default"
+    assert lease0["nasShouldConnect"] is True
+
+    # 2. Phone bridge actively connected 45s ago -> Phone owns RFCOMM Ch5, NAS stays silent standby
+    host_file = tmp_path / MOBILE_HOST_STATE_FILE
+    host_file.write_text(json.dumps({"ts": now - 45.0, "connected": True}), encoding="utf-8")
+    lease1 = evaluate_master_lease(tmp_path, now_ts=now, phone_timeout_sec=1200.0)
+    assert lease1["owner"] == "phone"
+    assert lease1["nasShouldConnect"] is False
+    assert lease1["phoneConnected"] is True
+    assert lease1["phoneAgeSec"] == 45.0
+
+    # 3. Phone explicitly disconnects -> NAS fails over immediately
+    host_file.write_text(json.dumps({"ts": now - 10.0, "connected": False}), encoding="utf-8")
+    lease2 = evaluate_master_lease(tmp_path, now_ts=now, phone_timeout_sec=1200.0)
+    assert lease2["owner"] == "nas_failover"
+    assert lease2["nasShouldConnect"] is True
+    assert lease2["reason"] == "phone_disconnected"
+
+    # 4. Phone crashed / out of range (last heartbeat connected=True, 25m ago >= 20m timeout) -> NAS fails over
+    host_file.write_text(json.dumps({"ts": now - 1500.0, "connected": True}), encoding="utf-8")
+    lease3 = evaluate_master_lease(tmp_path, now_ts=now, phone_timeout_sec=1200.0)
+    assert lease3["owner"] == "nas_failover"
+    assert lease3["nasShouldConnect"] is True
+    assert lease3["reason"] == "phone_heartbeat_stale"
+
+    # 5. Phone returns online -> NAS immediately yields back to phone
+    host_file.write_text(json.dumps({"ts": now - 3.0, "connected": True}), encoding="utf-8")
+    lease4 = evaluate_master_lease(tmp_path, now_ts=now, phone_timeout_sec=1200.0)
+    assert lease4["owner"] == "phone"
+    assert lease4["nasShouldConnect"] is False
+
+    # 6. Disabled failover timeout (<=0) forces NAS ownership; corrupt JSON falls back safely
+    assert evaluate_master_lease(tmp_path, now_ts=now, phone_timeout_sec=0.0)["owner"] == "nas_forced"
+    host_file.write_text("{corrupt", encoding="utf-8")
+    assert evaluate_master_lease(tmp_path, now_ts=now, phone_timeout_sec=1200.0)["owner"] == "nas_default"
+
+    # 7. Atomic NAS master state writer persists mode + reason cleanly
+    write_nas_master_state(tmp_path, mode="standby", reason="phone_master_active", now_ts=now)
+    saved = json.loads((tmp_path / NAS_MASTER_STATE_FILE).read_text(encoding="utf-8"))
+    assert saved == {"mode": "standby", "reason": "phone_master_active", "ts": now}
+
 
 

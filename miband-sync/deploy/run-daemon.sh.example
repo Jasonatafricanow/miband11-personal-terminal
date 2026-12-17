@@ -17,4 +17,6 @@ export MIBAND_BLE_AUTHKEY_FILE=/opt/personal-apps/data/miband/authkey.txt
 # Optional: point to WorkBench env file if using the WorkBench QuickApp
 # export WORKBENCH_ENV_FILE=/opt/personal-apps/workbench/workbench.env
 
-exec ./.venv/bin/miband-sync --data-dir "$MIBAND_DATA_DIR" ble-daemon --health-interval 1200 --queue-sweep-interval 5400 --auto-push-interval 180 --auto-push-cooldown 300
+# Default `--phone-failover-timeout 1200` (20 min) keeps NAS in silent STANDBY while Phone Bridge
+# holds RFCOMM Ch5, auto-takes over if phone goes offline >=20m, and yields within 15s on return.
+exec ./.venv/bin/miband-sync --data-dir "$MIBAND_DATA_DIR" ble-daemon --health-interval 1200 --queue-sweep-interval 5400 --auto-push-interval 180 --auto-push-cooldown 300 --phone-failover-timeout 1200
