@@ -133,22 +133,31 @@
             <text class="{{ todayKbSets > 0 ? 'kb-done-pill' : 'kb-todo-pill' }}">{{ todayKbSets > 0 ? '✓ 已练' : '待练' }}</text>
           </div>
           <text class="kb-stat" if="{{ todayKbSets > 0 }}">今日 {{ todayKbReps }}次 · {{ todayKbVolKg }}kg</text>
-          <text class="kb-stat-sub" if="{{ todayKbSets === 0 }}">摇摆 / 高脚杯深蹲 / 推举</text>
-          <text class="guide-sub mt6">3轴20Hz峰谷自动计次 · 每下轻震</text>
+          <text class="kb-stat-sub" if="{{ todayKbSets === 0 }}">摇摆 / 深蹲 / 推举</text>
+          <div class="wt-step-row mt6">
+            <div class="wt-step-btn" onclick="adjustKbWeight(-1)">
+              <text class="wt-step-txt">－</text>
+            </div>
+            <text class="wt-cur-txt">重量 {{ kbWeightKg }} kg</text>
+            <div class="wt-step-btn" onclick="adjustKbWeight(1)">
+              <text class="wt-step-txt">＋</text>
+            </div>
+          </div>
+          <text class="guide-sub mt4">有符号20Hz防双计 · 每下轻震</text>
         </div>
 
         <div class="dur-row" if="{{ kbPhase === 'idle' }}">
+          <div class="wt-pill {{ kbWeightKg === 5 ? 'wt-on' : '' }}" onclick="pickKbWeight(5)">
+            <text class="{{ kbWeightKg === 5 ? 'wt-txt-on' : 'wt-txt' }}">5kg</text>
+          </div>
+          <div class="wt-pill {{ kbWeightKg === 8 ? 'wt-on' : '' }}" onclick="pickKbWeight(8)">
+            <text class="{{ kbWeightKg === 8 ? 'wt-txt-on' : 'wt-txt' }}">8kg</text>
+          </div>
           <div class="wt-pill {{ kbWeightKg === 12 ? 'wt-on' : '' }}" onclick="pickKbWeight(12)">
-            <text class="{{ kbWeightKg === 12 ? 'wt-txt-on' : 'wt-txt' }}">12k</text>
+            <text class="{{ kbWeightKg === 12 ? 'wt-txt-on' : 'wt-txt' }}">12kg</text>
           </div>
           <div class="wt-pill {{ kbWeightKg === 16 ? 'wt-on' : '' }}" onclick="pickKbWeight(16)">
-            <text class="{{ kbWeightKg === 16 ? 'wt-txt-on' : 'wt-txt' }}">16k</text>
-          </div>
-          <div class="wt-pill {{ kbWeightKg === 20 ? 'wt-on' : '' }}" onclick="pickKbWeight(20)">
-            <text class="{{ kbWeightKg === 20 ? 'wt-txt-on' : 'wt-txt' }}">20k</text>
-          </div>
-          <div class="wt-pill {{ kbWeightKg === 24 ? 'wt-on' : '' }}" onclick="pickKbWeight(24)">
-            <text class="{{ kbWeightKg === 24 ? 'wt-txt-on' : 'wt-txt' }}">24k</text>
+            <text class="{{ kbWeightKg === 16 ? 'wt-txt-on' : 'wt-txt' }}">16kg</text>
           </div>
         </div>
 
@@ -205,6 +214,7 @@ import vibrator from "@system.vibrator";
 import brightness from "@system.brightness";
 import app from "@system.app";
 import { connectInterconnect, sendInterconnectJson } from "../../../../rpk-shared/interconnect";
+import { createKettlebellCounter, feedKettlebellSample, markKettlebellBuzz } from "../../../../rpk-shared/kettlebell";
 
 const LOCAL_KEY = "focus_pomodoro_v2";
 const IDLE_AUTO_EXIT_MS = 120000; // Auto-exit to watchface if idle for 2 min without starting a session
@@ -288,7 +298,7 @@ export default {
 
     // Daily 2-min Kettlebell UI state (non-reactive _kb buffer -> 1Hz/rep UI updates)
     kbPhase: "idle",
-    kbWeightKg: 16,
+    kbWeightKg: 5,
     kbRemSec: 120,
     kbTimeStr: "02:00",
     kbTicker: null,
@@ -974,10 +984,17 @@ export default {
     this.scheduleIdleAutoExit(IDLE_AUTO_EXIT_MS);
   },
 
-  // ---- Tab 3: Daily 2-Min Kettlebell Quick Strength (Calibrated Non-Reactive 3-Axis 20Hz Rep Counter) ----
+  // ---- Tab 3: Daily 2-Min Kettlebell Quick Strength (Signed 3-Axis 20Hz Rep Counter, v0.2.11) ----
   pickKbWeight(w) {
     if (this.kbPhase === "running") return;
-    this.kbWeightKg = w;
+    this.kbWeightKg = Math.max(1, Math.min(32, Number(w) || 5));
+    this.saveLocal();
+    this.scheduleIdleAutoExit(IDLE_AUTO_EXIT_MS);
+  },
+
+  adjustKbWeight(delta) {
+    if (this.kbPhase === "running") return;
+    this.kbWeightKg = Math.max(1, Math.min(32, (Number(this.kbWeightKg) || 5) + Number(delta)));
     this.saveLocal();
     this.scheduleIdleAutoExit(IDLE_AUTO_EXIT_MS);
   },
@@ -997,14 +1014,7 @@ export default {
     this.buzz("short");
 
     const now0 = Date.now();
-    _kb = {
-      startMs: now0,
-      g0: DEFAULT_G0,
-      reps: 0,
-      peakG: 0,
-      inSwing: false,
-      lastRepMs: 0
-    };
+    _kb = createKettlebellCounter(now0, { g0: DEFAULT_G0 });
 
     try {
       sensor.subscribeAccelerometer({
@@ -1013,21 +1023,10 @@ export default {
           const k = _kb;
           if (!k) return;
           const now = Date.now();
-          if (now - k.startMs < 600) return;
-          const x = Number(res.x) || 0;
-          const y = Number(res.y) || 0;
-          const z = Number(res.z) || 0;
-          const mag = Math.sqrt(x * x + y * y + z * z);
-          const aDyn = Math.abs(mag - k.g0);
-          const gTotal = mag / k.g0;
-          if (gTotal > k.peakG) k.peakG = gTotal;
-          if (!k.inSwing) {
-            if (aDyn >= 4.2) k.inSwing = true;
-          } else if (aDyn <= 1.8 && now - k.lastRepMs >= 700) {
-            k.inSwing = false;
-            k.lastRepMs = now;
-            k.reps++;
-            this.kbReps = k.reps;
+          const out = feedKettlebellSample(k, res.x, res.y, res.z, now);
+          if (out.counted) {
+            this.kbReps = out.reps;
+            markKettlebellBuzz(k, now);
             this.buzz("short");
           }
         }
@@ -1307,8 +1306,8 @@ export default {
 
 .wt-pill {
   width: 45px;
-  height: 40px;
-  border-radius: 20px;
+  height: 38px;
+  border-radius: 19px;
   background-color: #ffffff;
   border-width: 1px;
   border-color: #cbd5e1;
@@ -1317,7 +1316,26 @@ export default {
 }
 
 .wt-on { background-color: #ffedd5; border-color: #fb923c; }
-.wt-txt { color: #475569; font-size: 14px; font-weight: bold; }
+.wt-txt { color: #475569; font-size: 13px; font-weight: bold; }
+.wt-step-row {
+  width: 168px;
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+}
+.wt-step-btn {
+  width: 34px;
+  height: 28px;
+  border-radius: 14px;
+  background-color: #ffedd5;
+  border-width: 1px;
+  border-color: #fb923c;
+  justify-content: center;
+  align-items: center;
+}
+.wt-step-txt { color: #c2410c; font-size: 16px; font-weight: bold; }
+.wt-cur-txt { color: #0f172a; font-size: 14px; font-weight: bold; }
+.mt4 { margin-top: 4px; }
 .wt-txt-on { color: #c2410c; font-size: 14px; font-weight: bold; }
 
 .card {
