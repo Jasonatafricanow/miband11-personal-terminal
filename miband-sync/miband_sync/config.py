@@ -85,6 +85,7 @@ class Config:
     agent_cooldown_min: int = 120
     agent_max_daily_wrist_alerts: int = 4
     agent_auto_dispatch: bool = False
+    user_hr_max: int = 190
 
     @property
     def tzinfo(self) -> ZoneInfo:
@@ -175,4 +176,5 @@ class Config:
             agent_cooldown_min=_env_int("MIBAND_AGENT_COOLDOWN_MIN", 120),
             agent_max_daily_wrist_alerts=_env_int("MIBAND_AGENT_MAX_DAILY_ALERTS", 4),
             agent_auto_dispatch=_env_bool("MIBAND_AGENT_AUTO_DISPATCH", False),
+            user_hr_max=max(155, min(215, _env_int("MIBAND_USER_HR_MAX", 190))),
         )

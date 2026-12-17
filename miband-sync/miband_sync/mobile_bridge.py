@@ -205,12 +205,343 @@ def load_mobile_host_state(data_dir: Path, *, max_age_sec: int = 300) -> dict[st
     return out
 
 
+def compute_personal_hrr(hr_bpm: float, rhr_bpm: float, hr_max_bpm: float = 190.0) -> float:
+    """Karvonen Heart Rate Reserve fraction: (HR - RHR) / (HR_max - RHR)."""
+    rhr = max(35.0, min(105.0, float(rhr_bpm)))
+    hmax = max(rhr + 50.0, min(220.0, float(hr_max_bpm)))
+    return (float(hr_bpm) - rhr) / (hmax - rhr)
+
+
+def resolve_personal_hrr_baseline(
+    store: HealthRawStore | None,
+    device_id: str = "",
+    *,
+    fallback_rhr: int | None = None,
+    default_hr_max: int = 190,
+) -> tuple[float, float]:
+    """Return `(rhr_bpm, hr_max_bpm)` from recent 14-day RHR median and observed peak sport HR."""
+    rhr_vals: list[float] = []
+    obs_max_hr = 0
+    if store is not None and device_id:
+        try:
+            with store._connect() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT hr_resting FROM daily_summaries
+                    WHERE device_id = ? AND hr_resting BETWEEN 35 AND 105
+                    ORDER BY day_date DESC LIMIT 14
+                    """,
+                    (device_id,),
+                ).fetchall()
+                rhr_vals = [float(r[0]) for r in rows if r and r[0]]
+                row_max = conn.execute(
+                    """
+                    SELECT MAX(hr_max) FROM sport_workouts
+                    WHERE device_id = ? AND hr_max BETWEEN 150 AND 215
+                    """,
+                    (device_id,),
+                ).fetchone()
+                if row_max and row_max[0]:
+                    obs_max_hr = int(row_max[0])
+        except Exception as exc:
+            logger.warning("resolve_personal_hrr_baseline query failed: %s", exc)
+    if rhr_vals:
+        rhr_vals.sort()
+        mid = len(rhr_vals) // 2
+        rhr_bpm = rhr_vals[mid] if len(rhr_vals) % 2 == 1 else (rhr_vals[mid - 1] + rhr_vals[mid]) / 2.0
+    elif fallback_rhr and 35 <= int(fallback_rhr) <= 105:
+        rhr_bpm = float(fallback_rhr)
+    else:
+        rhr_bpm = 62.0
+    hr_max_bpm = float(max(int(default_hr_max or 190), obs_max_hr, int(rhr_bpm) + 60))
+    hr_max_bpm = min(215.0, hr_max_bpm)
+    return round(rhr_bpm, 1), round(hr_max_bpm, 1)
+
+
+def extract_phone_activity_intervals(
+    mob_events: list[dict[str, Any]],
+    *,
+    end_cap_ms: int,
+    max_open_ms: int = 90 * 60_000,
+) -> list[dict[str, Any]]:
+    """Pair hardware ActivityRecognition enter/exit events into clean `[startTsMs, endTsMs]` intervals."""
+    motion_set = {"ON_BICYCLE", "WALKING", "RUNNING", "IN_VEHICLE"}
+    ordered = sorted(mob_events or [], key=lambda e: int(e.get("tsMs") or 0))
+    intervals: list[dict[str, Any]] = []
+    open_act: str = ""
+    open_ts: int = 0
+
+    def _close(ts_end: int) -> None:
+        nonlocal open_act, open_ts
+        if open_act and open_ts > 0 and ts_end > open_ts + 60_000:
+            intervals.append(
+                {
+                    "startTsMs": open_ts,
+                    "endTsMs": min(ts_end, open_ts + max_open_ms),
+                    "activity": open_act,
+                }
+            )
+        open_act = ""
+        open_ts = 0
+
+    for ev in ordered:
+        k = str(ev.get("kind") or "")
+        ts = int(ev.get("tsMs") or 0)
+        act = str(ev.get("activity") or "").strip().upper()
+        if ts <= 0:
+            continue
+        if k == "activity":
+            if act == "STILL":
+                _close(ts)
+            elif act in motion_set:
+                if open_act == act:
+                    continue
+                _close(ts)
+                open_act = act
+                open_ts = ts
+        elif k == "activity_exit":
+            if not act or act == open_act:
+                _close(ts)
+
+    if open_act and open_ts > 0 and end_cap_ms > open_ts + 60_000:
+        _close(end_cap_ms)
+    return intervals
+
+
+def detect_auto_workouts(
+    act_rows: list[dict[str, Any]],
+    *,
+    blocked_ranges: list[tuple[int, int]] | None = None,
+    phone_activity_intervals: list[dict[str, Any]] | None = None,
+    rhr_bpm: float = 62.0,
+    hr_max_bpm: float = 190.0,
+    now_ms: int | None = None,
+    settled_only: bool = False,
+    settle_margin_ms: int = 10 * 60_000,
+) -> list[dict[str, Any]]:
+    """Zero-band-battery backend auto-workout detector fusing personal %HRR + band motion + phone ActivityRecognition.
+
+    Distinguishes:
+    - `biking`: phone `ON_BICYCLE` + sustained personal cardiovascular effort (`%HRR >= 0.28`), even with 0 band steps.
+    - `running`: high step cadence (`>= 130` or `>= 110` with `%HRR >= 0.48` / phone `RUNNING`).
+    - `walking`: sustained brisk walking (`>= 12 min`, `>= 900` steps, cadence `>= 75`, `%HRR >= 0.30` or phone `WALKING`).
+    - `strength_training`: low-cadence (`< 45 spm`) elevated `%HRR` sets (`active >= 4 min`, `dur >= 5 min`,
+      `peak %HRR >= 0.46`, `active avg %HRR >= 0.42`, allowing up to 3-min inter-set rest gaps) strictly outside
+      `IN_VEHICLE` and `ON_BICYCLE` intervals.
+    """
+    blocks = list(blocked_ranges or [])
+    pa_intervals = list(phone_activity_intervals or [])
+    rows_sorted = sorted(act_rows or [], key=lambda r: int(r.get("ts_ms") or 0))
+    if not rows_sorted:
+        return []
+
+    def _overlaps(a: int, b: int, ranges: list[tuple[int, int]], pad_ms: int = 0) -> bool:
+        return any(a <= (rb + pad_ms) and b >= (ra - pad_ms) for ra, rb in ranges)
+
+    def _is_blocked_min(ts_ms: int) -> bool:
+        return any(ra <= ts_ms < rb for ra, rb in blocks)
+
+    def _phone_overlap_frac(a: int, b: int, target_act: str) -> float:
+        span = max(1, b - a)
+        ov = 0
+        for iv in pa_intervals:
+            if iv.get("activity") != target_act:
+                continue
+            ia = max(a, int(iv["startTsMs"]))
+            ib = min(b, int(iv["endTsMs"]))
+            if ib > ia:
+                ov += ib - ia
+        return ov / float(span)
+
+    vehicle_ranges = [
+        (int(iv["startTsMs"]), int(iv["endTsMs"]))
+        for iv in pa_intervals
+        if iv.get("activity") == "IN_VEHICLE"
+    ]
+
+    detected: list[dict[str, Any]] = []
+
+    # Path A: Phone hardware ActivityRecognition `ON_BICYCLE` + Band %HRR verification
+    for iv in pa_intervals:
+        if iv.get("activity") != "ON_BICYCLE":
+            continue
+        ca = int(iv["startTsMs"])
+        cb = int(iv["endTsMs"])
+        dur_min = int(round((cb - ca) / 60_000.0))
+        if dur_min < 6 or _overlaps(ca, cb, blocks, pad_ms=2 * 60_000):
+            continue
+        if settled_only and now_ms is not None and cb > (now_ms - settle_margin_ms):
+            continue
+        sub = [r for r in rows_sorted if ca <= int(r.get("ts_ms") or 0) < cb]
+        hrs = [int(r["heart_rate"]) for r in sub if r.get("heart_rate") and int(r["heart_rate"]) > 0]
+        if len(hrs) < 3:
+            continue
+        avg_hr = sum(hrs) / float(len(hrs))
+        max_hr = max(hrs)
+        avg_hrr = compute_personal_hrr(avg_hr, rhr_bpm, hr_max_bpm)
+        peak_hrr = compute_personal_hrr(max_hr, rhr_bpm, hr_max_bpm)
+        if avg_hrr < 0.28 and peak_hrr < 0.38:
+            continue
+        tot_steps = sum(int(r.get("steps") or 0) for r in sub)
+        kcal = sum(int(r.get("active_calories") or 0) for r in sub)
+        dist_m = sum(int(r.get("distance_cm") or 0) for r in sub) // 100
+        detected.append(
+            {
+                "recordId": f"miband11:auto:biking:{ca}",
+                "exerciseType": "biking",
+                "title": f"自动识别 · 骑行 ({dur_min}分 · 均心率 {int(round(avg_hr))})",
+                "notes": f"均心率 {int(round(avg_hr))} / 峰值 {max_hr} bpm · {int(round(avg_hrr * 100))}% HRR · 手机骑行融合",
+                "startTsMs": ca,
+                "endTsMs": cb,
+                "durationMin": dur_min,
+                "durationSec": max(60, (cb - ca) // 1000),
+                "steps": tot_steps,
+                "distanceM": dist_m if dist_m >= 100 else None,
+                "calories": kcal if kcal > 0 else None,
+                "avgHr": int(round(avg_hr)),
+                "maxHr": max_hr,
+                "avgHrrPct": round(avg_hrr * 100.0, 1),
+                "peakHrrPct": round(peak_hrr * 100.0, 1),
+                "maxSpeedKmh": None,
+                "source": "auto_detected",
+                "autoDetected": True,
+            }
+        )
+        blocks.append((ca, cb))
+
+    # Path B: Band personal %HRR + step cadence + raw_intensity (with 3-min inter-set rest tolerance)
+    def _is_exercise_min(r: dict[str, Any]) -> bool:
+        ts_m = int(r.get("ts_ms") or 0)
+        if _is_blocked_min(ts_m) or _overlaps(ts_m, ts_m + 60_000, vehicle_ranges):
+            return False
+        st_m = int(r.get("steps") or 0)
+        hr_m = int(r.get("heart_rate") or 0)
+        inten_m = int(r.get("raw_intensity") or 0)
+        if st_m >= 65:
+            return True
+        if hr_m <= 0:
+            return False
+        hrr_m = compute_personal_hrr(hr_m, rhr_bpm, hr_max_bpm)
+        return (hrr_m >= 0.42 and (inten_m >= 1 or st_m >= 8)) or (hrr_m >= 0.50)
+
+    ex_runs: list[list[dict[str, Any]]] = []
+    cur_run: list[dict[str, Any]] = []
+    for r in rows_sorted:
+        if _is_exercise_min(r):
+            ts_m = int(r.get("ts_ms") or 0)
+            # Allow up to 3-minute inter-set rest gap (<= 4 min timestamp delta between active minutes)
+            if not cur_run or (ts_m - int(cur_run[-1]["ts_ms"])) <= 4 * 60_000:
+                cur_run.append(r)
+            else:
+                ex_runs.append(cur_run)
+                cur_run = [r]
+    if cur_run:
+        ex_runs.append(cur_run)
+
+    for run in ex_runs:
+        active_min = len(run)
+        if active_min < 4:
+            continue
+        r_start = int(run[0]["ts_ms"])
+        r_end = int(run[-1]["ts_ms"]) + 60_000
+        dur_min = max(1, int(round((r_end - r_start) / 60_000.0)))
+        if dur_min < 5:
+            continue
+        if _overlaps(r_start, r_end, blocks, pad_ms=2 * 60_000):
+            continue
+        if settled_only and now_ms is not None and r_end > (now_ms - settle_margin_ms):
+            continue
+
+        span_rows = [r for r in rows_sorted if r_start <= int(r.get("ts_ms") or 0) < r_end]
+        tot_steps = sum(int(x.get("steps") or 0) for x in span_rows)
+        avg_cadence = tot_steps / float(dur_min)
+        hrs_all = [int(x["heart_rate"]) for x in span_rows if x.get("heart_rate") and int(x["heart_rate"]) > 0]
+        hrs_act = [int(x["heart_rate"]) for x in run if x.get("heart_rate") and int(x["heart_rate"]) > 0]
+        if not hrs_all:
+            continue
+        avg_hr = sum(hrs_all) / float(len(hrs_all))
+        active_avg_hr = (sum(hrs_act) / float(len(hrs_act))) if hrs_act else avg_hr
+        max_hr = max(hrs_all)
+        avg_hrr = compute_personal_hrr(avg_hr, rhr_bpm, hr_max_bpm)
+        active_avg_hrr = compute_personal_hrr(active_avg_hr, rhr_bpm, hr_max_bpm)
+        peak_hrr = compute_personal_hrr(max_hr, rhr_bpm, hr_max_bpm)
+        dist_m = sum(int(x.get("distance_cm") or 0) for x in span_rows) // 100
+        kcal = sum(int(x.get("active_calories") or 0) for x in span_rows)
+
+        phone_veh = _phone_overlap_frac(r_start, r_end, "IN_VEHICLE") >= 0.4
+        phone_bike = _phone_overlap_frac(r_start, r_end, "ON_BICYCLE") >= 0.35
+        phone_run = _phone_overlap_frac(r_start, r_end, "RUNNING") >= 0.30
+        phone_walk = _phone_overlap_frac(r_start, r_end, "WALKING") >= 0.30
+        if phone_veh:
+            continue
+
+        auto_ex_type = ""
+        auto_title = ""
+        if phone_bike and (avg_hrr >= 0.28 or peak_hrr >= 0.38):
+            auto_ex_type = "biking"
+            auto_title = f"自动识别 · 骑行 ({dur_min}分 · 均心率 {int(round(avg_hr))})"
+        elif dur_min >= 8 and tot_steps >= 900 and (
+            avg_cadence >= 130 or (avg_cadence >= 110 and (avg_hrr >= 0.48 or phone_run))
+        ):
+            auto_ex_type = "running"
+            auto_title = f"自动识别 · 跑步 ({dur_min}分 · {tot_steps}步)"
+        elif dur_min >= 12 and tot_steps >= 900 and avg_cadence >= 75 and (avg_hrr >= 0.30 or phone_walk):
+            auto_ex_type = "walking"
+            auto_title = f"自动识别 · 快走有氧 ({dur_min}分 · {tot_steps}步)"
+        elif (
+            active_min >= 4
+            and dur_min >= 5
+            and avg_cadence < 45
+            and active_avg_hrr >= 0.42
+            and peak_hrr >= 0.46
+        ):
+            auto_ex_type = "strength_training"
+            auto_title = f"自动识别 · 力量/无氧 ({dur_min}分 · 均心率 {int(round(avg_hr))})"
+
+        if auto_ex_type:
+            note_parts = [f"均心率 {int(round(avg_hr))} / 峰值 {max_hr} bpm", f"{int(round(avg_hrr * 100))}% HRR"]
+            if dist_m >= 100:
+                note_parts.append(f"{dist_m / 1000.0:.2f}km")
+            if tot_steps >= 100:
+                note_parts.append(f"{tot_steps}步")
+            note_parts.append("后台算法识别")
+            detected.append(
+                {
+                    "recordId": f"miband11:auto:{auto_ex_type}:{r_start}",
+                    "exerciseType": auto_ex_type,
+                    "title": auto_title,
+                    "notes": " · ".join(note_parts),
+                    "startTsMs": r_start,
+                    "endTsMs": r_end,
+                    "durationMin": dur_min,
+                    "durationSec": max(60, (r_end - r_start) // 1000),
+                    "steps": tot_steps,
+                    "distanceM": dist_m if dist_m >= 100 else None,
+                    "calories": kcal if kcal > 0 else None,
+                    "avgHr": int(round(avg_hr)),
+                    "maxHr": max_hr,
+                    "avgHrrPct": round(avg_hrr * 100.0, 1),
+                    "peakHrrPct": round(peak_hrr * 100.0, 1),
+                    "maxSpeedKmh": None,
+                    "source": "auto_detected",
+                    "autoDetected": True,
+                }
+            )
+            blocks.append((r_start, r_end))
+
+    detected.sort(key=lambda x: x["startTsMs"])
+    return detected
+
+
 def _load_workouts_for_export(
     data_dir: Path,
     *,
     since_ms: int = 0,
     store: HealthRawStore | None = None,
     device_id: str = "",
+    include_auto_detected: bool = False,
+    hr_max_bpm: int = 190,
+    now_ms: int | None = None,
 ) -> list[dict[str, Any]]:
     """Collect structured workouts: Mi Band 11 native `sport_workouts` + Kettlebell + Football."""
     out: list[dict[str, Any]] = []
@@ -328,6 +659,58 @@ def _load_workouts_for_export(
                 )
         except Exception as exc:
             logger.debug("Skipping football workouts export: %s", exc)
+
+    # 3. Settled backend %HRR auto-detected workouts (strictly deduplicated against native/manual workouts,
+    # sleep, breathing, HR alerts, and car driving) -> synced directly to Health Connect ExerciseSessionRecord.
+    if include_auto_detected and store is not None and device_id:
+        try:
+            cur_now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+            auto_since_ms = max(int(since_ms), cur_now_ms - 7 * 86400 * 1000)
+            act_rows, day_rhr = store.get_activity_window(device_id, auto_since_ms, cur_now_ms)
+            if act_rows:
+                rhr_bpm, eff_hr_max = resolve_personal_hrr_baseline(
+                    store, device_id, fallback_rhr=day_rhr, default_hr_max=hr_max_bpm
+                )
+                blockers: list[tuple[int, int]] = [
+                    (int(w["startTsMs"]) - 5 * 60_000, int(w["endTsMs"]) + 5 * 60_000) for w in out
+                ]
+                for ep in store.list_merged_sleep_episodes(device_id, limit_rows=80):
+                    st_s = int(ep.get("start_ts_ms") or 0)
+                    en_s = int(ep.get("wakeup_ts_ms") or ep.get("end_ts_ms") or 0)
+                    if en_s > st_s and en_s >= auto_since_ms - 12 * 3600_000:
+                        blockers.append((st_s, en_s))
+                for mr in store.list_mindfulness_sessions(device_id, since_ms=auto_since_ms - 3600_000, limit=100):
+                    st_m = int(mr.get("start_ts_ms") or 0)
+                    en_m = int(mr.get("end_ts_ms") or 0)
+                    if en_m > st_m:
+                        blockers.append((st_m, en_m))
+                for al in _load_hr_alerts_window(Path(data_dir), auto_since_ms, cur_now_ms):
+                    blockers.append((int(al["startTsMs"]), int(al["endTsMs"])))
+                mob_ev = _load_mobile_events_window(Path(data_dir), auto_since_ms - 12 * 3600_000, cur_now_ms)
+                drive_st: int | None = None
+                for ev in mob_ev:
+                    ek = str(ev.get("kind") or "")
+                    ets = int(ev.get("tsMs") or 0)
+                    if ek == "car_bt_connect" and drive_st is None:
+                        drive_st = ets
+                    elif ek == "car_bt_disconnect" and drive_st is not None:
+                        if ets > drive_st + 60_000:
+                            blockers.append((drive_st, ets))
+                        drive_st = None
+                pa_ivs = extract_phone_activity_intervals(mob_ev, end_cap_ms=cur_now_ms)
+                for aw in detect_auto_workouts(
+                    act_rows,
+                    blocked_ranges=blockers,
+                    phone_activity_intervals=pa_ivs,
+                    rhr_bpm=rhr_bpm,
+                    hr_max_bpm=eff_hr_max,
+                    now_ms=cur_now_ms,
+                    settled_only=True,
+                ):
+                    if int(aw["endTsMs"]) > since_ms:
+                        out.append(aw)
+        except Exception as exc:
+            logger.warning("Skipping auto-detected workouts export: %s", exc)
 
     out.sort(key=lambda x: x["startTsMs"])
     return out
@@ -657,6 +1040,8 @@ def export_health_connect_delta(
         since_ms=max(0, min_ts - 7 * 86400 * 1000),
         store=store,
         device_id=config.device_id,
+        include_auto_detected=True,
+        hr_max_bpm=getattr(config, "user_hr_max", 190),
     )
 
     bstate = store.classify_band_activity_state(config.device_id)
@@ -1752,81 +2137,43 @@ def build_day_activity_timeline(
             extra={"kcal": mc["kcal"], "mealCount": mc["itemCount"]},
         )
 
-    # 6b. Layer A — Backend Auto-Workout Detection on sustained unlogged cardio/strength blocks
+    # 6b. Layer A — Backend Auto-Workout Detection (%HRR + Band Motion + Phone ActivityRecognition)
     auto_blockers = [
         (seg["startTsMs"], seg["endTsMs"])
         for seg in segments
-        if seg["kind"] in ("sleep_main", "sleep_nap", "workout", "hr_alert", "breathing")
+        if seg["kind"] in ("sleep_main", "sleep_nap", "workout", "hr_alert", "breathing", "driving")
     ]
-    rhr_base = int(_rhr) if (_rhr and 35 <= int(_rhr) <= 110) else 65
-    str_hr_thr = max(112, rhr_base + 40)
-
-    def _is_auto_blocked(ts_ms: int) -> bool:
-        return any(a <= ts_ms <= b for a, b in auto_blockers)
-
-    def _is_exercise_min(r: dict[str, Any]) -> bool:
-        ts_m = int(r.get("ts_ms") or 0)
-        if _is_auto_blocked(ts_m):
-            return False
-        st_m = int(r.get("steps") or 0)
-        hr_m = int(r.get("heart_rate") or 0)
-        inten_m = int(r.get("raw_intensity") or 0)
-        return (st_m >= 65) or (hr_m >= str_hr_thr and (inten_m >= 6 or st_m >= 15))
-
-    ex_runs: list[list[dict[str, Any]]] = []
-    cur_run: list[dict[str, Any]] = []
-    for r in act_rows:
-        if _is_exercise_min(r):
-            ts_m = int(r.get("ts_ms") or 0)
-            if not cur_run or (ts_m - int(cur_run[-1]["ts_ms"])) <= 2 * 60_000:
-                cur_run.append(r)
-            else:
-                ex_runs.append(cur_run)
-                cur_run = [r]
-    if cur_run:
-        ex_runs.append(cur_run)
-
-    for run in ex_runs:
-        if len(run) < 10:
-            continue
-        r_start = int(run[0]["ts_ms"])
-        r_end = int(run[-1]["ts_ms"]) + 60_000
-        dur_min = max(1, int(round((r_end - r_start) / 60_000.0)))
-        if dur_min < 10:
-            continue
-        tot_steps = sum(int(x.get("steps") or 0) for x in run)
-        avg_cadence = tot_steps / float(dur_min)
-        hrs = [int(x["heart_rate"]) for x in run if x.get("heart_rate") and int(x["heart_rate"]) > 0]
-        avg_hr = (sum(hrs) / len(hrs)) if hrs else 0.0
-        intens = [int(x["raw_intensity"]) for x in run if x.get("raw_intensity") is not None]
-        avg_inten = (sum(intens) / len(intens)) if intens else 0.0
-        dist_m = sum(int(x.get("distance_cm") or 0) for x in run) // 100
-
-        auto_ex_type = ""
-        auto_title = ""
-        if tot_steps >= 1100 and (avg_cadence >= 135 or (avg_cadence >= 115 and avg_hr >= 125)):
-            auto_ex_type = "running"
-            auto_title = f"自动识别 · 跑步 ({dur_min}分 · {tot_steps}步)"
-        elif dur_min >= 12 and tot_steps >= 900 and avg_cadence >= 75 and avg_hr >= 108:
-            auto_ex_type = "walking"
-            auto_title = f"自动识别 · 快走有氧 ({dur_min}分 · {tot_steps}步)"
-        elif dur_min >= 12 and avg_hr >= str_hr_thr and avg_inten >= 8.0 and avg_cadence < 45:
-            auto_ex_type = "strength_training"
-            auto_title = f"自动识别 · 力量/无氧 ({dur_min}分 · 均心率 {int(round(avg_hr))})"
-
-        if auto_ex_type:
-            _add_seg(
-                r_start,
-                r_end,
-                "workout",
-                auto_title,
-                source="auto_detected",
-                extra={
-                    "autoDetected": True,
-                    "exerciseType": auto_ex_type,
-                    "distanceM": dist_m if dist_m >= 100 else None,
-                },
-            )
+    rhr_bpm, hr_max_bpm = resolve_personal_hrr_baseline(
+        store,
+        config.device_id,
+        fallback_rhr=_rhr,
+        default_hr_max=getattr(config, "user_hr_max", 190),
+    )
+    rhr_base = int(round(rhr_bpm))
+    phone_act_ivs = extract_phone_activity_intervals(mob_events, end_cap_ms=min(e_ms, now_ms))
+    for aw in detect_auto_workouts(
+        act_rows,
+        blocked_ranges=auto_blockers,
+        phone_activity_intervals=phone_act_ivs,
+        rhr_bpm=rhr_bpm,
+        hr_max_bpm=hr_max_bpm,
+        now_ms=now_ms,
+        settled_only=False,
+    ):
+        _add_seg(
+            int(aw["startTsMs"]),
+            int(aw["endTsMs"]),
+            "workout",
+            str(aw["title"]),
+            source="auto_detected",
+            extra={
+                "autoDetected": True,
+                "exerciseType": aw["exerciseType"],
+                "distanceM": aw.get("distanceM"),
+                "avgHrrPct": aw.get("avgHrrPct"),
+                "peakHrrPct": aw.get("peakHrrPct"),
+            },
+        )
 
     # 7. Standalone significant walking bursts (>= 80 steps) not covered by sleep/outing/workout
     walk_blockers = [
