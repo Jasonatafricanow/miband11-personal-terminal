@@ -479,6 +479,43 @@ def test_parse_daily_summary_v5_standing_24bit_hourly_bitmask():
     assert row.standing == 11
 
 
+def test_save_raw_activity_bin_guards_zero_rollover_and_lower_step_daily_summary(tmp_path):
+    from miband_sync.xiaomi_health import save_raw_activity_bin
+
+    ts = 1797436800  # 2026-12-17 00:00:00+08
+    flags = (TYPE_ACTIVITY << 7) | (SUBTYPE_ACTIVITY_DAILY << 2) | DETAIL_SUMMARY
+    fid_bytes = struct.pack("<IbBB", ts, 32, 5, flags)
+    fid = ActivityFileId.from_bytes(fid_bytes)
+
+    def _mk_summary(steps: int, zero_hdr: bool = False) -> bytes:
+        hdr = bytes([0x00, 0x00, 0x00, 0x00]) if zero_hdr else bytes([0x80, 0x00, 0x00, 0x00])
+        body = bytes(53) if zero_hdr else (struct.pack("<I", steps) + bytes(49))
+        return _wrap_crc(fid_bytes + b"\x00" + hdr + body)
+
+    full_bin = _mk_summary(2865)
+    lower_bin = _mk_summary(120)
+    zero_rollover_bin = _mk_summary(0, zero_hdr=True)
+    higher_bin = _mk_summary(3120)
+    assert len(zero_rollover_bin) == 69
+
+    # 1. Valid snapshot archived
+    save_raw_activity_bin(tmp_path, fid, full_bin)
+    assert (tmp_path / fid.filename).read_bytes() == full_bin
+
+    # 2. Post-midnight 69-byte all-zero rollover packet MUST NOT overwrite valid archive
+    save_raw_activity_bin(tmp_path, fid, zero_rollover_bin)
+    assert (tmp_path / fid.filename).read_bytes() == full_bin
+
+    # 3. Lower-step partial snapshot MUST NOT downgrade valid archive
+    save_raw_activity_bin(tmp_path, fid, lower_bin)
+    assert (tmp_path / fid.filename).read_bytes() == full_bin
+
+    # 4. Higher-step valid snapshot DOES upgrade archive
+    save_raw_activity_bin(tmp_path, fid, higher_bin)
+    assert (tmp_path / fid.filename).read_bytes() == higher_bin
+
+
+
 
 
 
