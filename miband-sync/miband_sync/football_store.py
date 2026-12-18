@@ -8,9 +8,10 @@ import math
 import sqlite3
 import statistics
 import xml.etree.ElementTree as ET
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 from zoneinfo import ZoneInfo
 
 from .raw_store import HealthRawStore
@@ -282,10 +283,15 @@ class FootballStore:
                 if col_name not in cols:
                     conn.execute(f"ALTER TABLE matches ADD COLUMN {col_name} {col_def}")
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(str(self.db_path), timeout=30.0)
         conn.row_factory = sqlite3.Row
-        return conn
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     # ---------------- Sprint Tests ----------------
     def save_sprint_test(self, payload: dict[str, Any], *, tz: ZoneInfo) -> dict[str, Any]:

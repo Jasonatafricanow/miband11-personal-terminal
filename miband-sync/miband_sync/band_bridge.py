@@ -1558,18 +1558,32 @@ def forward_band_dose_action(
     amount: str = "1份",
     note: str = "小米手环快捷打卡",
     nutrition_base_url: str | None = None,
+    event_id: str | None = None,
+    taken_at_ms: int | None = None,
+    dedup_window_sec: int = 300,
 ) -> tuple[int, Any]:
     """Forward a one-tap supplement/medication check-in from the band to /api/dose-webhook."""
     base = (nutrition_base_url or _nutrition_base_url(config)).rstrip("/")
-    now_iso = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-    # Minute-bucketed idempotency key prevents accidental double-taps on the tiny band screen
-    minute_key = now_iso[:16]
-    digest = hashlib.sha256(f"{config.nutrition_member_id}:{medication}:{minute_key}".encode("utf-8")).hexdigest()[:12]
+    if taken_at_ms is not None and int(taken_at_ms) > 0:
+        taken_dt = datetime.fromtimestamp(int(taken_at_ms) / 1000.0, tz=timezone.utc).replace(microsecond=0)
+    else:
+        taken_dt = datetime.now(timezone.utc).replace(microsecond=0)
+    taken_iso = taken_dt.isoformat().replace("+00:00", "Z")
+    # Prefer client-supplied event_id or tap timestamp so replayed offline queues never duplicate doses across minutes.
+    if event_id and str(event_id).strip():
+        dedup_seed = f"{config.nutrition_member_id}:{medication}:ev:{str(event_id).strip()}"
+    elif taken_at_ms is not None and int(taken_at_ms) > 0:
+        dedup_seed = f"{config.nutrition_member_id}:{medication}:ts:{int(taken_at_ms) // 60_000}"
+    else:
+        win = max(60, int(dedup_window_sec))
+        bucket = int(taken_dt.timestamp()) // win
+        dedup_seed = f"{config.nutrition_member_id}:{medication}:win{win}:{bucket}"
+    digest = hashlib.sha256(dedup_seed.encode("utf-8")).hexdigest()[:12]
     payload = {
         "memberId": config.nutrition_member_id,
         "medication": medication,
         "amount": amount,
-        "takenAt": now_iso,
+        "takenAt": taken_iso,
         "sourceEventId": f"miband11:dose:{digest}",
         "source": config.nutrition_source,
         "note": note,
