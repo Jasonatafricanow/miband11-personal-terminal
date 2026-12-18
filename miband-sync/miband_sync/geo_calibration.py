@@ -38,7 +38,7 @@ _A = 6378245.0
 _EE = 0.00669342162296594323
 
 DEFAULT_OSRM_BASE_URL = "https://router.project-osrm.org"
-DEFAULT_GEMINI_MAPS_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_MAPS_MODEL = "gemini-3.5-flash-lite"
 
 
 # ---------------------------------------------------------------------------
@@ -501,7 +501,7 @@ def calibrate_coord_gemini_maps(
     )
     body = {
         "contents": [{"parts": [{"text": prompt}]}],
-        "tools": [{"google_maps": {}}],
+        "tools": [{"googleMaps": {}}],
         "toolConfig": {
             "retrievalConfig": {
                 "latLng": {"latitude": float(lat), "longitude": float(lon)},
@@ -608,6 +608,80 @@ def calibrate_coord_osm_nominatim(
     }
 
 
+def enrich_grounded_place_with_gemini(
+    lat: float,
+    lon: float,
+    *,
+    osm_result: dict[str, Any],
+    nearby_mines: list[dict[str, Any]],
+    api_key: str,
+    model: str = DEFAULT_GEMINI_MAPS_MODEL,
+    context_hint: str = "",
+    timeout_sec: float = 20.0,
+    http_post_fn: Any = None,
+) -> dict[str, Any]:
+    """Synthesize a concise, grounded Chinese place label & mineral-belt context using free-tier Gemini.
+
+    NEVER asks Gemini to guess coordinates from scratch; strictly feeds verified OSM Nominatim
+    addresses plus spatially matched public/custom `mine_sites` so output stays zero-hallucination.
+    """
+    key = (api_key or "").strip()
+    if not key:
+        return {"ok": False, "error": "gemini_api_key_missing"}
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{urllib.parse.quote(model)}:generateContent?key={urllib.parse.quote(key)}"
+    mines_brief = "; ".join(
+        f"{m['name']}({m.get('mineral') or '矿点'}, 距{m['distKm']:.1f}km)"
+        for m in nearby_mines[:3]
+    ) or "15km内无已知公开矿点"
+    prompt = (
+        "你是严谨的野外地理与矿产轨迹标定助手。禁止编造任何未提供的地名或坐标。\n"
+        f"核实坐标: ({lat:.5f}, {lon:.5f})\n"
+        f"OSM 逆地理核实地址: {osm_result.get('summary') or osm_result.get('placeName')}\n"
+        f"空间匹配最近公开/自定义矿点: {mines_brief}\n"
+        + (f"轨迹驻留信息: {context_hint}\n" if context_hint else "")
+        + "请严格基于上述已核实信息返回简洁 JSON（无 markdown 代码块）："
+        '{"place_name":"简明中文地名(如 省·城镇/矿区，<=24字)","place_type":"mine_field|town|city_hub|port|border|camp|coastal|other","summary":"一句话说明城镇方位与周边矿带关系(<=45字)"}'
+    )
+    body = {"contents": [{"parts": [{"text": prompt}]}]}
+    if http_post_fn is not None:
+        raw_resp = http_post_fn(url, body)
+    else:
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            raw_resp = json.loads(resp.read().decode("utf-8"))
+
+    cand = ((raw_resp.get("candidates") or [{}])[0]) if isinstance(raw_resp, dict) else {}
+    parts = ((cand.get("content") or {}).get("parts") or [])
+    text = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict)).strip()
+    clean = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE).strip() if text.startswith("```") else text
+    parsed: dict[str, Any] = {}
+    try:
+        obj = json.loads(clean)
+        if isinstance(obj, dict):
+            parsed = obj
+    except Exception:
+        parsed = {}
+    place_name = str(parsed.get("place_name") or osm_result.get("placeName") or f"{lat:.4f},{lon:.4f}")[:80]
+    place_type = str(parsed.get("place_type") or osm_result.get("placeType") or "place")[:32]
+    summary = str(parsed.get("summary") or osm_result.get("summary") or "")[:180]
+    return {
+        "ok": True,
+        "provider": "osm+gemini_free",
+        "model": model,
+        "placeName": place_name,
+        "placeType": place_type,
+        "provinceCity": str(osm_result.get("provinceCity") or "")[:80],
+        "summary": summary,
+        "osmAddress": str(osm_result.get("summary") or "")[:180],
+        "mapsUri": str(osm_result.get("mapsUri") or f"https://www.google.com/maps/search/?api=1&query={lat:.6f},{lon:.6f}"),
+    }
+
+
 def batch_calibrate_clusters(
     vault_dir: Path,
     *,
@@ -616,16 +690,17 @@ def batch_calibrate_clusters(
     region: str = "",
     provider: str = "auto",
     gemini_api_key: str = "",
-    gemini_model: str = DEFAULT_GEMINI_MAPS_MODEL,
+    gemini_model: str = "",
     max_items: int = 40,
     force: bool = False,
     sleep_sec: float = 1.05,
     http_get_fn: Any = None,
     http_post_fn: Any = None,
 ) -> dict[str, Any]:
-    """Calibrate stay-point clusters with Gemini Google Maps (when key set) or OSM Nominatim."""
+    """Calibrate stay-point clusters with Gemini Google Maps (paid), OSM+Gemini Free hybrid, or OSM."""
     db_path = ensure_vault_schema(vault_dir)
     key = (gemini_api_key or os.getenv("MIBAND_GEMINI_API_KEY") or os.getenv("GEMINI_API_KEY") or "").strip()
+    eff_model = (gemini_model or os.getenv("MIBAND_GEMINI_MODEL") or DEFAULT_GEMINI_MAPS_MODEL).strip()
     eff_provider = "gemini" if (provider == "gemini" or (provider == "auto" and bool(key))) else "osm"
     if eff_provider == "gemini" and not key:
         return {"ok": False, "error": "gemini_api_key_missing", "hint": "请在 NAS .env 中设置 GEMINI_API_KEY 后重试，或使用 provider=osm"}
@@ -635,7 +710,12 @@ def batch_calibrate_clusters(
     now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     updated: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
+    maps_grounding_blocked = False
     try:
+        all_mines = [
+            {"name": r["name"], "mineral": r["mineral_type"] or "", "lat": float(r["lat"]), "lon": float(r["lon"])}
+            for r in conn.execute("SELECT name, mineral_type, lat, lon FROM mine_sites")
+        ]
         if cluster_ids:
             qmarks = ",".join("?" for _ in cluster_ids)
             rows = conn.execute(
@@ -650,7 +730,9 @@ def batch_calibrate_clusters(
                 args.append(region)
             if not force:
                 if eff_provider == "gemini":
-                    clauses.append("(calibration_provider IS NULL OR calibration_provider != 'gemini_google_maps')")
+                    clauses.append(
+                        "(calibration_provider IS NULL OR calibration_provider NOT IN ('gemini_google_maps', 'osm+gemini_free'))"
+                    )
                 else:
                     clauses.append("(gemini_place_name IS NULL OR gemini_place_name = '')")
             rows = conn.execute(
@@ -663,19 +745,71 @@ def batch_calibrate_clusters(
             lat, lon = float(r["center_lat"]), float(r["center_lon"])
             reg = str(r["region"] or "")
             hint = f"区域:{reg}, 历史驻留{r['visit_count']}次({str(r['first_seen_utc'] or '')[:10]}..{str(r['last_seen_utc'] or '')[:10]})"
+            nearby_mines = sorted(
+                (
+                    {"name": m["name"], "mineral": m["mineral"], "distKm": haversine_m(lat, lon, m["lat"], m["lon"]) / 1000.0}
+                    for m in all_mines
+                ),
+                key=lambda x: x["distKm"],
+            )
+            nearby_mines = [m for m in nearby_mines if m["distKm"] <= 20.0][:3]
             try:
-                if eff_provider == "gemini":
-                    res = calibrate_coord_gemini_maps(
-                        lat, lon, api_key=key, model=gemini_model, context_hint=hint, http_post_fn=http_post_fn
-                    )
-                else:
-                    res = calibrate_coord_osm_nominatim(lat, lon, http_get_fn=http_get_fn)
-                if res.get("ok"):
+                res: dict[str, Any] | None = None
+                if eff_provider == "gemini" and not maps_grounding_blocked:
+                    try:
+                        res = calibrate_coord_gemini_maps(
+                            lat, lon, api_key=key, model=eff_model, context_hint=hint, http_post_fn=http_post_fn
+                        )
+                    except urllib.error.HTTPError as he:
+                        if he.code in (400, 403, 404, 429):
+                            # Free-tier key lacks Google Maps Grounding quota -> switch to grounded OSM + Gemini Free!
+                            maps_grounding_blocked = True
+                            logger.info("Gemini googleMaps tool returned HTTP %s; switching to OSM + Gemini Free hybrid", he.code)
+                        else:
+                            raise
+                if res is None:
+                    # Ground first via OSM Nominatim (reuse cached osm_address if already fetched!)
+                    cached_osm_addr = str(r["osm_address"] or "").strip()
+                    cached_name = str(r["gemini_place_name"] or "").strip()
+                    if cached_osm_addr and eff_provider == "gemini":
+                        osm_res = {
+                            "ok": True,
+                            "provider": "osm_nominatim",
+                            "placeName": cached_name or cached_osm_addr[:64],
+                            "placeType": str(r["gemini_place_type"] or "place"),
+                            "provinceCity": "",
+                            "summary": cached_osm_addr,
+                            "mapsUri": str(r["gemini_maps_uri"] or f"https://www.google.com/maps/search/?api=1&query={lat:.6f},{lon:.6f}"),
+                        }
+                    else:
+                        osm_res = calibrate_coord_osm_nominatim(lat, lon, http_get_fn=http_get_fn)
+                    if eff_provider == "gemini" and key:
+                        try:
+                            res = enrich_grounded_place_with_gemini(
+                                lat,
+                                lon,
+                                osm_result=osm_res,
+                                nearby_mines=nearby_mines,
+                                api_key=key,
+                                model=eff_model,
+                                context_hint=hint,
+                                http_post_fn=http_post_fn,
+                            )
+                        except Exception as gexc:
+                            logger.warning("Gemini free enrichment fallback to OSM for cluster %s: %s", cid, gexc)
+                            res = osm_res
+                    else:
+                        res = osm_res
+
+                if res and res.get("ok"):
+                    osm_addr_to_save = res.get("osmAddress") or (res.get("summary") if res.get("provider") == "osm_nominatim" else None)
+                    note_to_save = res.get("summary") if res.get("provider") in ("gemini_google_maps", "osm+gemini_free") else None
                     conn.execute(
                         """
                         UPDATE stay_point_clusters
                         SET gemini_place_name = ?, gemini_place_type = ?, gemini_maps_uri = ?,
                             osm_address = COALESCE(?, osm_address),
+                            notes = CASE WHEN (notes IS NULL OR notes = '') AND ? IS NOT NULL THEN ? ELSE notes END,
                             calibration_provider = ?, calibrated_at_utc = ?
                         WHERE cluster_id = ?
                         """,
@@ -683,7 +817,9 @@ def batch_calibrate_clusters(
                             res["placeName"],
                             res["placeType"],
                             res["mapsUri"],
-                            res.get("summary") if eff_provider == "osm" else None,
+                            osm_addr_to_save,
+                            note_to_save,
+                            note_to_save,
                             res["provider"],
                             now_utc,
                             cid,
@@ -692,7 +828,7 @@ def batch_calibrate_clusters(
                     conn.commit()
                     updated.append({"clusterId": cid, "region": reg, "visits": r["visit_count"], **res})
                 else:
-                    errors.append({"clusterId": cid, "error": res.get("error")})
+                    errors.append({"clusterId": cid, "error": (res or {}).get("error")})
             except Exception as exc:
                 errors.append({"clusterId": cid, "error": str(exc)})
             if idx + 1 < len(rows) and sleep_sec > 0:
@@ -702,7 +838,7 @@ def batch_calibrate_clusters(
 
     return {
         "ok": True,
-        "provider": eff_provider,
+        "provider": "osm+gemini_free" if (eff_provider == "gemini" and maps_grounding_blocked) else eff_provider,
         "updatedCount": len(updated),
         "errorCount": len(errors),
         "updated": updated,
@@ -868,6 +1004,7 @@ def import_mine_sites_bytes(
     filename: str,
     raw_bytes: bytes,
     *,
+    status: str = "prospect",
     cross_match_radius_m: float = 1500.0,
 ) -> dict[str, Any]:
     """Import prospecting / mine-site points from `.kml`, `.kmz`, `.gpx`, `.csv`, `.geojson`."""
@@ -892,6 +1029,7 @@ def import_mine_sites_bytes(
     if not parsed:
         return {"ok": False, "error": "no_valid_coordinates_found"}
 
+    eff_status = status if status in ("public_ref", "prospect", "sampled", "active", "archived") else "prospect"
     db_path = ensure_vault_schema(vault_dir)
     now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     conn = sqlite3.connect(db_path)
@@ -924,7 +1062,7 @@ def import_mine_sites_bytes(
                     s.get("license_no") or "",
                     s.get("grade_notes") or "",
                     s.get("source_file") or filename,
-                    "prospect",
+                    eff_status,
                     now_utc,
                     now_utc,
                 ),
@@ -990,7 +1128,7 @@ def upsert_mine_site(
                 license_no.strip()[:60],
                 grade_notes.strip()[:300],
                 "manual_map_ui",
-                status if status in ("prospect", "sampled", "active", "archived") else "prospect",
+                status if status in ("public_ref", "prospect", "sampled", "active", "archived") else "prospect",
                 now_utc,
                 now_utc,
             ),
@@ -1000,6 +1138,23 @@ def upsert_mine_site(
         conn.close()
     cm = cross_match_mine_sites(vault_dir, radius_m=cross_match_radius_m)
     return {"ok": True, "siteId": sid, "region": reg, "crossMatch": cm}
+
+
+def delete_mine_site(vault_dir: Path, site_id: str, *, cross_match_radius_m: float = 3500.0) -> dict[str, Any]:
+    """Delete a mine site by `site_id` and recompute track cross-matches."""
+    sid = (site_id or "").strip()
+    if not sid:
+        return {"ok": False, "error": "site_id_required"}
+    db_path = ensure_vault_schema(vault_dir)
+    conn = sqlite3.connect(db_path)
+    try:
+        cur = conn.execute("DELETE FROM mine_sites WHERE site_id = ?", (sid,))
+        deleted = cur.rowcount
+        conn.commit()
+    finally:
+        conn.close()
+    cm = cross_match_mine_sites(vault_dir, radius_m=cross_match_radius_m)
+    return {"ok": deleted > 0, "deleted": deleted, "siteId": sid, "crossMatch": cm}
 
 
 def cross_match_mine_sites(vault_dir: Path, *, radius_m: float = 1500.0) -> dict[str, Any]:

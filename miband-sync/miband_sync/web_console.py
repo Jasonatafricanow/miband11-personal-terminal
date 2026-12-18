@@ -28,6 +28,8 @@ from .football_store import analyze_gpx_bytes, build_quick_match_from_band_hr, g
 from .geo_calibration import (
     batch_calibrate_clusters,
     build_tracks_overview,
+    cross_match_mine_sites,
+    delete_mine_site,
     import_mine_sites_bytes,
     resolve_vault_dir,
     snap_vault_track_osrm,
@@ -271,6 +273,24 @@ def make_console_handler(config: Config, store: HealthRawStore):
                     rec = analyze_gpx_bytes(raw, filename=fname, title=title, tz=config.tzinfo)
                     saved = fb.upsert_match(rec)
                     self._send_json(200, {"ok": True, "match": saved})
+                    return
+
+                if path == "/api/tracks/mines/import":
+                    if not self._check_mobile_auth():
+                        self._send_json(401, {"ok": False, "error": "unauthorized"})
+                        return
+                    qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    fname = (qs.get("filename") or ["sites.kml"])[0]
+                    st = (qs.get("status") or ["prospect"])[0].strip() or "prospect"
+                    rad = float((qs.get("radiusM") or ["3500"])[0] or "3500")
+                    res = import_mine_sites_bytes(
+                        resolve_vault_dir(config.archive_dir),
+                        fname,
+                        raw,
+                        status=st,
+                        cross_match_radius_m=max(200.0, min(25000.0, rad)),
+                    )
+                    self._send_json(200 if res.get("ok") else 400, res)
                     return
 
                 body = json.loads(raw.decode("utf-8"))
@@ -552,7 +572,7 @@ def make_console_handler(config: Config, store: HealthRawStore):
                     if not self._check_mobile_auth():
                         self._send_json(401, {"ok": False, "error": "unauthorized"})
                         return
-                    body = json.loads(raw.decode("utf-8"))
+                    rad = float(body.get("radiusM") or 3500.0)
                     res = upsert_mine_site(
                         resolve_vault_dir(config.archive_dir),
                         name=str(body.get("name") or ""),
@@ -563,18 +583,32 @@ def make_console_handler(config: Config, store: HealthRawStore):
                         grade_notes=str(body.get("gradeNotes") or ""),
                         status=str(body.get("status") or "prospect"),
                         site_id=body.get("siteId"),
+                        cross_match_radius_m=max(200.0, min(25000.0, rad)),
                     )
                     self._send_json(200 if res.get("ok") else 400, res)
                     return
 
-                if path == "/api/tracks/mines/import":
+                if path == "/api/tracks/mines/delete":
                     if not self._check_mobile_auth():
                         self._send_json(401, {"ok": False, "error": "unauthorized"})
                         return
-                    qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
-                    fname = (qs.get("filename") or ["sites.kml"])[0]
-                    res = import_mine_sites_bytes(resolve_vault_dir(config.archive_dir), fname, raw)
+                    res = delete_mine_site(
+                        resolve_vault_dir(config.archive_dir),
+                        str(body.get("siteId") or ""),
+                    )
                     self._send_json(200 if res.get("ok") else 400, res)
+                    return
+
+                if path == "/api/tracks/mines/rematch":
+                    if not self._check_mobile_auth():
+                        self._send_json(401, {"ok": False, "error": "unauthorized"})
+                        return
+                    rad = float(body.get("radiusM") or 3500.0)
+                    res = cross_match_mine_sites(
+                        resolve_vault_dir(config.archive_dir),
+                        radius_m=max(200.0, min(25000.0, rad)),
+                    )
+                    self._send_json(200, res)
                     return
 
                 self._send_json(404, {"ok": False, "error": "not found"})
