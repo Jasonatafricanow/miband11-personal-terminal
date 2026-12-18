@@ -1,0 +1,614 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>家庭健康独立档案 · Member-Isolated Health Vault</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+  :root {
+    --bg: #eef4f1; --panel: #ffffff; --panel2: #f7faf8; --line: #d4e2da;
+    --ink: #0f172a; --muted: #475569; --soft: #64748b;
+    --em: #059669; --em-bg: #dcfce7; --em-dark: #047857;
+    --indigo: #4338ca; --indigo-bg: #e0e7ff;
+    --purple: #7c3aed; --cyan: #0891b2;
+    --amber: #d97706; --amber-bg: #fef3c7; --red: #dc2626; --red-bg: #fee2e2;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: var(--bg); color: var(--ink); min-height: 100vh;
+  }
+  .wrap { max-width: 1180px; margin: 0 auto; padding: 18px 16px 56px; }
+  .topbar {
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+    gap: 10px; margin-bottom: 14px; background: var(--panel); border: 1px solid var(--line);
+    border-radius: 16px; padding: 12px 16px; box-shadow: 0 2px 10px rgba(15,23,42,.03);
+  }
+  .brand { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+  .brand h1 { margin: 0; font-size: 19px; font-weight: 800; }
+  .iso-badge {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 700;
+    background: var(--indigo-bg); color: var(--indigo); border: 1px solid #c7d2fe;
+  }
+  .nav-links { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .nav-link {
+    text-decoration: none; font-size: 13px; font-weight: 600; color: var(--muted);
+    background: var(--panel2); border: 1px solid var(--line); padding: 6px 11px; border-radius: 10px;
+  }
+  .nav-link:hover { background: var(--em-bg); color: var(--em-dark); border-color: #a7f3d0; }
+  select, button {
+    border: 1px solid #cbd5e1; border-radius: 10px; padding: 6px 10px; font-size: 13px;
+    background: #fff; color: var(--ink); font-weight: 600;
+  }
+  button { cursor: pointer; }
+  button.primary { background: var(--em); border-color: var(--em); color: #fff; }
+  .meta-bar {
+    display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between;
+    font-size: 12px; color: var(--muted); margin-bottom: 14px; padding: 0 4px;
+  }
+  .card {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 16px;
+    padding: 16px 18px; margin-bottom: 14px; box-shadow: 0 2px 10px rgba(15,23,42,.03);
+  }
+  .card h2 {
+    margin: 0 0 12px; font-size: 16px; font-weight: 800;
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px;
+  }
+  .sub { font-size: 12px; color: var(--soft); font-weight: 500; }
+  .phase-grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 10px; margin-bottom: 14px;
+  }
+  .phase-card {
+    border: 2px solid var(--line); border-radius: 14px; padding: 12px 14px; background: var(--panel2);
+    cursor: pointer; transition: all .15s; text-align: left;
+  }
+  .phase-card:hover { border-color: #86efac; background: #fff; }
+  .phase-card.active { border-color: var(--em); background: #f0fdf4; box-shadow: 0 4px 12px rgba(5,150,105,.10); }
+  .phase-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 4px; }
+  .phase-range { font-size: 12px; font-weight: 800; color: var(--em-dark); font-family: ui-monospace, monospace; }
+  .phase-tag { font-size: 11px; padding: 2px 7px; border-radius: 999px; font-weight: 700; }
+  .tag-canon { background: var(--em-bg); color: var(--em-dark); }
+  .tag-special { background: var(--amber-bg); color: #92400e; }
+  .tag-recent { background: var(--indigo-bg); color: var(--indigo); }
+  .phase-title { font-size: 13px; font-weight: 700; color: var(--ink); margin-bottom: 4px; }
+  .phase-sig { font-size: 11px; color: var(--muted); line-height: 1.45; }
+
+  .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(168px, 1fr)); gap: 10px; }
+  .kpi {
+    background: var(--panel2); border: 1px solid var(--line); border-radius: 14px; padding: 11px 13px;
+  }
+  .kpi-k { font-size: 11px; color: var(--soft); font-weight: 700; }
+  .kpi-v { font-size: 23px; font-weight: 800; margin: 3px 0 2px; color: var(--ink); }
+  .kpi-s { font-size: 11px; color: var(--em-dark); font-weight: 600; }
+
+  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px; }
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { padding: 7px 8px; border-bottom: 1px solid #e6efea; text-align: left; white-space: nowrap; }
+  th { color: var(--soft); font-weight: 700; background: #f8fbf9; position: sticky; top: 0; }
+  tr.row-trunc { background: #fffbeb; }
+  .badge { display: inline-block; font-size: 11px; padding: 2px 7px; border-radius: 999px; font-weight: 700; }
+  .b-ok { background: var(--em-bg); color: var(--em-dark); }
+  .b-bi { background: #dbeafe; color: #1d4ed8; }
+  .b-short { background: #f3e8ff; color: #6d28d9; }
+  .b-trunc { background: var(--amber-bg); color: #92400e; }
+  .b-other { background: #f1f5f9; color: #475569; }
+
+  .sleep-bar {
+    display: flex; height: 11px; width: 170px; border-radius: 6px; overflow: hidden;
+    background: #e2e8f0; border: 1px solid #cbd5e1;
+  }
+  .sb-pre { background: #cbd5e1; }
+  .sb-deep { background: #3730a3; }
+  .sb-core { background: #0ea5e9; }
+  .sb-rem { background: #8b5cf6; }
+  .sb-waso { background: #f59e0b; }
+  .sb-post { background: #94a3b8; }
+
+  .legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: 11.5px; color: var(--muted); margin-bottom: 10px; }
+  .dot { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 4px; vertical-align: middle; }
+  .notice {
+    background: #f0fdf4; border-left: 4px solid var(--em); border-radius: 10px;
+    padding: 10px 13px; font-size: 12.5px; line-height: 1.55; color: #1e293b; margin-bottom: 12px;
+  }
+  .map-layout { display: grid; grid-template-columns: 280px 1fr; gap: 12px; }
+  @media (max-width: 820px) { .map-layout { grid-template-columns: 1fr; } }
+  .route-list { max-height: 360px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; padding-right: 4px; }
+  .route-item {
+    border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; cursor: pointer;
+    background: var(--panel2); font-size: 12px;
+  }
+  .route-item:hover, .route-item.active { border-color: var(--em); background: #f0fdf4; }
+  #familyMap { width: 100%; height: 360px; border-radius: 12px; border: 1px solid var(--line); }
+  .chart-box { background: var(--panel2); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; }
+  .empty { text-align: center; padding: 36px 16px; color: var(--muted); font-size: 14px; }
+  .note-cell { white-space: normal; max-width: 240px; color: var(--muted); font-size: 11.5px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="topbar">
+    <div class="brand">
+      <h1>👨‍👩‍👧 家庭健康独立档案看板</h1>
+      <span class="iso-badge" id="isoBadge">🔒 物理隔离只读档案 · 0 交叉污染</span>
+    </div>
+    <div class="nav-links">
+      <select id="memberSelect" title="选择独立家庭成员档案"></select>
+      <select id="daysSelect" title="近期睡眠审计天数">
+        <option value="45" selected>近 45 晚</option>
+        <option value="90">近 90 晚</option>
+        <option value="180">近 180 晚</option>
+      </select>
+      <button class="primary" id="btnRefresh">刷新</button>
+      <a class="nav-link" href="/">← 准备度控制台</a>
+      <a class="nav-link" href="/tracks">🗺️ 轨迹与矿点</a>
+    </div>
+  </div>
+
+  <div class="meta-bar" id="metaBar">正在从物理隔离只读 SQLite 档案库加载...</div>
+
+  <div id="contentRoot"></div>
+</div>
+
+<script>
+let DATA = null;
+let ACTIVE_PHASE_ID = "__canonical__";
+let FMAP = null;
+let ROUTE_LAYERS = [];
+let ACTIVE_ROUTE_IDX = -1;
+
+const $ = (id) => document.getElementById(id);
+const fmt = (v, suffix = "", fb = "—") => (v === null || v === undefined || v === "" ? fb : `${v}${suffix}`);
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+function flagBadge(flag) {
+  if (flag === "clean_monophasic") return `<span class="badge b-ok">完整单段</span>`;
+  if (flag === "clean_biphasic") return `<span class="badge b-bi">两段回笼</span>`;
+  if (flag === "true_short_sleep") return `<span class="badge b-short">真实短睡</span>`;
+  if (flag === "truncated_watch_off") return `<span class="badge b-trunc">脱表/没电截断</span>`;
+  return `<span class="badge b-other">${esc(flag || "其他")}</span>`;
+}
+
+function renderSleepBar(r) {
+  const pre = Math.max(0, Number(r.preQuietM || 0));
+  const deep = Math.max(0, Number(r.deepM || 0));
+  const core = Math.max(0, Number(r.coreM || 0));
+  const rem = Math.max(0, Number(r.remM || 0));
+  const waso = Math.max(0, Number(r.wasoM || 0));
+  const post = Math.max(0, Number(r.postLyingM || 0));
+  const known = deep + core + rem;
+  const fallbackAsleep = known > 0 ? 0 : Math.max(0, Number(r.asleepH || 0) * 60);
+  const tot = Math.max(60, pre + deep + core + rem + fallbackAsleep + waso + post);
+  const pct = (x) => ((x / tot) * 100).toFixed(1) + "%";
+  return `<div class="sleep-bar" title="睡前静卧 ${pre}m / 深睡 ${deep}m / 核心 ${core || Math.round(fallbackAsleep)}m / REM ${rem}m / WASO ${waso}m / 醒后赖床 ${post}m">
+    <div class="sb-pre" style="width:${pct(pre)}"></div>
+    <div class="sb-deep" style="width:${pct(deep)}"></div>
+    <div class="sb-core" style="width:${pct(core || fallbackAsleep)}"></div>
+    <div class="sb-rem" style="width:${pct(rem)}"></div>
+    <div class="sb-waso" style="width:${pct(waso)}"></div>
+    <div class="sb-post" style="width:${pct(post)}"></div>
+  </div>`;
+}
+
+function renderVitalsSvg(yearlyVitals) {
+  const rows = (yearlyVitals || []).filter(r => r.avgRhr != null || r.avgHrv != null);
+  if (rows.length < 2) return `<div class="sub">年份样本不足，暂不绘制折线</div>`;
+  const W = 480, H = 170, padL = 36, padR = 36, padT = 22, padB = 28;
+  const xs = rows.map((_, i) => padL + (i * (W - padL - padR)) / Math.max(1, rows.length - 1));
+  const rhrs = rows.map(r => r.avgRhr).filter(v => v != null);
+  const hrvs = rows.map(r => r.avgHrv).filter(v => v != null);
+  const rMin = Math.min(...rhrs, 55) - 3, rMax = Math.max(...rhrs, 85) + 3;
+  const hMin = Math.min(...hrvs, 18) - 3, hMax = Math.max(...hrvs, 40) + 3;
+  const yR = (v) => padT + ((rMax - v) / Math.max(1, rMax - rMin)) * (H - padT - padB);
+  const yH = (v) => padT + ((hMax - v) / Math.max(1, hMax - hMin)) * (H - padT - padB);
+
+  const rPts = rows.map((r, i) => r.avgRhr != null ? `${xs[i].toFixed(1)},${yR(r.avgRhr).toFixed(1)}` : null).filter(Boolean);
+  const hPts = rows.map((r, i) => r.avgHrv != null ? `${xs[i].toFixed(1)},${yH(r.avgHrv).toFixed(1)}` : null).filter(Boolean);
+
+  let dots = "";
+  rows.forEach((r, i) => {
+    dots += `<text x="${xs[i].toFixed(1)}" y="${H - 8}" text-anchor="middle" font-size="11" fill="#64748b">${r.year}</text>`;
+    if (r.avgRhr != null) {
+      const y = yR(r.avgRhr);
+      dots += `<circle cx="${xs[i].toFixed(1)}" cy="${y.toFixed(1)}" r="3.5" fill="#dc2626"/>
+        <text x="${xs[i].toFixed(1)}" y="${(y - 7).toFixed(1)}" text-anchor="middle" font-size="10" font-weight="700" fill="#dc2626">${r.avgRhr}</text>`;
+    }
+    if (r.avgHrv != null) {
+      const y = yH(r.avgHrv);
+      dots += `<circle cx="${xs[i].toFixed(1)}" cy="${y.toFixed(1)}" r="3.5" fill="#059669"/>
+        <text x="${xs[i].toFixed(1)}" y="${(y + 13).toFixed(1)}" text-anchor="middle" font-size="10" font-weight="700" fill="#047857">${r.avgHrv}</text>`;
+    }
+  });
+  return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto">
+    <line x1="${padL}" y1="${H - padB}" x2="${W - padR}" y2="${H - padB}" stroke="#cbd5e1" stroke-width="1"/>
+    ${rPts.length > 1 ? `<polyline fill="none" stroke="#dc2626" stroke-width="2.2" points="${rPts.join(" ")}"/>` : ""}
+    ${hPts.length > 1 ? `<polyline fill="none" stroke="#059669" stroke-width="2.2" points="${hPts.join(" ")}"/>` : ""}
+    ${dots}
+    <text x="${padL}" y="12" font-size="10.5" font-weight="700" fill="#dc2626">● 静息心率 RHR (bpm)</text>
+    <text x="${padL + 135}" y="12" font-size="10.5" font-weight="700" fill="#047857">● HRV SDNN (ms)</text>
+  </svg>`;
+}
+
+function renderWeightSvg(weightSeries) {
+  const rows = weightSeries || [];
+  if (rows.length < 2) return `<div class="sub">体重记录较少（${rows.length} 条）</div>`;
+  const W = 480, H = 170, padL = 38, padR = 20, padT = 22, padB = 28;
+  const vals = rows.map(r => Number(r.kg));
+  const vMin = Math.min(...vals) - 2, vMax = Math.max(...vals) + 2;
+  const xs = rows.map((_, i) => padL + (i * (W - padL - padR)) / Math.max(1, rows.length - 1));
+  const ys = vals.map(v => padT + ((vMax - v) / Math.max(1, vMax - vMin)) * (H - padT - padB));
+  const pts = xs.map((x, i) => `${x.toFixed(1)},${ys[i].toFixed(1)}`).join(" ");
+  const step = Math.max(1, Math.floor(rows.length / 5));
+  let lbls = "";
+  for (let i = 0; i < rows.length; i += step) {
+    lbls += `<text x="${xs[i].toFixed(1)}" y="${H - 8}" text-anchor="middle" font-size="10" fill="#64748b">${rows[i].date.slice(0, 7)}</text>`;
+  }
+  const latest = rows[rows.length - 1];
+  const minV = Math.min(...vals).toFixed(1), maxV = Math.max(...vals).toFixed(1);
+  return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto">
+    <line x1="${padL}" y1="${H - padB}" x2="${W - padR}" y2="${H - padB}" stroke="#cbd5e1" stroke-width="1"/>
+    <polyline fill="none" stroke="#4338ca" stroke-width="2.2" points="${pts}"/>
+    <circle cx="${xs[xs.length - 1].toFixed(1)}" cy="${ys[ys.length - 1].toFixed(1)}" r="4" fill="#4338ca"/>
+    <text x="${padL}" y="12" font-size="10.5" font-weight="700" fill="#4338ca">● 体重变化 (kg) · 区间 ${minV}–${maxV} kg · 最新 ${latest.kg} kg (${latest.date})</text>
+    ${lbls}
+  </svg>`;
+}
+
+function getSelectedMetrics() {
+  const phases = DATA.phaseSummaries || [];
+  if (ACTIVE_PHASE_ID === "__recent30d__") {
+    return {
+      title: `最近 30 天（截至 ${DATA.recent30d?.asOfDate || "—"}）`,
+      vitals: DATA.recent30d || {},
+      sleep: DATA.canonicalSleep || {},
+      isRecent: true,
+    };
+  }
+  const found = phases.find(p => p.id === ACTIVE_PHASE_ID);
+  if (found) {
+    return {
+      title: `${found.range} · ${found.label}`,
+      vitals: found.vitals || {},
+      sleep: found.sleep || {},
+      isRecent: false,
+    };
+  }
+  return {
+    title: DATA.canonicalSleep?.window || "常态基线",
+    vitals: DATA.canonicalVitals || {},
+    sleep: DATA.canonicalSleep || {},
+    isRecent: false,
+  };
+}
+
+function renderPhaseAndKpis() {
+  const phases = DATA.phaseSummaries || [];
+  const cards = [];
+  phases.forEach(p => {
+    const active = ACTIVE_PHASE_ID === p.id ? "active" : "";
+    const tagCls = p.isCanonical ? "tag-canon" : "tag-special";
+    const tagTxt = p.isCanonical ? "推荐常态基线" : "阶段标注";
+    cards.push(`<button class="phase-card ${active}" onclick="selectPhase('${esc(p.id)}')">
+      <div class="phase-top">
+        <span class="phase-range">${esc(p.range)}</span>
+        <span class="phase-tag ${tagCls}">${tagTxt}</span>
+      </div>
+      <div class="phase-title">${esc(p.label)}</div>
+      <div class="phase-sig">${esc(p.signals)}</div>
+    </button>`);
+  });
+  const r30 = DATA.recent30d || {};
+  cards.push(`<button class="phase-card ${ACTIVE_PHASE_ID === "__recent30d__" ? "active" : ""}" onclick="selectPhase('__recent30d__')">
+    <div class="phase-top">
+      <span class="phase-range">近 30 天</span>
+      <span class="phase-tag tag-recent">最新状态</span>
+    </div>
+    <div class="phase-title">截至 ${esc(r30.asOfDate || "—")}（${r30.days || 0} 天）</div>
+    <div class="phase-sig">RHR ${fmt(r30.avgRhr, " bpm")} · HRV ${fmt(r30.avgHrv, " ms")} · 步数 ${fmt(r30.avgSteps)} · VO2Max ${fmt(r30.avgVo2max)}</div>
+  </button>`);
+
+  $("phaseGrid").innerHTML = cards.join("");
+
+  const sel = getSelectedMetrics();
+  const v = sel.vitals || {};
+  const s = sel.sleep || {};
+  $("activePhaseLabel").textContent = sel.title;
+  $("kpiGrid").innerHTML = `
+    <div class="kpi">
+      <div class="kpi-k">静息心率 RHR</div>
+      <div class="kpi-v">${fmt(v.avgRhr, " bpm")}</div>
+      <div class="kpi-s">样本 ${v.days || 0} 天 · 呼吸 ${fmt(v.avgResp, "/min")}</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-k">HRV (SDNN 中位)</div>
+      <div class="kpi-v">${fmt(v.avgHrv, " ms")}</div>
+      <div class="kpi-s">血氧 ${fmt(v.avgSpo2, "%")}${v.avgWristTemp != null ? ` · 腕温 ${v.avgWristTemp}°C` : ""}</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-k">有氧适能 VO2Max</div>
+      <div class="kpi-v">${fmt(v.avgVo2max)}</div>
+      <div class="kpi-s">日均步数 ${fmt(v.avgSteps)} 步</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-k">清洗后真实纯睡</div>
+      <div class="kpi-v">${fmt(s.asleepMeanH, " h")}</div>
+      <div class="kpi-s">中位 ${fmt(s.asleepMedianH, " h")} · 有效 ${s.cleanNights || 0} 晚</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-k">同口径睡眠效率</div>
+      <div class="kpi-v">${fmt(s.trueEfficiencyPct, "%")}</div>
+      <div class="kpi-s">深睡 ${fmt(s.deepMeanM, "m")} · REM ${fmt(s.remMeanM, "m")} · WASO ${fmt(s.wasoMedianM, "m")}</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-k">当地真作息节律</div>
+      <div class="kpi-v" style="font-size:19px">${fmt(s.medianBedtime)} → ${fmt(s.medianWakeup)}</div>
+      <div class="kpi-s">睡前静卧 ${fmt(s.preQuietMedianM, "m")} · 醒后赖床 ${fmt(s.postLyingMedianM, "m")}</div>
+    </div>
+  `;
+}
+
+function selectPhase(id) {
+  ACTIVE_PHASE_ID = id;
+  renderPhaseAndKpis();
+}
+
+function initFamilyMap(routes) {
+  if (FMAP) { FMAP.remove(); FMAP = null; }
+  ROUTE_LAYERS = [];
+  ACTIVE_ROUTE_IDX = -1;
+  const mapEl = $("familyMap");
+  if (!mapEl) return;
+
+  FMAP = L.map("familyMap", { zoomControl: true }).setView([30.25, 120.15], 4);
+  const osm = L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "© OSM" });
+  const sat = L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}", { maxZoom: 18, attribution: "© Esri" });
+  osm.addTo(FMAP);
+  L.control.layers({ "OSM 街道图": osm, "Esri 卫星图": sat }, {}, { position: "topright" }).addTo(FMAP);
+
+  const bounds = [];
+  (routes || []).forEach((rt, idx) => {
+    const poly = rt.polyline || [];
+    if (poly.length < 2) return;
+    const color = rt.region === "mozambique" ? "#d97706" : "#059669";
+    const line = L.polyline(poly, { color, weight: 3, opacity: 0.78 }).addTo(FMAP);
+    line.bindPopup(`<b>${esc(rt.date)}</b><br/>距离 ${fmt(rt.distanceKm, " km")} · 时长 ${fmt(rt.durationMin, " min")}<br/>区域: ${esc(rt.region)}`);
+    line.on("click", () => focusRoute(idx));
+    ROUTE_LAYERS.push({ idx, line, rt });
+    poly.forEach(p => bounds.push(p));
+  });
+  if (bounds.length) {
+    FMAP.fitBounds(bounds, { padding: [24, 24], maxZoom: 14 });
+  }
+}
+
+function focusRoute(idx) {
+  ACTIVE_ROUTE_IDX = idx;
+  document.querySelectorAll(".route-item").forEach(el => {
+    el.classList.toggle("active", Number(el.dataset.idx) === idx);
+  });
+  ROUTE_LAYERS.forEach(item => {
+    const isSel = item.idx === idx;
+    item.line.setStyle({ weight: isSel ? 5 : 2.5, opacity: isSel ? 0.98 : 0.45 });
+    if (isSel) {
+      FMAP.fitBounds(item.line.getBounds(), { padding: [36, 36], maxZoom: 16 });
+      item.line.openPopup();
+    }
+  });
+}
+
+function renderAll() {
+  const m = DATA.member || {};
+  const hw = Object.entries(m.hardwareModels || {}).map(([k, v]) => `${k} (${Number(v).toLocaleString()})`).join(" · ");
+  $("metaBar").innerHTML = `
+    <span>当前档案：<b>${esc(m.label || m.memberId)}</b>（ID: <code>${esc(m.memberId)}</code>）· 导出日期：${esc(m.exportDate || "—")} · XML 记录：${Number(m.totalXmlRecords || 0).toLocaleString()} 条</span>
+    <span>设备来源：${esc(hw || "—")}</span>
+  `;
+
+  const phases = DATA.phaseSummaries || [];
+  const canonPh = phases.find(p => p.isCanonical);
+  if (ACTIVE_PHASE_ID === "__canonical__" || (!phases.some(p => p.id === ACTIVE_PHASE_ID) && ACTIVE_PHASE_ID !== "__recent30d__")) {
+    ACTIVE_PHASE_ID = canonPh ? canonPh.id : (phases[0]?.id || "__recent30d__");
+  }
+
+  const ysRows = (DATA.yearlySleep || []).map(r => `
+    <tr>
+      <td><b>${r.year}</b></td>
+      <td>${r.cleanNights} 晚${r.biphasicNights ? `（含回笼 ${r.biphasicNights}）` : ""}</td>
+      <td>${r.truncatedNights ? `<span class="badge b-trunc">${r.truncatedNights} 晚已剔除</span>` : "0"}</td>
+      <td><b>${fmt(r.asleepMeanH, "h")}</b> / ${fmt(r.asleepMedianH, "h")}</td>
+      <td>${fmt(r.trueEfficiencyPct, "%")}</td>
+      <td>${fmt(r.deepMeanM, "m")} / ${fmt(r.remMeanM, "m")}</td>
+      <td>${fmt(r.wasoMedianM, "m")}</td>
+      <td>${fmt(r.preQuietMedianM, "m")} / ${fmt(r.postLyingMedianM, "m")}</td>
+      <td><b>${fmt(r.medianBedtime)} → ${fmt(r.medianWakeup)}</b></td>
+    </tr>
+  `).join("");
+
+  const recentRows = (DATA.recentSleep || []).map(r => {
+    const trunc = r.flag === "truncated_watch_off";
+    const wakeTxt = trunc && r.estWakeLowerBound ? `${r.wakeup} <span class="badge b-trunc">≥${r.estWakeLowerBound}起</span>` : fmt(r.wakeup);
+    return `<tr class="${trunc ? "row-trunc" : ""}">
+      <td><b>${esc(r.date)}</b></td>
+      <td>${flagBadge(r.flag)}</td>
+      <td>${fmt(r.onset)} → ${wakeTxt}</td>
+      <td><b>${fmt(r.asleepH, "h")}</b>${r.napM ? ` <span class="sub">(+午睡${r.napM}m)</span>` : ""}</td>
+      <td>${renderSleepBar(r)}</td>
+      <td>${fmt(r.deepM, "m")} / ${fmt(r.remM, "m")}</td>
+      <td>${fmt(r.wasoM, "m")}</td>
+      <td>${fmt(r.effPct, "%")}</td>
+      <td>${fmt(r.preQuietM, "m")} / ${fmt(r.postLyingM, "m")}</td>
+      <td class="note-cell">${esc(r.note)}</td>
+    </tr>`;
+  }).join("");
+
+  const yvRows = (DATA.yearlyVitals || []).map(r => `
+    <tr>
+      <td><b>${r.year}</b></td>
+      <td>${r.days}</td>
+      <td>${fmt(r.avgSteps)}</td>
+      <td><b>${fmt(r.avgRhr)}</b></td>
+      <td><b>${fmt(r.avgHrv)}</b></td>
+      <td>${fmt(r.avgSpo2, "%")}</td>
+      <td>${fmt(r.avgResp)}</td>
+      <td>${fmt(r.avgWristTemp, "°C")}</td>
+      <td>${fmt(r.avgVo2max)}</td>
+      <td>${r.highHrEvents ? `<span class="badge b-trunc">${r.highHrEvents} 次</span>` : "0"}</td>
+    </tr>
+  `).join("");
+
+  const wkRows = (DATA.workoutsByType || []).map(r => `
+    <tr>
+      <td><b>${esc(r.type)}</b></td>
+      <td>${r.count} 次</td>
+      <td>${fmt(r.hours, " h")}</td>
+      <td>${fmt(r.distanceKm, " km")}</td>
+      <td>${fmt(r.avgHr, " bpm")}</td>
+    </tr>
+  `).join("");
+
+  const routes = DATA.routes || [];
+  const rtItems = routes.map((r, idx) => `
+    <div class="route-item" data-idx="${idx}" onclick="focusRoute(${idx})">
+      <div style="display:flex;justify-content:space-between;font-weight:700">
+        <span>${esc(r.date)}</span>
+        <span>${fmt(r.distanceKm, " km")}</span>
+      </div>
+      <div class="sub">${fmt(r.durationMin, " min")} · ${esc(r.region)}</div>
+    </div>
+  `).join("");
+
+  $("contentRoot").innerHTML = `
+    <div class="card">
+      <h2>
+        <span>🧭 生命阶段基线切换与核心指标</span>
+        <span class="sub" id="activePhaseLabel"></span>
+      </h2>
+      <div class="phase-grid" id="phaseGrid"></div>
+      <div class="kpi-grid" id="kpiGrid"></div>
+    </div>
+
+    <div class="card">
+      <h2>
+        <span>🌙 多传感器清洗睡眠趋势（按年同口径对比）</span>
+        <span class="sub">剔除脱表/没电截断 · 合并两段回笼觉 · 统一无 InBed 效率口径 · 还原当地时区</span>
+      </h2>
+      <div class="notice">
+        <b>清洗口径说明：</b>联合手表睡眠分期 + 5 分钟级手表心率窗口 + 步数窗口交叉审计——自动识别手表夜间断电/摘表截断（不计入均值，改标首次步数起床下界），分离「睡前静卧/刷手机」与「醒后赖床」，确保多年趋势不受 watchOS 口径变动污染。
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr>
+            <th>年份</th><th>有效整夜</th><th>脱表截断</th><th>真实纯睡(均/中位)</th><th>同口径效率</th>
+            <th>深睡 / REM</th><th>WASO 中位</th><th>睡前静卧 / 醒后赖床</th><th>当地作息中位</th>
+          </tr></thead>
+          <tbody>${ysRows || `<tr><td colspan="9" class="empty">暂无清洗后睡眠数据</td></tr>`}</tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>
+        <span>🛏️ 近期逐晚多传感器睡眠审计</span>
+        <span class="sub">显示最近 ${(DATA.recentSleep || []).length} 晚（已隐藏无手表佩戴的纯手机 InBed 记录）</span>
+      </h2>
+      <div class="legend">
+        <span><i class="dot" style="background:#cbd5e1"></i>睡前静卧</span>
+        <span><i class="dot" style="background:#3730a3"></i>深睡</span>
+        <span><i class="dot" style="background:#0ea5e9"></i>核心睡眠</span>
+        <span><i class="dot" style="background:#8b5cf6"></i>REM</span>
+        <span><i class="dot" style="background:#f59e0b"></i>夜醒 WASO</span>
+        <span><i class="dot" style="background:#94a3b8"></i>醒后赖床</span>
+      </div>
+      <div class="table-wrap" style="max-height:420px;overflow-y:auto">
+        <table>
+          <thead><tr>
+            <th>睡眠日</th><th>质检状态</th><th>当地入睡 → 醒来</th><th>真实纯睡</th><th>结构分布</th>
+            <th>深睡/REM</th><th>WASO</th><th>效率</th><th>睡前/醒后卧床</th><th>审计说明</th>
+          </tr></thead>
+          <tbody>${recentRows || `<tr><td colspan="10" class="empty">暂无记录</td></tr>`}</tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>
+        <span>💓 多年体征趋势与体重轨迹</span>
+        <span class="sub">全部读取自该成员独立数据库，未与主账号合并</span>
+      </h2>
+      <div class="grid-2" style="margin-bottom:14px">
+        <div class="chart-box">${renderVitalsSvg(DATA.yearlyVitals)}</div>
+        <div class="chart-box">${renderWeightSvg(DATA.weightSeries)}</div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr>
+            <th>年份</th><th>天数</th><th>日均步数</th><th>RHR (bpm)</th><th>HRV (ms)</th>
+            <th>SpO2</th><th>呼吸 (/min)</th><th>腕温</th><th>VO2Max</th><th>高心率事件</th>
+          </tr></thead>
+          <tbody>${yvRows || `<tr><td colspan="10" class="empty">暂无年度体征汇总</td></tr>`}</tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>
+        <span>🏃 独立运动记录与隔离轨迹地图（${routes.length} 条 GPX）</span>
+        <span class="sub">仅渲染本成员档案内的运动轨迹，绝不混入主账号 tracks.db</span>
+      </h2>
+      <div class="table-wrap" style="margin-bottom:14px">
+        <table>
+          <thead><tr><th>运动类型</th><th>次数</th><th>累计时长</th><th>累计距离</th><th>平均心率</th></tr></thead>
+          <tbody>${wkRows || `<tr><td colspan="5" class="empty">暂无运动记录</td></tr>`}</tbody>
+        </table>
+      </div>
+      ${routes.length ? `
+        <div class="map-layout">
+          <div class="route-list">${rtItems}</div>
+          <div id="familyMap"></div>
+        </div>
+      ` : `<div class="empty">该成员档案暂无独立 GPX 轨迹</div>`}
+    </div>
+  `;
+
+  renderPhaseAndKpis();
+  if (routes.length) {
+    initFamilyMap(routes);
+  }
+}
+
+async function loadData() {
+  const memberId = $("memberSelect").value || "";
+  const days = $("daysSelect").value || "45";
+  const qs = new URLSearchParams({ days });
+  if (memberId) qs.set("member", memberId);
+  try {
+    const r = await fetch("/api/family/overview?" + qs.toString());
+    const d = await r.json();
+    if (!d.ok) {
+      $("metaBar").textContent = "加载失败：" + (d.error || "未知错误");
+      $("contentRoot").innerHTML = `<div class="card"><div class="empty">未找到独立家庭成员健康档案（${esc(d.error || "")}）。请先将家庭成员档案导入 NAS 隔离目录。</div></div>`;
+      return;
+    }
+    DATA = d;
+    const sel = $("memberSelect");
+    const cur = d.member?.memberId || "";
+    sel.innerHTML = (d.members || []).map(m => `<option value="${esc(m.memberId)}" ${m.memberId === cur ? "selected" : ""}>${esc(m.label || m.memberId)}</option>`).join("");
+    renderAll();
+  } catch (e) {
+    $("metaBar").textContent = "请求异常：" + e.message;
+  }
+}
+
+$("memberSelect").onchange = () => { ACTIVE_PHASE_ID = "__canonical__"; loadData(); };
+$("daysSelect").onchange = () => loadData();
+$("btnRefresh").onclick = () => loadData();
+loadData();
+</script>
+</body>
+</html>

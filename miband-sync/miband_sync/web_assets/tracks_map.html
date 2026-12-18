@@ -77,6 +77,7 @@
   <div class="brand">
     <span>🗺️ 个人轨迹与矿点标定看板</span>
     <a href="/">← 返回准备度控制台</a>
+    <a href="/family">👨‍👩‍👧 家庭健康档案</a>
   </div>
   <div class="stats-bar" id="statsBar">加载中...</div>
 </header>
@@ -101,9 +102,11 @@
       </div>
       <div class="row">
         <button class="primary" id="btnCalibrate">📍 标定高频驻点</button>
-        <button class="warn" id="btnImportMine">⛏️ 导入矿点文件</button>
-        <button id="btnAddMine">+ 手动落点</button>
+        <button class="warn" id="btnImportMine">⛏️ 导入矿点</button>
+        <button id="btnImportTimeline" title="导入手机 Google 地图导出的 Timeline.json 或旧版 Takeout 压缩包">🌐 导入时间轴</button>
+        <button id="btnAddMine">+ 落点</button>
         <input type="file" id="mineFileInput" accept=".kml,.kmz,.gpx,.csv,.tsv,.geojson,.json" style="display:none" />
+        <input type="file" id="timelineFileInput" accept=".json,.zip" style="display:none" />
       </div>
     </div>
 
@@ -541,6 +544,25 @@ document.getElementById("mineFileInput").onchange = async (e) => {
     loadData(false);
   } else {
     toast("导入失败: " + (res.error || "格式不支持"));
+  }
+};
+
+document.getElementById("btnImportTimeline").onclick = () => document.getElementById("timelineFileInput").click();
+document.getElementById("timelineFileInput").onchange = async (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  toast("正在流式解析 Google 时间轴: " + file.name, 8000);
+  const buf = await file.arrayBuffer();
+  const r = await fetch("/api/tracks/import-google-timeline?filename=" + encodeURIComponent(file.name), {
+    method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: buf
+  });
+  const res = await r.json();
+  e.target.value = "";
+  if (res.ok) {
+    toast(`时间轴导入完成：新增 ${res.tracksInserted} 条轨迹 (+${res.addedKm} km)，驻点 +${res.clustersCreated}/更新 ${res.clustersUpdated}`, 6000);
+    loadData(true);
+  } else {
+    toast("时间轴导入失败: " + (res.hint || res.error || "格式不支持"), 6000);
   }
 };
 
