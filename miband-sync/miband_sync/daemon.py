@@ -438,11 +438,23 @@ async def handle_rpk_command(
         else:
             # Interactive user tap: never auto-close this app
             coordinator.cancel_auto_close(pkg_id or HEALTH_PKG)
+        dose_kwargs: dict[str, Any] = {
+            "medication": str(msg["medication"]),
+            "amount": str(msg.get("amount") or "1份"),
+        }
+        if msg.get("eventId") or msg.get("event_id"):
+            dose_kwargs["event_id"] = str(msg.get("eventId") or msg.get("event_id"))
+        if msg.get("tsMs") or msg.get("ts"):
+            raw_t = msg.get("tsMs") or msg.get("ts")
+            try:
+                t_int = int(raw_t)
+                dose_kwargs["taken_at_ms"] = t_int if t_int > 10_000_000_000 else t_int * 1000
+            except (TypeError, ValueError):
+                pass
         status, _resp = await asyncio.to_thread(
             dose_fn,
             config,
-            medication=str(msg["medication"]),
-            amount=str(msg.get("amount") or "1份"),
+            **dose_kwargs,
         )
         logger.info("Forwarded band dose check-in %s -> HTTP %s", msg["medication"], status)
         summary = await asyncio.to_thread(build_health_fn, store, config)

@@ -474,3 +474,48 @@ def test_long_sleep_cycle_resets_supplements_and_water_overflow(tmp_path: Path) 
     assert load_water_state(tmp_path, cyc2_again["key"])["remaining"] == 5
 
 
+def test_sqlite_connect_context_managers_close_handles_and_dose_idempotency(tmp_path: Path) -> None:
+    import sqlite3
+    import pytest
+    from miband_sync.football_store import FootballStore
+
+    raw_store = HealthRawStore(tmp_path / "health_raw.db")
+    with raw_store._connect() as conn:
+        assert conn.execute("SELECT 1").fetchone()[0] == 1
+    with pytest.raises(sqlite3.ProgrammingError):
+        conn.execute("SELECT 1")
+
+    fb_store = FootballStore(tmp_path / "football.db")
+    with fb_store._connect() as fconn:
+        assert fconn.execute("SELECT 1").fetchone()[0] == 1
+    with pytest.raises(sqlite3.ProgrammingError):
+        fconn.execute("SELECT 1")
+
+    srv, base_url, dose_posts = _start_mock_health_plugin()
+    try:
+        cfg = Config.from_env(base_dir=tmp_path)
+        cfg = Config(
+            **{
+                **cfg.__dict__,
+                "nutrition_webhook_url": f"{base_url}/api/health-webhook",
+                "nutrition_webhook_token": "tok-123",
+                "nutrition_member_id": "owner",
+                "nutrition_source": "miband11",
+            }
+        )
+        # Replaying same client event_id or taken_at_ms produces identical sourceEventId across calls
+        c1, _ = forward_band_dose_action(cfg, medication="维生素B族", event_id="q-42", taken_at_ms=1797275568000)
+        c2, _ = forward_band_dose_action(cfg, medication="维生素B族", event_id="q-42", taken_at_ms=1797275999000)
+        assert c1 == 200 and c2 == 200
+        assert dose_posts[0]["sourceEventId"] == dose_posts[1]["sourceEventId"]
+
+        c3, _ = forward_band_dose_action(cfg, medication="维生素D3", taken_at_ms=1797275568000)
+        c4, _ = forward_band_dose_action(cfg, medication="维生素D3", taken_at_ms=1797275572000)
+        assert c3 == 200 and c4 == 200
+        assert dose_posts[2]["sourceEventId"] == dose_posts[3]["sourceEventId"]
+        assert dose_posts[2]["takenAt"] == "2026-12-14T19:12:48Z"
+    finally:
+        srv.shutdown()
+
+
+
