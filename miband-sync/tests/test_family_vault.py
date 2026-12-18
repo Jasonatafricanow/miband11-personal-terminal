@@ -47,6 +47,15 @@ def _build_synthetic_apple_health_zip(zip_path: Path) -> None:
   <Record type="HKCategoryTypeIdentifierSleepAnalysis" sourceName="Demo Apple Watch" device="hardware:Watch6,1" startDate="2025-03-11 01:00:00 +0800" endDate="2025-03-11 03:30:00 +0800" value="HKCategoryValueSleepAnalysisAsleepCore"/>
   <Record type="HKQuantityTypeIdentifierStepCount" sourceName="Demo iPhone" unit="count" startDate="2025-03-11 07:00:00 +0800" endDate="2025-03-11 07:03:00 +0800" value="80"/>
 
+  <!-- Night 3 (2025-03-12): Cross-timezone trip (HKTimeZone=Africa/Maputo UTC+2 vs +0800 export = -6h shift!) -->
+  <Record type="HKCategoryTypeIdentifierSleepAnalysis" sourceName="Demo Apple Watch" device="hardware:Watch6,1" startDate="2025-03-12 06:00:00 +0800" endDate="2025-03-12 14:00:00 +0800" value="HKCategoryValueSleepAnalysisAsleepCore">
+    <MetadataEntry key="HKTimeZone" value="Africa/Maputo"/>
+  </Record>
+  <Record type="HKQuantityTypeIdentifierHeartRate" sourceName="Demo Apple Watch" device="hardware:Watch6,1" unit="count/min" startDate="2025-03-12 14:15:00 +0800" endDate="2025-03-12 14:15:00 +0800" value="70"/>
+  <Record type="HKQuantityTypeIdentifierHeartRate" sourceName="Demo Apple Watch" device="hardware:Watch6,1" unit="count/min" startDate="2025-03-12 14:30:00 +0800" endDate="2025-03-12 14:30:00 +0800" value="72"/>
+  <Record type="HKQuantityTypeIdentifierHeartRate" sourceName="Demo Apple Watch" device="hardware:Watch6,1" unit="count/min" startDate="2025-03-12 14:45:00 +0800" endDate="2025-03-12 14:45:00 +0800" value="74"/>
+  <Record type="HKQuantityTypeIdentifierStepCount" sourceName="Demo Apple Watch" device="hardware:Watch6,1" unit="count" startDate="2025-03-12 14:15:00 +0800" endDate="2025-03-12 14:18:00 +0800" value="50"/>
+
   <Workout workoutActivityType="HKWorkoutActivityTypeWalking" duration="32.5" durationUnit="min" totalDistance="2.6" totalDistanceUnit="km" totalEnergyBurned="140" totalEnergyBurnedUnit="kcal" sourceName="Demo Apple Watch" startDate="2025-03-10 17:30:00 +0800" endDate="2025-03-10 18:02:30 +0800"/>
 </HealthData>
 """
@@ -78,7 +87,7 @@ def test_apple_health_importer_and_readonly_family_vault(tmp_path: Path) -> None
         member_label="测试成员档案",
     )
     assert res["ok"] is True
-    assert res["cleanedSleepNights"] == 2
+    assert res["cleanedSleepNights"] == 3
     assert res["routes"] == 1
     assert (member_dir / "manifest.sha256").is_file()
 
@@ -117,14 +126,18 @@ def test_apple_health_importer_and_readonly_family_vault(tmp_path: Path) -> None
     assert ov["member"]["isolatedVault"] is True
     assert len(ov["phaseSummaries"]) == 1
     assert ov["phaseSummaries"][0]["isCanonical"] is True
-    assert ov["phaseSummaries"][0]["sleep"]["cleanNights"] == 1
-    assert ov["phaseSummaries"][0]["sleep"]["asleepMeanH"] == 7.0
+    assert ov["phaseSummaries"][0]["sleep"]["cleanNights"] == 2
+    assert ov["phaseSummaries"][0]["sleep"]["asleepMeanH"] == 7.5
 
-    # Truncated night MUST be excluded from yearly clean mean (so 2025 mean stays 7.0h, NOT dragged down!)
+    # Truncated night MUST be excluded from yearly clean mean (7.0h & 8.0h -> mean 7.5h, NOT dragged down!)
     yr_2025 = next(x for x in ov["yearlySleep"] if x["year"] == 2025)
-    assert yr_2025["cleanNights"] == 1
+    assert yr_2025["cleanNights"] == 2
     assert yr_2025["truncatedNights"] == 1
-    assert yr_2025["asleepMeanH"] == 7.0
+    assert yr_2025["asleepMeanH"] == 7.5
+
+    # Cross-timezone night (06:00..14:00 +0800 with HKTimeZone=Africa/Maputo) auto-restored to 00:00..08:00 CAT!
+    tz_row = next(r for r in ov["recentSleep"] if r["date"] == "2025-03-12")
+    assert tz_row["onset"] == "00:00" and tz_row["wakeup"] == "08:00"
 
     # Truncated night appears in audit list with earliest movement lower bound
     trunc_row = next(r for r in ov["recentSleep"] if r["date"] == "2025-03-11")

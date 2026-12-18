@@ -42,6 +42,25 @@ from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
+
+_FALLBACK_TZ_OFFSETS_H: dict[str, float] = {
+    "UTC": 0.0,
+    "Etc/UTC": 0.0,
+    "Asia/Shanghai": 8.0,
+    "Asia/Hong_Kong": 8.0,
+    "Asia/Singapore": 8.0,
+    "Asia/Tokyo": 9.0,
+    "Asia/Qatar": 3.0,
+    "Asia/Dubai": 4.0,
+    "Europe/Istanbul": 3.0,
+    "Europe/London": 0.0,
+    "Africa/Maputo": 2.0,
+    "Africa/Johannesburg": 2.0,
+    "Africa/Mbabane": 2.0,
+    "Africa/Addis_Ababa": 3.0,
+    "Indian/Antananarivo": 3.0,
+}
 
 SLEEP_TYPE = "HKCategoryTypeIdentifierSleepAnalysis"
 CUM_MAP = {
@@ -204,10 +223,38 @@ def _parse_tz_rules(raw_rules: list[str]) -> list[tuple[str, str, float]]:
     return out
 
 
-def _apply_tz_delta(ts_str: str | None, sleep_date: str, rules: list[tuple[str, str, float]]) -> tuple[str | None, float]:
+def _parse_export_offset_h(ts_str: str) -> float:
+    """Parse `+0800` / `-0500` offset suffix from Apple Health `ExportDate` or `startDate`."""
+    m = re.search(r"([+-])(\d{2})(\d{2})\s*$", ts_str or "")
+    if not m:
+        return 8.0
+    sign = 1.0 if m.group(1) == "+" else -1.0
+    return round(sign * (int(m.group(2)) + int(m.group(3)) / 60.0), 2)
+
+
+def _resolve_iana_offset_h(tz_name: str, date_str: str) -> float | None:
+    if not tz_name:
+        return None
+    try:
+        dt = datetime(int(date_str[:4]), int(date_str[5:7]), int(date_str[8:10]), 12, 0, tzinfo=ZoneInfo(tz_name))
+        off = dt.utcoffset()
+        if off is not None:
+            return round(off.total_seconds() / 3600.0, 2)
+    except Exception:
+        pass
+    return _FALLBACK_TZ_OFFSETS_H.get(tz_name)
+
+
+def _apply_tz_delta(
+    ts_str: str | None,
+    sleep_date: str,
+    rules: list[tuple[str, str, float]],
+    *,
+    auto_delta_h: float = 0.0,
+) -> tuple[str | None, float]:
     if not ts_str or len(ts_str) < 19:
         return (ts_str, 0.0)
-    delta_h = 0.0
+    delta_h = auto_delta_h
     for s_d, e_d, dh in rules:
         if s_d <= sleep_date <= e_d:
             delta_h = dh
@@ -267,6 +314,8 @@ def build_apple_health_vault(
     raw_sleep: list[tuple[datetime, datetime, str, str, bool]] = []
     watch_hr_bins: set[int] = set()
     step_bins: dict[int, float] = defaultdict(float)
+    tz_by_night: dict[str, Counter[str]] = defaultdict(Counter)
+    export_offset_h = 8.0
 
     workouts: list[dict[str, Any]] = []
     body_rows: list[tuple[Any, ...]] = []
@@ -293,7 +342,9 @@ def build_apple_health_vault(
             for _, elem in ET.iterparse(fh, events=("end",)):
                 tag = elem.tag
                 if tag == "ExportDate":
-                    profile_meta["export_date"] = elem.attrib.get("value", "")
+                    ed_val = elem.attrib.get("value", "")
+                    profile_meta["export_date"] = ed_val
+                    export_offset_h = _parse_export_offset_h(ed_val)
                     elem.clear()
                 elif tag == "Me":
                     profile_meta["me"] = dict(elem.attrib)
@@ -375,6 +426,21 @@ def build_apple_health_vault(
                     unit = a.get("unit") or ""
                     day = st_s[:10]
                     is_w = is_watch_source(src, dev)
+
+                    # Capture official Apple Health per-record IANA timezone metadata (`HKTimeZone`)
+                    if len(st_s) >= 13:
+                        for ch in elem:
+                            if ch.tag == "MetadataEntry" and ch.attrib.get("key") == "HKTimeZone":
+                                tzn = (ch.attrib.get("value") or "").strip()
+                                if tzn:
+                                    hh = int(st_s[11:13])
+                                    nd_tz = (
+                                        (datetime.strptime(day, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
+                                        if hh >= 19
+                                        else day
+                                    )
+                                    tz_by_night[nd_tz][tzn] += 1
+                                    tz_by_night[day][tzn] += 1
 
                     tc = type_cat.get(rtype)
                     if tc is None:
@@ -517,6 +583,12 @@ def build_apple_health_vault(
     for nd in sorted(by_night):
         segs = by_night[nd]
         yr = nd[:4]
+        tz_cnt = tz_by_night.get(nd)
+        local_tz_name = tz_cnt.most_common(1)[0][0] if tz_cnt else None
+        resolved_off = _resolve_iana_offset_h(local_tz_name, nd) if local_tz_name else None
+        auto_delta_h = round(resolved_off - export_offset_h, 2) if resolved_off is not None else 0.0
+        local_tz_offset_h = resolved_off if resolved_off is not None else export_offset_h
+
         inbed_ivs = [(s.timestamp(), e.timestamp()) for s, e, v, _, _ in segs if v == "InBed"]
         w_asleep_raw = [(s.timestamp(), e.timestamp(), v) for s, e, v, _, w in segs if w and v.startswith("Asleep")]
         w_awake_raw = [(s.timestamp(), e.timestamp()) for s, e, v, _, w in segs if w and v == "Awake"]
@@ -528,14 +600,14 @@ def build_apple_health_vault(
                 oa = merge_ivs(other_asleep)
                 oa_s = datetime.fromtimestamp(oa[0][0]).strftime("%Y-%m-%d %H:%M:%S")
                 oa_e = datetime.fromtimestamp(oa[-1][1]).strftime("%Y-%m-%d %H:%M:%S")
-                tl_s, _ = _apply_tz_delta(oa_s, nd, rules)
-                tl_e, _ = _apply_tz_delta(oa_e, nd, rules)
+                tl_s, _ = _apply_tz_delta(oa_s, nd, rules, auto_delta_h=auto_delta_h)
+                tl_e, _ = _apply_tz_delta(oa_e, nd, rules, auto_delta_h=auto_delta_h)
                 cleaned_sleep_rows.append(
                     (
                         nd, yr, "non_watch_device", 0, oa_s, oa_e, None, None,
                         inbed_raw_m or None, ivs_min(other_asleep), 0.0, 0.0, 0.0, 0.0, 0.0,
                         None, None, None, None, None, 1, 0.0, 0, None, "Non-Watch sleep record",
-                        tl_s, tl_e,
+                        tl_s, tl_e, local_tz_name, local_tz_offset_h,
                     )
                 )
             elif inbed_raw_m >= 60.0:
@@ -547,7 +619,7 @@ def build_apple_health_vault(
                         datetime.fromtimestamp(ib[-1][1]).strftime("%Y-%m-%d %H:%M:%S"),
                         inbed_raw_m, None, None, None, None, None, None,
                         None, None, None, None, None, 0, 0.0, 0, None, "iPhone InBed only (Watch off)",
-                        None, None,
+                        None, None, local_tz_name, local_tz_offset_h,
                     )
                 )
             continue
@@ -635,7 +707,7 @@ def build_apple_health_vault(
             qflag = "truncated_watch_off"
             if first_step_ts:
                 raw_lb = datetime.fromtimestamp(first_step_ts).strftime("%Y-%m-%d %H:%M:%S")
-                est_wake_lb_s, _ = _apply_tz_delta(raw_lb, nd, rules)
+                est_wake_lb_s, _ = _apply_tz_delta(raw_lb, nd, rules, auto_delta_h=auto_delta_h)
                 note = f"手表早停脱表/没电(醒后2h心率仅{hr_after_2h_bins}窗), 首次步数在+{first_step_after_m:.0f}m"
             else:
                 note = f"手表早停脱表/没电(醒后2h心率仅{hr_after_2h_bins}窗)"
@@ -666,8 +738,8 @@ def build_apple_health_vault(
         )
         w_start_s = datetime.fromtimestamp(ep_start).strftime("%Y-%m-%d %H:%M:%S")
         w_end_s = datetime.fromtimestamp(ep_end).strftime("%Y-%m-%d %H:%M:%S")
-        tl_onset, _ = _apply_tz_delta(w_start_s, nd, rules)
-        tl_wakeup, _ = _apply_tz_delta(w_end_s, nd, rules)
+        tl_onset, _ = _apply_tz_delta(w_start_s, nd, rules, auto_delta_h=auto_delta_h)
+        tl_wakeup, _ = _apply_tz_delta(w_end_s, nd, rules, auto_delta_h=auto_delta_h)
 
         cleaned_sleep_rows.append(
             (
@@ -676,7 +748,7 @@ def build_apple_health_vault(
                 inbed_raw_m or None, asleep_tot, deep_m, core_m, rem_m, unspec_m, waso_tot,
                 true_eff, pre_inbed_m, pre_quiet_m, post_lying_m, est_bed_tot,
                 len(night_bouts), round(nap_min, 1), hr_after_2h_bins, est_wake_lb_s, note,
-                tl_onset, tl_wakeup,
+                tl_onset, tl_wakeup, local_tz_name, local_tz_offset_h,
             )
         )
 
@@ -708,7 +780,8 @@ def build_apple_health_vault(
                 pre_sleep_inbed_min REAL, pre_sleep_quiet_min REAL, post_wake_bed_rest_min REAL,
                 est_total_bed_min REAL, sleep_bout_count INTEGER, separate_nap_min REAL,
                 hr_after_2h_bins INTEGER, est_wake_lower_bound_local TEXT, audit_note TEXT,
-                true_local_onset TEXT, true_local_wakeup TEXT
+                true_local_onset TEXT, true_local_wakeup TEXT,
+                local_tz_name TEXT, local_tz_offset_h REAL
             );
             CREATE TABLE workouts (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, activity_type TEXT, date TEXT,
@@ -792,7 +865,7 @@ def build_apple_health_vault(
             )
 
         conn.executemany(
-            "INSERT INTO sleep_nights_cleaned VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO sleep_nights_cleaned VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             cleaned_sleep_rows,
         )
         conn.executemany(
