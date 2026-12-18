@@ -1180,15 +1180,16 @@ def commit_parsed_files(
 
 
 def save_raw_activity_bin(raw_dir: Path, fid: ActivityFileId, data: bytes) -> Path:
-    """Losslessly archive a MiWear `.bin` file without letting empty 12B tombstones overwrite real data.
+    """Losslessly archive a MiWear `.bin` file without letting empty tombstones overwrite real data.
 
     - Empty 12-byte files (`7B file_id + 1B pad + 4B CRC`, 0B payload) never clobber an existing
       non-empty file with the same `fid.filename`.
     - Incremental same-day `00_06_00_v2` (`MANUAL_SAMPLES`) batches emitted after a prior ACK are
       preserved alongside the original file as `<stem>_inc_<sha8>.bin` so `reparse_raw_bin_dir`
       retains every batch losslessly.
-    - Fixed-size `DailySummary` (`dt=1`) always overwrites with the latest snapshot; growing
-      `DailyDetails` (`dt=0`) overwrites only when `len(data) >= existing_size`.
+    - Fixed-size `DailySummary` (`dt=1`) never lets a post-midnight all-zero header rollover file
+      (e.g. 69-byte zeroed v5 summary) or a lower-step partial snapshot overwrite a valid higher-step
+      archive; growing `DailyDetails` (`dt=0`) overwrites only when `len(data) >= existing_size`.
     """
     raw_dir = Path(raw_dir)
     raw_dir.mkdir(parents=True, exist_ok=True)
@@ -1209,6 +1210,30 @@ def save_raw_activity_bin(raw_dir: Path, fid: ActivityFileId, data: bytes) -> Pa
         if not inc_path.exists():
             inc_path.write_bytes(data)
         return inc_path
+
+    if fid.file_type == TYPE_ACTIVITY and fid.subtype == SUBTYPE_ACTIVITY_DAILY and fid.detail_type == DETAIL_SUMMARY:
+        hdr_size = {2: 2, 3: 3, 4: 3, 5: 4}.get(fid.version, 0)
+        new_has_hdr = hdr_size > 0 and len(data) >= 8 + hdr_size + 4 and any(data[8 : 8 + hdr_size])
+        old_has_hdr = hdr_size > 0 and len(existing) >= 8 + hdr_size + 4 and any(existing[8 : 8 + hdr_size])
+        if old_has_hdr and not new_has_hdr:
+            return target
+        if old_has_hdr and new_has_hdr:
+            try:
+                utc_tz = ZoneInfo("UTC")
+                old_row = parse_daily_summary(fid, existing, device_id="_chk", tz=utc_tz, source="chk")
+                new_row = parse_daily_summary(fid, data, device_id="_chk", tz=utc_tz, source="chk")
+                if old_row is not None and new_row is None:
+                    return target
+                if (
+                    old_row is not None
+                    and new_row is not None
+                    and old_row.steps is not None
+                    and new_row.steps is not None
+                    and new_row.steps < old_row.steps
+                ):
+                    return target
+            except Exception:
+                pass
 
     if fid.file_type == TYPE_ACTIVITY and fid.subtype == SUBTYPE_ACTIVITY_DAILY and fid.detail_type == DETAIL_DETAILS:
         if len(data) < len(existing):

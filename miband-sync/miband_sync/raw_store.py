@@ -1085,16 +1085,44 @@ class HealthRawStore:
         ON CONFLICT(device_id, day_date) DO UPDATE SET
             ts_ms            = MAX(daily_summaries.ts_ms, excluded.ts_ms),
             steps            = COALESCE(MAX(daily_summaries.steps, excluded.steps), excluded.steps, daily_summaries.steps),
-            hr_resting       = COALESCE(excluded.hr_resting, daily_summaries.hr_resting),
+            hr_resting       = CASE
+                                   WHEN excluded.hr_resting IS NULL OR excluded.hr_resting < 35 OR excluded.hr_resting > 140 THEN daily_summaries.hr_resting
+                                   WHEN daily_summaries.hr_resting IS NULL OR daily_summaries.hr_resting < 35 OR daily_summaries.hr_resting > 140 THEN excluded.hr_resting
+                                   ELSE MIN(daily_summaries.hr_resting, excluded.hr_resting)
+                               END,
             hr_avg           = COALESCE(excluded.hr_avg, daily_summaries.hr_avg),
-            hr_min           = COALESCE(excluded.hr_min, daily_summaries.hr_min),
-            hr_max           = COALESCE(excluded.hr_max, daily_summaries.hr_max),
+            hr_min           = CASE
+                                   WHEN excluded.hr_min IS NULL OR excluded.hr_min < 30 OR excluded.hr_min > 230 THEN daily_summaries.hr_min
+                                   WHEN daily_summaries.hr_min IS NULL OR daily_summaries.hr_min < 30 OR daily_summaries.hr_min > 230 THEN excluded.hr_min
+                                   ELSE MIN(daily_summaries.hr_min, excluded.hr_min)
+                               END,
+            hr_max           = CASE
+                                   WHEN excluded.hr_max IS NULL OR excluded.hr_max < 30 OR excluded.hr_max > 230 THEN daily_summaries.hr_max
+                                   WHEN daily_summaries.hr_max IS NULL OR daily_summaries.hr_max < 30 OR daily_summaries.hr_max > 230 THEN excluded.hr_max
+                                   ELSE MAX(daily_summaries.hr_max, excluded.hr_max)
+                               END,
             spo2_avg         = COALESCE(excluded.spo2_avg, daily_summaries.spo2_avg),
-            spo2_min         = COALESCE(excluded.spo2_min, daily_summaries.spo2_min),
-            spo2_max         = COALESCE(excluded.spo2_max, daily_summaries.spo2_max),
+            spo2_min         = CASE
+                                   WHEN excluded.spo2_min IS NULL OR excluded.spo2_min < 50 OR excluded.spo2_min > 100 THEN daily_summaries.spo2_min
+                                   WHEN daily_summaries.spo2_min IS NULL OR daily_summaries.spo2_min < 50 OR daily_summaries.spo2_min > 100 THEN excluded.spo2_min
+                                   ELSE MIN(daily_summaries.spo2_min, excluded.spo2_min)
+                               END,
+            spo2_max         = CASE
+                                   WHEN excluded.spo2_max IS NULL OR excluded.spo2_max < 50 OR excluded.spo2_max > 100 THEN daily_summaries.spo2_max
+                                   WHEN daily_summaries.spo2_max IS NULL OR daily_summaries.spo2_max < 50 OR daily_summaries.spo2_max > 100 THEN excluded.spo2_max
+                                   ELSE MAX(daily_summaries.spo2_max, excluded.spo2_max)
+                               END,
             stress_avg       = COALESCE(excluded.stress_avg, daily_summaries.stress_avg),
-            stress_min       = COALESCE(excluded.stress_min, daily_summaries.stress_min),
-            stress_max       = COALESCE(excluded.stress_max, daily_summaries.stress_max),
+            stress_min       = CASE
+                                   WHEN excluded.stress_min IS NULL OR excluded.stress_min < 1 OR excluded.stress_min > 100 THEN daily_summaries.stress_min
+                                   WHEN daily_summaries.stress_min IS NULL OR daily_summaries.stress_min < 1 OR daily_summaries.stress_min > 100 THEN excluded.stress_min
+                                   ELSE MIN(daily_summaries.stress_min, excluded.stress_min)
+                               END,
+            stress_max       = CASE
+                                   WHEN excluded.stress_max IS NULL OR excluded.stress_max < 1 OR excluded.stress_max > 100 THEN daily_summaries.stress_max
+                                   WHEN daily_summaries.stress_max IS NULL OR daily_summaries.stress_max < 1 OR daily_summaries.stress_max > 100 THEN excluded.stress_max
+                                   ELSE MAX(daily_summaries.stress_max, excluded.stress_max)
+                               END,
             calories         = COALESCE(MAX(daily_summaries.calories, excluded.calories), excluded.calories, daily_summaries.calories),
             active_calories  = COALESCE(MAX(daily_summaries.active_calories, excluded.active_calories), excluded.active_calories, daily_summaries.active_calories),
             standing         = CASE
@@ -1617,9 +1645,9 @@ class HealthRawStore:
                         COUNT(*) AS sample_count,
                         SUM(COALESCE(steps, 0)) AS steps_sum,
                         SUM(COALESCE(active_calories, 0)) AS active_kcal_sum,
-                        ROUND(AVG(heart_rate), 1) AS hr_avg,
-                        MIN(heart_rate) AS hr_min,
-                        MAX(heart_rate) AS hr_max,
+                        ROUND(AVG(CASE WHEN heart_rate BETWEEN 30 AND 230 THEN heart_rate END), 1) AS hr_avg,
+                        MIN(CASE WHEN heart_rate BETWEEN 30 AND 230 THEN heart_rate END) AS hr_min,
+                        MAX(CASE WHEN heart_rate BETWEEN 30 AND 230 THEN heart_rate END) AS hr_max,
                         ROUND(AVG(spo2), 1) AS spo2_avg,
                         MIN(spo2) AS spo2_min,
                         ROUND(AVG(stress), 1) AS stress_avg,
@@ -1629,6 +1657,17 @@ class HealthRawStore:
                     """,
                     (device_id, day_date),
                 ).fetchone()
+                hr_vals = [
+                    int(r[0])
+                    for r in conn.execute(
+                        """
+                        SELECT heart_rate FROM activity_minutes
+                        WHERE device_id = ? AND local_date = ? AND heart_rate BETWEEN 35 AND 220
+                        ORDER BY heart_rate ASC
+                        """,
+                        (device_id, day_date),
+                    ).fetchall()
+                ]
             else:
                 sleeps = [
                     dict(r)
@@ -1647,9 +1686,9 @@ class HealthRawStore:
                         COUNT(*) AS sample_count,
                         SUM(COALESCE(steps, 0)) AS steps_sum,
                         SUM(COALESCE(active_calories, 0)) AS active_kcal_sum,
-                        ROUND(AVG(heart_rate), 1) AS hr_avg,
-                        MIN(heart_rate) AS hr_min,
-                        MAX(heart_rate) AS hr_max,
+                        ROUND(AVG(CASE WHEN heart_rate BETWEEN 30 AND 230 THEN heart_rate END), 1) AS hr_avg,
+                        MIN(CASE WHEN heart_rate BETWEEN 30 AND 230 THEN heart_rate END) AS hr_min,
+                        MAX(CASE WHEN heart_rate BETWEEN 30 AND 230 THEN heart_rate END) AS hr_max,
                         ROUND(AVG(spo2), 1) AS spo2_avg,
                         MIN(spo2) AS spo2_min,
                         ROUND(AVG(stress), 1) AS stress_avg,
@@ -1659,12 +1698,28 @@ class HealthRawStore:
                     """,
                     (day_date,),
                 ).fetchone()
+                hr_vals = [
+                    int(r[0])
+                    for r in conn.execute(
+                        """
+                        SELECT heart_rate FROM activity_minutes
+                        WHERE local_date = ? AND heart_rate BETWEEN 35 AND 220
+                        ORDER BY heart_rate ASC
+                        """,
+                        (day_date,),
+                    ).fetchall()
+                ]
+
+        act_dict = dict(act_agg) if act_agg else None
+        if act_dict is not None:
+            act_dict["hr_sample_count"] = len(hr_vals)
+            act_dict["hr_p05"] = hr_vals[int(len(hr_vals) * 0.05)] if len(hr_vals) >= 60 else None
 
         return {
             "day_date": day_date,
             "sleep_sessions": sleeps,
             "daily_summary": dict(summary_row) if summary_row else None,
-            "activity_aggregate": dict(act_agg) if act_agg else None,
+            "activity_aggregate": act_dict,
         }
 
     def stats(self) -> dict[str, Any]:

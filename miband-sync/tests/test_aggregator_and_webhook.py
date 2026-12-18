@@ -421,3 +421,152 @@ def test_zero_stage_nap_and_duplicate_do_not_dilute_or_clobber_staged_sleep(tmp_
     assert [e["kind"] for e in rec.sleep_episodes] == ["main", "nap"]
 
 
+def test_daily_summary_upsert_protects_rhr_extrema_and_aggregator_reconciles_minute_ppg(tmp_path: Path) -> None:
+    from miband_sync.raw_store import ActivityMinuteRow
+
+    store = HealthRawStore(tmp_path / "health_raw.db")
+    day = "2026-12-17"
+    base_ms = int(datetime(2026, 12, 17, 0, 0, tzinfo=TZ).timestamp() * 1000)
+
+    # 1. Pre-sleep early-morning snapshot arrives first (high RHR=78, low steps=120)
+    store.upsert_daily_summaries([
+        DailySummaryRow(
+            device_id="miband11-eeff",
+            day_date=day,
+            ts_ms=base_ms + 3 * 3600_000,
+            steps=120,
+            hr_resting=78,
+            hr_avg=86,
+            hr_min=75,
+            hr_max=104,
+            spo2_avg=96,
+            spo2_min=96,
+            spo2_max=96,
+            stress_avg=36,
+            stress_min=36,
+            stress_max=36,
+            calories=50,
+            active_calories=40,
+            standing=2,
+            recovery_hours=None,
+            vitality_current=1,
+            source="mobile_spp",
+        )
+    ])
+    # 2. Post-sleep snapshot upgrades resting HR down to 56 and hr_min to 55
+    store.upsert_daily_summaries([
+        DailySummaryRow(
+            device_id="miband11-eeff",
+            day_date=day,
+            ts_ms=base_ms + 10 * 3600_000,
+            steps=1800,
+            hr_resting=56,
+            hr_avg=72,
+            hr_min=55,
+            hr_max=149,
+            spo2_avg=96,
+            spo2_min=95,
+            spo2_max=98,
+            stress_avg=28,
+            stress_min=14,
+            stress_max=44,
+            calories=310,
+            active_calories=290,
+            standing=8,
+            recovery_hours=None,
+            vitality_current=20,
+            source="mobile_spp",
+        )
+    ])
+    # 3. Late-night awake delta snapshot (22:00-23:31) has higher steps=2865 but awake-only RHR=74, hr_min=74, hr_max=104
+    store.upsert_daily_summaries([
+        DailySummaryRow(
+            device_id="miband11-eeff",
+            day_date=day,
+            ts_ms=base_ms + 23 * 3600_000,
+            steps=2865,
+            hr_resting=74,
+            hr_avg=84,
+            hr_min=74,
+            hr_max=104,
+            spo2_avg=96,
+            spo2_min=96,
+            spo2_max=96,
+            stress_avg=36,
+            stress_min=36,
+            stress_max=36,
+            calories=430,
+            active_calories=390,
+            standing=10,
+            recovery_hours=None,
+            vitality_current=28,
+            source="mobile_spp",
+        )
+    ])
+    raw = store.query_day_raw(day, device_id="miband11-eeff")
+    ds = raw["daily_summary"]
+    assert ds["steps"] == 2865
+    assert ds["hr_resting"] == 56
+    assert ds["hr_min"] == 55
+    assert ds["hr_max"] == 149
+    assert ds["spo2_min"] == 95
+    assert ds["spo2_max"] == 98
+    assert ds["stress_min"] == 14
+    assert ds["stress_max"] == 44
+
+    # 4. Separate day with already-corrupted partial DailySummary (steps=42, RHR=70) vs full minute PPG (steps=1945, min=51, p05=55)
+    day2 = "2026-12-14"
+    base2 = int(datetime(2026, 12, 14, 0, 0, tzinfo=TZ).timestamp() * 1000)
+    store.upsert_daily_summaries([
+        DailySummaryRow(
+            device_id="miband11-eeff",
+            day_date=day2,
+            ts_ms=base2 + 3 * 3600_000,
+            steps=42,
+            hr_resting=70,
+            hr_avg=80,
+            hr_min=66,
+            hr_max=114,
+            spo2_avg=None,
+            spo2_min=None,
+            spo2_max=None,
+            stress_avg=None,
+            stress_min=None,
+            stress_max=None,
+            calories=56,
+            active_calories=51,
+            standing=1,
+            recovery_hours=None,
+            vitality_current=2,
+            source="raw_bin_reparse",
+        )
+    ])
+    mins = []
+    for i in range(200):
+        hr = 51 if i < 5 else (55 if i < 30 else 76)
+        st = 10 if i < 194 else (5 if i == 194 else 0)
+        mins.append(
+            ActivityMinuteRow(
+                device_id="miband11-eeff",
+                ts_ms=base2 + i * 60_000,
+                local_date=day2,
+                steps=st,
+                heart_rate=hr,
+                spo2=None,
+                stress=None,
+                distance_cm=None,
+                active_calories=None,
+                energy=None,
+                raw_intensity=0,
+                raw_kind=0,
+                source="raw_bin_reparse",
+            )
+        )
+    store.upsert_activity_minutes(mins)
+    rec2 = aggregate_day(store, day2, device_id="miband11-eeff", tz=TZ)
+    assert rec2.steps == 1945  # max(42, 1945) recovers truncated summary steps
+    assert rec2.rhr_bpm == 55  # falls back to minute PPG p05 instead of corrupted 70
+    assert rec2.hr_min == 51
+
+
+

@@ -339,15 +339,37 @@ def aggregate_day(
     rem_hours = round(rem_min / 60.0, 2) if has_rem else None
     awake_hours = round(awake_min / 60.0, 2) if has_awake else None
 
-    # Prefer DailySummary for resting HR / steps / calories; fall back to minute samples when absent
+    # Prefer DailySummary for resting HR / steps / calories, but cross-check against minute PPG
+    # so early-morning partial snapshots or awake-window delta summaries cannot truncate steps or inflate RHR.
     sample_count = int(act.get("sample_count") or 0)
-    rhr_bpm: int | None = summary.get("hr_resting") if summary else None
+    act_hr_min = int(act["hr_min"]) if act.get("hr_min") is not None else None
+    act_hr_max = int(act["hr_max"]) if act.get("hr_max") is not None else None
+    act_hr_p05 = int(act["hr_p05"]) if act.get("hr_p05") is not None else None
+    act_hr_samples = int(act.get("hr_sample_count") or 0)
+
+    rhr_bpm: int | None = None
+    if summary and summary.get("hr_resting") is not None:
+        cand_rhr = int(summary["hr_resting"])
+        if 35 <= cand_rhr <= 140:
+            rhr_bpm = cand_rhr
+    if rhr_bpm is not None and act_hr_p05 is not None and act_hr_min is not None:
+        # Mi Band 11 incremental DailySummary resets HR stats across syncs; if summary RHR sits far above
+        # actual minute-level resting HR floor (e.g. awake-only delta window 74 bpm vs 55 min / 60 p05),
+        # fall back to the 5th-percentile minute HR.
+        if (rhr_bpm - act_hr_min) >= 10 and rhr_bpm > (act_hr_p05 + 4):
+            rhr_bpm = act_hr_p05
+    elif rhr_bpm is None and act_hr_p05 is not None and act_hr_samples >= 180:
+        rhr_bpm = act_hr_p05
 
     steps: int | None = None
-    if summary and summary.get("steps") is not None:
-        steps = int(summary["steps"])
-    elif sample_count > 0 and act.get("steps_sum") is not None:
-        steps = int(act["steps_sum"])
+    ds_steps = int(summary["steps"]) if (summary and summary.get("steps") is not None) else None
+    am_steps = int(act["steps_sum"]) if (sample_count > 0 and act.get("steps_sum") is not None) else None
+    if ds_steps is not None and am_steps is not None:
+        steps = max(ds_steps, am_steps)
+    elif ds_steps is not None:
+        steps = ds_steps
+    elif am_steps is not None:
+        steps = am_steps
 
     active_kcal: int | None = None
     if summary and summary.get("active_calories") is not None:
@@ -358,8 +380,16 @@ def aggregate_day(
     hr_avg = float(summary["hr_avg"]) if (summary and summary.get("hr_avg") is not None) else (
         float(act["hr_avg"]) if act.get("hr_avg") is not None else None
     )
-    hr_min = int(summary["hr_min"]) if (summary and summary.get("hr_min") is not None) else act.get("hr_min")
-    hr_max = int(summary["hr_max"]) if (summary and summary.get("hr_max") is not None) else act.get("hr_max")
+    ds_hr_min = int(summary["hr_min"]) if (summary and summary.get("hr_min") is not None and int(summary["hr_min"]) >= 30) else None
+    ds_hr_max = int(summary["hr_max"]) if (summary and summary.get("hr_max") is not None and int(summary["hr_max"]) <= 230) else None
+    if ds_hr_min is not None and act_hr_min is not None:
+        hr_min = min(ds_hr_min, act_hr_min)
+    else:
+        hr_min = ds_hr_min if ds_hr_min is not None else act_hr_min
+    if ds_hr_max is not None and act_hr_max is not None:
+        hr_max = max(ds_hr_max, act_hr_max)
+    else:
+        hr_max = ds_hr_max if ds_hr_max is not None else act_hr_max
 
     spo2_avg = float(summary["spo2_avg"]) if (summary and summary.get("spo2_avg") is not None) else (
         float(act["spo2_avg"]) if act.get("spo2_avg") is not None else None
