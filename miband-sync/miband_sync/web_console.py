@@ -23,6 +23,7 @@ from typing import Any
 
 from .config import Config
 from .desk_coach import DeskCoach, load_pc_presence, save_pc_presence
+from .family_vault import build_family_member_overview, list_family_members
 from .football_bridge import build_football_dashboard_data, get_football_store
 from .football_store import analyze_gpx_bytes, build_quick_match_from_band_hr, generate_demo_gpx_bytes
 from .geo_calibration import (
@@ -30,6 +31,7 @@ from .geo_calibration import (
     build_tracks_overview,
     cross_match_mine_sites,
     delete_mine_site,
+    import_google_timeline_bytes,
     import_mine_sites_bytes,
     resolve_vault_dir,
     snap_vault_track_osrm,
@@ -75,7 +77,9 @@ logger = logging.getLogger("miband_sync.web_console")
 
 _TEMPLATE_PATH = Path(__file__).with_name("web_assets") / "readiness_console.html"
 _TRACKS_MAP_PATH = Path(__file__).with_name("web_assets") / "tracks_map.html"
+_FAMILY_DASHBOARD_PATH = Path(__file__).with_name("web_assets") / "family_dashboard.html"
 MAX_CONSOLE_POST_BYTES = 25 * 1024 * 1024
+MAX_TIMELINE_POST_BYTES = 80 * 1024 * 1024
 
 
 @lru_cache(maxsize=1)
@@ -88,6 +92,12 @@ def load_console_html() -> str:
 def load_tracks_map_html() -> str:
     """Load the interactive GPS trajectory & mine-site exploration map HTML template."""
     return _TRACKS_MAP_PATH.read_text(encoding="utf-8")
+
+
+@lru_cache(maxsize=1)
+def load_family_dashboard_html() -> str:
+    """Load the member-isolated read-only family health dashboard HTML template."""
+    return _FAMILY_DASHBOARD_PATH.read_text(encoding="utf-8")
 
 
 def make_console_handler(config: Config, store: HealthRawStore):
@@ -142,6 +152,25 @@ def make_console_handler(config: Config, store: HealthRawStore):
                 return
             if path in ("/tracks", "/map", "/tracks-map"):
                 self._send_bytes(200, load_tracks_map_html().encode("utf-8"), "text/html; charset=utf-8")
+                return
+            if path in ("/family", "/family-health"):
+                self._send_bytes(200, load_family_dashboard_html().encode("utf-8"), "text/html; charset=utf-8")
+                return
+            if path == "/api/family/members":
+                if not self._check_mobile_auth():
+                    self._send_json(401, {"ok": False, "error": "unauthorized"})
+                    return
+                self._send_json(200, {"ok": True, "members": list_family_members(config.data_dir)})
+                return
+            if path == "/api/family/overview":
+                if not self._check_mobile_auth():
+                    self._send_json(401, {"ok": False, "error": "unauthorized"})
+                    return
+                member_id = (qs.get("member") or [""])[0].strip()
+                days_raw = (qs.get("days") or ["45"])[0].strip()
+                days = int(days_raw) if days_raw.isdigit() else 45
+                res = build_family_member_overview(config.data_dir, member_id=member_id, days=days)
+                self._send_json(200 if res.get("ok") else 404, res)
                 return
             if path == "/api/tracks/overview":
                 if not self._check_mobile_auth():
@@ -258,7 +287,8 @@ def make_console_handler(config: Config, store: HealthRawStore):
 
         def do_POST(self) -> None:
             path = urllib.parse.urlsplit(self.path).path
-            raw, body_err = self._read_raw_body(max_bytes=MAX_CONSOLE_POST_BYTES)
+            max_post = MAX_TIMELINE_POST_BYTES if path == "/api/tracks/import-google-timeline" else MAX_CONSOLE_POST_BYTES
+            raw, body_err = self._read_raw_body(max_bytes=max_post)
             if body_err is not None:
                 code, msg = body_err
                 self._send_json(code if code == 413 else 400, {"ok": False, "error": msg})
@@ -288,6 +318,22 @@ def make_console_handler(config: Config, store: HealthRawStore):
                         fname,
                         raw,
                         status=st,
+                        cross_match_radius_m=max(200.0, min(25000.0, rad)),
+                    )
+                    self._send_json(200 if res.get("ok") else 400, res)
+                    return
+
+                if path == "/api/tracks/import-google-timeline":
+                    if not self._check_mobile_auth():
+                        self._send_json(401, {"ok": False, "error": "unauthorized"})
+                        return
+                    qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    fname = (qs.get("filename") or ["Timeline.json"])[0]
+                    rad = float((qs.get("radiusM") or ["3500"])[0] or "3500")
+                    res = import_google_timeline_bytes(
+                        resolve_vault_dir(config.archive_dir),
+                        fname,
+                        raw,
                         cross_match_radius_m=max(200.0, min(25000.0, rad)),
                     )
                     self._send_json(200 if res.get("ok") else 400, res)

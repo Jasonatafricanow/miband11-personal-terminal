@@ -16,6 +16,7 @@ from miband_sync.geo_calibration import (
     ensure_vault_schema,
     gcj02_to_wgs84,
     haversine_m,
+    import_google_timeline_bytes,
     import_mine_sites_bytes,
     lookup_calibrated_place,
     parse_coord_value,
@@ -275,3 +276,76 @@ def test_mine_site_import_cross_match_and_live_timeline_lookup(tmp_path: Path) -
     assert up["ok"] is True
     dl = delete_mine_site(vault, pub_site["siteId"])
     assert dl["ok"] is True and dl["deleted"] == 1
+
+
+def test_import_google_timeline_modern_and_legacy(tmp_path: Path) -> None:
+    vault = resolve_vault_dir(tmp_path / "archive")
+    ensure_vault_schema(vault)
+
+    # Seed one synthetic mine site so we verify automatic cross-match on timeline import
+    upsert_mine_site(vault, name="Synthetic Site X", lat=-25.965, lon=32.585, status="public_ref")
+
+    # 1. Modern Android/iOS on-device Timeline.json (`semanticSegments`)
+    modern_payload = {
+        "semanticSegments": [
+            {
+                "startTime": "2025-05-01T08:00:00Z",
+                "endTime": "2025-05-01T08:30:00Z",
+                "timelinePath": [
+                    {"point": "-25.9600°, 32.5800°", "time": "2025-05-01T08:00:00Z"},
+                    {"point": "-25.9650°, 32.5850°", "time": "2025-05-01T08:15:00Z"},
+                    {"point": "-25.9700°, 32.5900°", "time": "2025-05-01T08:30:00Z"},
+                ],
+                "activity": {
+                    "topCandidate": {"type": "IN_PASSENGER_VEHICLE"},
+                    "distanceMeters": 1600,
+                },
+            },
+            {
+                "startTime": "2025-05-01T08:35:00Z",
+                "endTime": "2025-05-01T10:00:00Z",
+                "visit": {
+                    "topCandidate": {
+                        "placeName": "Demo Coastal Cafe",
+                        "placeLocation": {"latLng": "geo:-25.9701,32.5901"},
+                    }
+                },
+            },
+        ]
+    }
+    raw_modern = json.dumps(modern_payload).encode("utf-8")
+    r1 = import_google_timeline_bytes(vault, "Timeline.json", raw_modern)
+    assert r1["ok"] is True
+    assert r1["tracksInserted"] == 1
+    assert r1["visitsParsed"] == 1
+    assert r1["clustersCreated"] == 1
+    assert r1["crossMatch"] is not None and r1["crossMatch"]["linkedTrackPairs"] == 1
+
+    # Re-importing same file must be idempotent for tracks
+    r1_dup = import_google_timeline_bytes(vault, "Timeline.json", raw_modern)
+    assert r1_dup["ok"] is True
+    assert r1_dup["tracksInserted"] == 0
+    assert r1_dup["tracksDuplicateSkipped"] == 1
+
+    # 2. Legacy Google Takeout Semantic Location History (`timelineObjects`)
+    legacy_payload = {
+        "timelineObjects": [
+            {
+                "activitySegment": {
+                    "startLocation": {"latitudeE7": 302741000, "longitudeE7": 1201551000},
+                    "endLocation": {"latitudeE7": 302850000, "longitudeE7": 1201650000},
+                    "duration": {"startTimestamp": "2024-03-10T01:00:00Z", "endTimestamp": "2024-03-10T01:25:00Z"},
+                    "activityType": "WALKING",
+                    "distance": 1500,
+                }
+            }
+        ]
+    }
+    r2 = import_google_timeline_bytes(vault, "2024_MARCH.json", json.dumps(legacy_payload).encode("utf-8"))
+    assert r2["ok"] is True
+    assert r2["tracksInserted"] == 1
+
+    ov = build_tracks_overview(vault)
+    assert ov["summary"]["totalTracks"] == 2
+    assert any(t["source"] == "google_timeline" and t["sport"] == "walking" for t in ov["tracks"])
+    assert any(c["placeName"] == "Demo Coastal Cafe" for c in ov["clusters"])

@@ -1482,3 +1482,535 @@ def lookup_calibrated_place(archive_dir: Path, lat: float, lon: float, *, radius
         return None
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------------------
+# 7. Google Maps Timeline Importer (Modern On-Device Timeline.json + Legacy Takeout)
+# ---------------------------------------------------------------------------
+
+
+def _parse_timeline_latlng(val: Any) -> tuple[float, float] | None:
+    """Parse modern `Timeline.json` strings (`30.2741°, 120.1551°`, `geo:-25.9,32.5`) or E7 dicts."""
+    if val is None:
+        return None
+    if isinstance(val, dict):
+        if "latLng" in val:
+            return _parse_timeline_latlng(val.get("latLng"))
+        if "latitudeE7" in val and "longitudeE7" in val:
+            try:
+                la = float(val["latitudeE7"]) / 1e7
+                lo = float(val["longitudeE7"]) / 1e7
+                if -90.0 <= la <= 90.0 and -180.0 <= lo <= 180.0 and (abs(la) > 1e-4 or abs(lo) > 1e-4):
+                    return (round(la, 6), round(lo, 6))
+            except (TypeError, ValueError):
+                return None
+        if "latE7" in val and "lngE7" in val:
+            try:
+                la = float(val["latE7"]) / 1e7
+                lo = float(val["lngE7"]) / 1e7
+                if -90.0 <= la <= 90.0 and -180.0 <= lo <= 180.0 and (abs(la) > 1e-4 or abs(lo) > 1e-4):
+                    return (round(la, 6), round(lo, 6))
+            except (TypeError, ValueError):
+                return None
+        if "latitude" in val and "longitude" in val:
+            la = parse_coord_value(val.get("latitude"))
+            lo = parse_coord_value(val.get("longitude"))
+            if la is not None and lo is not None and -90.0 <= la <= 90.0 and -180.0 <= lo <= 180.0:
+                return (round(la, 6), round(lo, 6))
+        return None
+    s = str(val).strip()
+    if not s:
+        return None
+    if s.lower().startswith("geo:"):
+        s = s[4:].split(";", 1)[0].strip()
+    parts = [p.strip().replace("°", "") for p in s.split(",")]
+    if len(parts) < 2:
+        return None
+    la = parse_coord_value(parts[0])
+    lo = parse_coord_value(parts[1])
+    if la is None or lo is None:
+        return None
+    if not (-90.0 <= la <= 90.0 and -180.0 <= lo <= 180.0):
+        return None
+    if abs(la) < 1e-4 and abs(lo) < 1e-4:
+        return None
+    return (round(la, 6), round(lo, 6))
+
+
+def _norm_iso_utc(raw: Any) -> tuple[str, datetime | None]:
+    if raw is None:
+        return ("", None)
+    if isinstance(raw, (int, float)):
+        ts = float(raw) / 1000.0 if float(raw) > 1e11 else float(raw)
+        dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+        return (dt.strftime("%Y-%m-%dT%H:%M:%SZ"), dt)
+    s = str(raw).strip()
+    if not s:
+        return ("", None)
+    if s.isdigit():
+        ts = float(s) / 1000.0 if len(s) >= 12 else float(s)
+        dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+        return (dt.strftime("%Y-%m-%dT%H:%M:%SZ"), dt)
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        else:
+            dt = dt.astimezone(timezone.utc)
+        return (dt.strftime("%Y-%m-%dT%H:%M:%SZ"), dt)
+    except ValueError:
+        return (s[:19] + "Z" if len(s) >= 19 else s, None)
+
+
+def _map_google_activity(act_type: str) -> tuple[str, str]:
+    t = (act_type or "").upper()
+    if any(k in t for k in ("WALK", "HIK", "FOOT")):
+        return ("walking", "athletic")
+    if "RUN" in t:
+        return ("running", "athletic")
+    if "CYCL" in t or "BIK" in t:
+        return ("cycling", "athletic")
+    if any(k in t for k in ("FLY", "FLIGHT", "AIR")):
+        return ("flying", "travel_drive")
+    if any(k in t for k in ("VEHICLE", "DRIV", "CAR", "MOTO", "TAXI")):
+        return ("driving", "travel_drive")
+    if any(k in t for k in ("BUS", "TRAIN", "SUBWAY", "RAIL", "TRANSIT", "FERRY", "BOAT")):
+        return ("transit", "travel_drive")
+    return ("google_timeline", "travel_drive")
+
+
+def _downsample_poly(pts: list[list[float]], max_pts: int = 220) -> list[list[float]]:
+    if len(pts) <= max_pts:
+        return pts
+    step = max(1, len(pts) // max_pts)
+    out = pts[::step]
+    if out[-1] != pts[-1]:
+        out.append(pts[-1])
+    return out
+
+
+def _extract_google_timeline_records(obj: Any, source_name: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Extract normalized (tracks, visits) from modern Timeline.json or legacy Takeout JSON."""
+    tracks: list[dict[str, Any]] = []
+    visits: list[dict[str, Any]] = []
+    if not isinstance(obj, dict):
+        return (tracks, visits)
+
+    # 1. Modern on-device Timeline.json (`semanticSegments`)
+    segs = obj.get("semanticSegments")
+    if isinstance(segs, list):
+        for seg in segs:
+            if not isinstance(seg, dict):
+                continue
+            st_iso, dt_s = _norm_iso_utc(seg.get("startTime"))
+            en_iso, dt_e = _norm_iso_utc(seg.get("endTime"))
+            dur_min = round(max(0.0, (dt_e - dt_s).total_seconds() / 60.0), 1) if (dt_s and dt_e) else 0.0
+
+            # Visit
+            vis = seg.get("visit")
+            if isinstance(vis, dict):
+                tc = vis.get("topCandidate") or {}
+                coord = _parse_timeline_latlng(tc.get("placeLocation") or tc.get("latLng") or vis.get("location"))
+                if coord is not None:
+                    visits.append(
+                        {
+                            "lat": coord[0],
+                            "lon": coord[1],
+                            "startUtc": st_iso,
+                            "endUtc": en_iso,
+                            "name": str(tc.get("placeName") or tc.get("semanticType") or "").strip(),
+                            "placeId": str(tc.get("placeId") or "").strip(),
+                        }
+                    )
+
+            # Movement path (`timelinePath` and/or `activity`)
+            pts: list[list[float]] = []
+            tpath = seg.get("timelinePath")
+            if isinstance(tpath, list):
+                for item in tpath:
+                    if not isinstance(item, dict):
+                        continue
+                    c = _parse_timeline_latlng(item.get("point") or item.get("latLng"))
+                    if c is not None:
+                        pts.append([round(c[0], 5), round(c[1], 5)])
+            act = seg.get("activity")
+            act_type = ""
+            dist_m_hint = 0.0
+            if isinstance(act, dict):
+                tc = act.get("topCandidate") or {}
+                act_type = str(tc.get("type") or "")
+                try:
+                    dist_m_hint = float(act.get("distanceMeters") or 0.0)
+                except (TypeError, ValueError):
+                    dist_m_hint = 0.0
+                if len(pts) < 2:
+                    c_s = _parse_timeline_latlng(act.get("start"))
+                    c_e = _parse_timeline_latlng(act.get("end"))
+                    if c_s and c_e:
+                        pts = [[round(c_s[0], 5), round(c_s[1], 5)], [round(c_e[0], 5), round(c_e[1], 5)]]
+
+            if len(pts) >= 2:
+                dist_m = sum(haversine_m(pts[i - 1][0], pts[i - 1][1], pts[i][0], pts[i][1]) for i in range(1, len(pts)))
+                eff_dist_m = max(dist_m, dist_m_hint)
+                if eff_dist_m >= 150.0:
+                    sport, cat = _map_google_activity(act_type)
+                    tracks.append(
+                        {
+                            "source_file": source_name,
+                            "start_utc": st_iso,
+                            "end_utc": en_iso,
+                            "duration_min": dur_min,
+                            "distance_km": round(eff_dist_m / 1000.0, 3),
+                            "sport": sport,
+                            "category": cat,
+                            "pts": pts,
+                        }
+                    )
+
+    # 2. Legacy Semantic Location History (`timelineObjects`)
+    tobjs = obj.get("timelineObjects")
+    if isinstance(tobjs, list):
+        for item in tobjs:
+            if not isinstance(item, dict):
+                continue
+            pv = item.get("placeVisit")
+            if isinstance(pv, dict):
+                loc = pv.get("location") or {}
+                coord = _parse_timeline_latlng(loc)
+                dur = pv.get("duration") or {}
+                st_iso, _ = _norm_iso_utc(dur.get("startTimestamp") or dur.get("startTimestampMs"))
+                en_iso, _ = _norm_iso_utc(dur.get("endTimestamp") or dur.get("endTimestampMs"))
+                if coord is not None:
+                    visits.append(
+                        {
+                            "lat": coord[0],
+                            "lon": coord[1],
+                            "startUtc": st_iso,
+                            "endUtc": en_iso,
+                            "name": str(loc.get("name") or loc.get("address") or "").strip(),
+                            "placeId": str(loc.get("placeId") or "").strip(),
+                        }
+                    )
+            aseg = item.get("activitySegment")
+            if isinstance(aseg, dict):
+                dur = aseg.get("duration") or {}
+                st_iso, dt_s = _norm_iso_utc(dur.get("startTimestamp") or dur.get("startTimestampMs"))
+                en_iso, dt_e = _norm_iso_utc(dur.get("endTimestamp") or dur.get("endTimestampMs"))
+                dur_min = round(max(0.0, (dt_e - dt_s).total_seconds() / 60.0), 1) if (dt_s and dt_e) else 0.0
+                pts = []
+                c_s = _parse_timeline_latlng(aseg.get("startLocation"))
+                if c_s:
+                    pts.append([round(c_s[0], 5), round(c_s[1], 5)])
+                for w in (aseg.get("waypointPath") or {}).get("waypoints") or []:
+                    cw = _parse_timeline_latlng(w)
+                    if cw:
+                        pts.append([round(cw[0], 5), round(cw[1], 5)])
+                for rp in (aseg.get("simplifiedRawPath") or {}).get("points") or []:
+                    cr = _parse_timeline_latlng(rp)
+                    if cr:
+                        pts.append([round(cr[0], 5), round(cr[1], 5)])
+                c_e = _parse_timeline_latlng(aseg.get("endLocation"))
+                if c_e:
+                    pts.append([round(c_e[0], 5), round(c_e[1], 5)])
+                if len(pts) >= 2:
+                    dist_m = sum(haversine_m(pts[i - 1][0], pts[i - 1][1], pts[i][0], pts[i][1]) for i in range(1, len(pts)))
+                    try:
+                        dist_m = max(dist_m, float(aseg.get("distance") or 0.0))
+                    except (TypeError, ValueError):
+                        pass
+                    if dist_m >= 150.0:
+                        sport, cat = _map_google_activity(str(aseg.get("activityType") or ""))
+                        tracks.append(
+                            {
+                                "source_file": source_name,
+                                "start_utc": st_iso,
+                                "end_utc": en_iso,
+                                "duration_min": dur_min,
+                                "distance_km": round(dist_m / 1000.0, 3),
+                                "sport": sport,
+                                "category": cat,
+                                "pts": pts,
+                            }
+                        )
+
+    # 3. Legacy `Records.json` (`locations[]`) -> split into tracks by >45m gap
+    locs = obj.get("locations")
+    if isinstance(locs, list) and locs:
+        parsed_locs: list[tuple[datetime, str, float, float]] = []
+        for loc in locs:
+            if not isinstance(loc, dict):
+                continue
+            coord = _parse_timeline_latlng(loc)
+            if coord is None:
+                continue
+            iso, dt = _norm_iso_utc(loc.get("timestamp") or loc.get("timestampMs"))
+            if dt is not None:
+                parsed_locs.append((dt, iso, coord[0], coord[1]))
+        parsed_locs.sort(key=lambda x: x[0])
+        cur: list[tuple[datetime, str, float, float]] = []
+        for pt in parsed_locs:
+            if not cur or (pt[0] - cur[-1][0]).total_seconds() <= 2700.0:
+                cur.append(pt)
+            else:
+                if len(cur) >= 3:
+                    pts = [[round(x[2], 5), round(x[3], 5)] for x in cur]
+                    dist_m = sum(haversine_m(pts[i - 1][0], pts[i - 1][1], pts[i][0], pts[i][1]) for i in range(1, len(pts)))
+                    if dist_m >= 300.0:
+                        tracks.append(
+                            {
+                                "source_file": source_name,
+                                "start_utc": cur[0][1],
+                                "end_utc": cur[-1][1],
+                                "duration_min": round((cur[-1][0] - cur[0][0]).total_seconds() / 60.0, 1),
+                                "distance_km": round(dist_m / 1000.0, 3),
+                                "sport": "google_timeline",
+                                "category": "travel_drive",
+                                "pts": pts,
+                            }
+                        )
+                cur = [pt]
+        if len(cur) >= 3:
+            pts = [[round(x[2], 5), round(x[3], 5)] for x in cur]
+            dist_m = sum(haversine_m(pts[i - 1][0], pts[i - 1][1], pts[i][0], pts[i][1]) for i in range(1, len(pts)))
+            if dist_m >= 300.0:
+                tracks.append(
+                    {
+                        "source_file": source_name,
+                        "start_utc": cur[0][1],
+                        "end_utc": cur[-1][1],
+                        "duration_min": round((cur[-1][0] - cur[0][0]).total_seconds() / 60.0, 1),
+                        "distance_km": round(dist_m / 1000.0, 3),
+                        "sport": "google_timeline",
+                        "category": "travel_drive",
+                        "pts": pts,
+                    }
+                )
+
+    return (tracks, visits)
+
+
+def import_google_timeline_bytes(
+    vault_dir: Path,
+    filename: str,
+    raw_bytes: bytes,
+    *,
+    cross_match_radius_m: float = 3500.0,
+) -> dict[str, Any]:
+    """Import Google Maps `Timeline.json` (or legacy Takeout `Records.json` / `.zip`) into `tracks.db`.
+
+    Deduplicates tracks by deterministic SHA-256, merges visits into `stay_point_clusters` (within 150m),
+    and refreshes spatial cross-matching against all calibrated mine sites.
+    """
+    all_tracks: list[dict[str, Any]] = []
+    all_visits: list[dict[str, Any]] = []
+    low = (filename or "").lower()
+    files_scanned = 0
+
+    if low.endswith(".zip"):
+        with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+            for inf in zf.infolist():
+                if inf.is_dir() or not inf.filename.lower().endswith(".json"):
+                    continue
+                try:
+                    obj = json.loads(zf.read(inf).decode("utf-8-sig"))
+                except Exception:
+                    continue
+                files_scanned += 1
+                tr, vi = _extract_google_timeline_records(obj, Path(inf.filename).name)
+                all_tracks.extend(tr)
+                all_visits.extend(vi)
+    elif low.endswith(".json"):
+        obj = json.loads(raw_bytes.decode("utf-8-sig"))
+        files_scanned = 1
+        tr, vi = _extract_google_timeline_records(obj, filename)
+        all_tracks.extend(tr)
+        all_visits.extend(vi)
+    else:
+        return {"ok": False, "error": "unsupported_format", "supported": [".json", ".zip"]}
+
+    if not all_tracks and not all_visits:
+        return {
+            "ok": False,
+            "error": "no_timeline_segments_found",
+            "hint": "请确认上传的是手机导出的 Timeline.json（含 semanticSegments）或旧版 Takeout Records.json / Semantic Location History。",
+        }
+
+    db_path = ensure_vault_schema(vault_dir)
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    inserted_tracks = 0
+    skipped_tracks = 0
+    total_km_added = 0.0
+    updated_clusters = 0
+    created_clusters = 0
+    try:
+        for t in all_tracks:
+            pts = t["pts"]
+            s_lat, s_lon = float(pts[0][0]), float(pts[0][1])
+            e_lat, e_lon = float(pts[-1][0]), float(pts[-1][1])
+            st_u, en_u = t["start_utc"], t["end_utc"]
+            sig = f"gtl:{st_u}:{en_u}:{s_lat:.5f}:{s_lon:.5f}:{e_lat:.5f}:{e_lon:.5f}"
+            sha = hashlib.sha256(sig.encode("utf-8")).hexdigest()
+            tid = f"gtl_{sha[:12]}"
+            yr = int(st_u[:4]) if len(st_u) >= 4 and st_u[:4].isdigit() else None
+            reg = guess_region(s_lat, s_lon)
+            gcj = 1 if is_china_mainland(s_lat, s_lon) else 0
+            lats = [p[0] for p in pts]
+            lons = [p[1] for p in pts]
+            simp = _downsample_poly(pts, max_pts=220)
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO tracks (
+                    track_id, sha256, source, orig_filename, start_utc, end_utc, year,
+                    sport, category, duration_min, distance_km, ascent_m, avg_hr, max_hr,
+                    point_count, start_lat, start_lon, end_lat, end_lon,
+                    min_lat, max_lat, min_lon, max_lon, region, needs_gcj02,
+                    gpx_rel_path, simplified_polyline_json, place_calibration_json
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    tid,
+                    sha,
+                    "google_timeline",
+                    t["source_file"],
+                    st_u,
+                    en_u,
+                    yr,
+                    t["sport"],
+                    t["category"],
+                    t["duration_min"],
+                    t["distance_km"],
+                    0,
+                    None,
+                    None,
+                    len(pts),
+                    round(s_lat, 6),
+                    round(s_lon, 6),
+                    round(e_lat, 6),
+                    round(e_lon, 6),
+                    round(min(lats), 6),
+                    round(max(lats), 6),
+                    round(min(lons), 6),
+                    round(max(lons), 6),
+                    reg,
+                    gcj,
+                    "",
+                    json.dumps(simp),
+                    None,
+                ),
+            )
+            if cur.rowcount > 0:
+                inserted_tracks += 1
+                total_km_added += float(t["distance_km"])
+            else:
+                skipped_tracks += 1
+
+        # Merge visits into stay_point_clusters (150m radius)
+        if all_visits:
+            existing = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT cluster_id, center_lat, center_lon, visit_count, first_seen_utc, last_seen_utc, gemini_place_name FROM stay_point_clusters"
+                )
+            ]
+            unmatched: list[dict[str, Any]] = []
+            for v in all_visits:
+                vlat, vlon = float(v["lat"]), float(v["lon"])
+                best_c = None
+                best_d = 151.0
+                for c in existing:
+                    d = haversine_m(vlat, vlon, float(c["center_lat"]), float(c["center_lon"]))
+                    if d <= 150.0 and d < best_d:
+                        best_d = d
+                        best_c = c
+                if best_c is not None:
+                    best_c["visit_count"] = int(best_c["visit_count"]) + 1
+                    st_u = v["startUtc"] or ""
+                    if st_u and (not best_c["first_seen_utc"] or st_u < best_c["first_seen_utc"]):
+                        best_c["first_seen_utc"] = st_u
+                    if st_u and (not best_c["last_seen_utc"] or st_u > best_c["last_seen_utc"]):
+                        best_c["last_seen_utc"] = st_u
+                    if not best_c["gemini_place_name"] and v["name"] and v["name"].upper() not in ("UNKNOWN", "INFERRED_HOME", "INFERRED_WORK"):
+                        best_c["gemini_place_name"] = v["name"][:80]
+                    best_c["_dirty"] = True
+                else:
+                    unmatched.append(v)
+
+            for c in existing:
+                if c.get("_dirty"):
+                    conn.execute(
+                        """
+                        UPDATE stay_point_clusters
+                        SET visit_count = ?, first_seen_utc = ?, last_seen_utc = ?,
+                            gemini_place_name = COALESCE(NULLIF(gemini_place_name, ''), ?)
+                        WHERE cluster_id = ?
+                        """,
+                        (c["visit_count"], c["first_seen_utc"], c["last_seen_utc"], c["gemini_place_name"] or None, c["cluster_id"]),
+                    )
+                    updated_clusters += 1
+
+            # Group unmatched visits within 150m
+            new_groups: list[dict[str, Any]] = []
+            for v in unmatched:
+                placed = False
+                for g in new_groups:
+                    if haversine_m(v["lat"], v["lon"], g["lat"], g["lon"]) <= 150.0:
+                        g["count"] += 1
+                        if v["startUtc"] and (not g["first"] or v["startUtc"] < g["first"]):
+                            g["first"] = v["startUtc"]
+                        if v["startUtc"] and (not g["last"] or v["startUtc"] > g["last"]):
+                            g["last"] = v["startUtc"]
+                        if not g["name"] and v["name"] and v["name"].upper() != "UNKNOWN":
+                            g["name"] = v["name"][:80]
+                        placed = True
+                        break
+                if not placed:
+                    nm = v["name"][:80] if v["name"] and v["name"].upper() != "UNKNOWN" else ""
+                    new_groups.append(
+                        {"lat": v["lat"], "lon": v["lon"], "count": 1, "first": v["startUtc"], "last": v["startUtc"], "name": nm}
+                    )
+            for g in new_groups:
+                if g["count"] >= 2 or g["name"]:
+                    reg = guess_region(g["lat"], g["lon"])
+                    gcj = 1 if is_china_mainland(g["lat"], g["lon"]) else 0
+                    conn.execute(
+                        """
+                        INSERT INTO stay_point_clusters (
+                            center_lat, center_lon, region, needs_gcj02, visit_count,
+                            first_seen_utc, last_seen_utc, sample_track_ids_json,
+                            gemini_place_name, calibration_provider
+                        ) VALUES (?,?,?,?,?,?,?,?,?,?)
+                        """,
+                        (
+                            round(g["lat"], 6),
+                            round(g["lon"], 6),
+                            reg,
+                            gcj,
+                            g["count"],
+                            g["first"],
+                            g["last"],
+                            "[]",
+                            g["name"] or None,
+                            "google_timeline" if g["name"] else None,
+                        ),
+                    )
+                    created_clusters += 1
+
+        conn.commit()
+    finally:
+        conn.close()
+
+    cm = cross_match_mine_sites(vault_dir, radius_m=cross_match_radius_m) if inserted_tracks > 0 else None
+    return {
+        "ok": True,
+        "filename": filename,
+        "filesScanned": files_scanned,
+        "tracksParsed": len(all_tracks),
+        "tracksInserted": inserted_tracks,
+        "tracksDuplicateSkipped": skipped_tracks,
+        "addedKm": round(total_km_added, 1),
+        "visitsParsed": len(all_visits),
+        "clustersUpdated": updated_clusters,
+        "clustersCreated": created_clusters,
+        "crossMatch": cm,
+    }
