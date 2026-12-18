@@ -108,16 +108,22 @@ def make_console_handler(config: Config, store: HealthRawStore):
             logger.info("web-console %s " + fmt, self.address_string(), *args)
 
         def _check_mobile_auth(self) -> bool:
-            """Allow trusted loopback (e.g. local reverse gateway) or valid Bearer/X-Presence-Token."""
+            """Allow trusted loopback (local reverse gateway :8780) or valid API/Presence/Bearer token.
+
+            Fail-closed for non-loopback clients whenever `MIBAND_MOBILE_TOKEN`, `MIBAND_PRESENCE_TOKEN`,
+            or `MIBAND_INGEST_TOKEN` is configured.
+            """
             if self._is_loopback_client():
                 return True
             expected = (
                 os.environ.get("MIBAND_MOBILE_TOKEN")
                 or os.environ.get("MIBAND_PRESENCE_TOKEN")
+                or config.ingest_token
+                or os.environ.get("MIBAND_INGEST_TOKEN")
                 or ""
             ).strip()
             if not expected:
-                return True
+                return False
             got = (
                 self.headers.get("X-Presence-Token")
                 or self.headers.get("X-API-Token")
@@ -349,11 +355,22 @@ def make_console_handler(config: Config, store: HealthRawStore):
                 body = json.loads(raw.decode("utf-8"))
 
                 if path == "/api/pc-presence":
-                    expected_tok = os.environ.get("MIBAND_PRESENCE_TOKEN", "").strip()
-                    got_tok = (self.headers.get("X-Presence-Token") or self.headers.get("X-API-Token") or "").strip()
-                    if expected_tok and not hmac.compare_digest(got_tok, expected_tok):
-                        self._send_json(401, {"ok": False, "error": "unauthorized"})
-                        return
+                    if not self._is_loopback_client():
+                        expected_tok = (
+                            os.environ.get("MIBAND_PRESENCE_TOKEN")
+                            or os.environ.get("MIBAND_MOBILE_TOKEN")
+                            or config.ingest_token
+                            or os.environ.get("MIBAND_INGEST_TOKEN")
+                            or ""
+                        ).strip()
+                        got_tok = (
+                            self.headers.get("X-Presence-Token")
+                            or self.headers.get("X-API-Token")
+                            or self._bearer_token()
+                        ).strip()
+                        if not expected_tok or not got_tok or not hmac.compare_digest(got_tok, expected_tok):
+                            self._send_json(401, {"ok": False, "error": "unauthorized"})
+                            return
                     saved_pc = save_pc_presence(config.data_dir, body)
                     self._send_json(200, {"ok": True, "pcPresence": saved_pc})
                     return

@@ -101,9 +101,27 @@ def build_heartbeat(host_name: str) -> dict:
     }
 
 
-def post_heartbeat(nas_url: str, payload: dict, token: str = "", timeout: float = 4.0) -> tuple[bool, str]:
+def _read_secret_file(path: str) -> str:
+    if not path:
+        return ""
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
+
+
+def post_heartbeat(
+    nas_url: str,
+    payload: dict,
+    token: str = "",
+    bearer_token: str = "",
+    timeout: float = 4.0,
+) -> tuple[bool, str]:
     url = nas_url.rstrip("/") + "/api/pc-presence"
     headers = {"Content-Type": "application/json"}
+    if bearer_token:
+        headers["Authorization"] = f"Bearer {bearer_token}"
     if token:
         headers["X-Presence-Token"] = token
     req = urllib.request.Request(
@@ -121,8 +139,10 @@ def post_heartbeat(nas_url: str, payload: dict, token: str = "", timeout: float 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Mi Band 11 Desk Coach Windows PC Presence Heartbeat")
-    ap.add_argument("--nas-url", default=os.environ.get("MIBAND_NAS_URL", ""), help="NAS web URL (e.g. http://192.168.x.x:8788)")
+    ap.add_argument("--nas-url", default=os.environ.get("MIBAND_NAS_URL", ""), help="NAS gateway URL (e.g. http://192.168.x.x:8780/_miband)")
     ap.add_argument("--token", default=os.environ.get("MIBAND_PRESENCE_TOKEN", ""), help="Optional X-Presence-Token")
+    ap.add_argument("--bearer-token", default=os.environ.get("MIBAND_BEARER_TOKEN", ""), help="Unified gateway Authorization Bearer token")
+    ap.add_argument("--bearer-token-file", default=os.environ.get("MIBAND_BEARER_TOKEN_FILE", ""), help="Path to local file containing unified gateway Owner Token")
     ap.add_argument("--host", default=os.environ.get("MIBAND_PC_HOST", socket.gethostname()), help="PC label")
     ap.add_argument("--interval", type=int, default=60, help="Heartbeat interval seconds (default 60)")
     ap.add_argument("--once", action="store_true", help="Send one heartbeat and exit")
@@ -132,9 +152,10 @@ def main(argv: list[str] | None = None) -> int:
         print("MIBAND_NAS_URL or --nas-url is required", file=sys.stderr)
         return 2
 
+    bearer = (args.bearer_token or _read_secret_file(args.bearer_token_file)).strip()
     while True:
         hb = build_heartbeat(args.host)
-        ok, detail = post_heartbeat(args.nas_url, hb, token=args.token)
+        ok, detail = post_heartbeat(args.nas_url, hb, token=args.token, bearer_token=bearer)
         if args.once:
             print(json.dumps({"ok": ok, "sent": hb, "resp": detail}, ensure_ascii=False))
             return 0 if ok else 1
