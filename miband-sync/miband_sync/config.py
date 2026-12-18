@@ -22,6 +22,13 @@ def _env_int(name: str, default: int) -> int:
     return int(raw.strip())
 
 
+def _env_float(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return float(raw.strip())
+
+
 @dataclass(frozen=True)
 class Config:
     # Storage & inbox paths
@@ -86,6 +93,10 @@ class Config:
     agent_max_daily_wrist_alerts: int = 4
     agent_auto_dispatch: bool = False
     user_hr_max: int = 190
+    circadian_cutoff_hhmm: str = "02:30"
+    circadian_late_wake_hour: int = 12
+    circadian_target_sleep_hours: float = 7.25
+    circadian_guard_enabled: bool = True
 
     @property
     def tzinfo(self) -> ZoneInfo:
@@ -177,4 +188,14 @@ class Config:
             agent_max_daily_wrist_alerts=_env_int("MIBAND_AGENT_MAX_DAILY_ALERTS", 4),
             agent_auto_dispatch=_env_bool("MIBAND_AGENT_AUTO_DISPATCH", False),
             user_hr_max=max(155, min(215, _env_int("MIBAND_USER_HR_MAX", 190))),
+            circadian_cutoff_hhmm=(
+                os.getenv("MIBAND_CIRCADIAN_CUTOFF_HHMM", "02:30").strip() or "02:30"
+            ),
+            circadian_late_wake_hour=max(
+                9, min(16, _env_int("MIBAND_CIRCADIAN_LATE_WAKE_HOUR", 12))
+            ),
+            circadian_target_sleep_hours=max(
+                5.5, min(9.5, _env_float("MIBAND_CIRCADIAN_TARGET_SLEEP_HOURS", 7.25))
+            ),
+            circadian_guard_enabled=_env_bool("MIBAND_CIRCADIAN_GUARD_ENABLED", True),
         )

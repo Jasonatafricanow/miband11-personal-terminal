@@ -50,7 +50,31 @@ _ANOMALY_QUERY_TERMS: dict[str, str] = {
     "acute_stress_sedentary": "高压力 久坐 呼吸 拉伸 喝水 放松",
     "spo2_dip": "血氧 偏低 呼吸 睡眠监测",
     "acute_load_mismatch": "运动负荷 足球 训练 减量 恢复 ACWR",
+    "late_night_focus_cutoff": "熬夜 专注 通宵 作息 熔断 晚睡",
+    "post_allnighter_noon_guard": "通宵 补觉 过午 起床 昼夜颠倒 午睡",
+    "circadian_sri_drift": "作息漂移 睡眠规律 SRI 生物钟 中点",
 }
+
+
+def _parse_hhmm_minutes(hhmm: str, default_min: int = 150) -> int:
+    """Parse HH:MM string into minutes since midnight [0..1439]."""
+    raw = str(hhmm or "").strip()
+    if ":" not in raw:
+        return default_min
+    try:
+        h_s, m_s = raw.split(":", 1)
+        h, m = int(h_s), int(m_s)
+        if 0 <= h <= 23 and 0 <= m <= 59:
+            return h * 60 + m
+    except ValueError:
+        pass
+    return default_min
+
+
+def _signed_bedtime_minutes(dt_local: datetime) -> int:
+    """Return bedtime minutes relative to midnight: 18:00..23:59 -> [-360..-1], 00:00..17:59 -> [0..1079]."""
+    m = dt_local.hour * 60 + dt_local.minute
+    return m - 1440 if dt_local.hour >= 18 else m
 
 
 def _atomic_write_json(path: Path, obj: dict[str, Any]) -> None:
@@ -231,6 +255,9 @@ def compute_sleep_regularity_index(
     main_midpoints: list[float] = []
     main_bedtimes: list[float] = []
     main_waketimes: list[float] = []
+    main_ep_records: list[dict[str, Any]] = []
+    cutoff_min = _parse_hhmm_minutes(getattr(config, "circadian_cutoff_hhmm", "02:30"), default_min=150)
+    late_wake_hour = int(getattr(config, "circadian_late_wake_hour", 12) or 12)
 
     for ep in episodes:
         st_ms = int(ep["start_ts_ms"])
@@ -260,6 +287,44 @@ def compute_sleep_regularity_index(
             main_bedtimes.append(float(st_loc.hour * 60 + st_loc.minute))
             main_waketimes.append(float(wk_loc.hour * 60 + wk_loc.minute))
             main_midpoints.append(float(mid_loc.hour * 60 + mid_loc.minute))
+            main_ep_records.append(
+                {
+                    "wakeDay": wk_loc.strftime("%Y-%m-%d"),
+                    "startMs": st_ms,
+                    "wakeMs": wk_ms,
+                    "durMin": dur_min,
+                    "bedSignedMin": _signed_bedtime_minutes(st_loc),
+                    "wakeHour": wk_loc.hour + wk_loc.minute / 60.0,
+                    "startHHMM": st_loc.strftime("%H:%M"),
+                    "wakeHHMM": wk_loc.strftime("%H:%M"),
+                }
+            )
+
+    # Deduplicate to longest main-sleep per wakeDay for longitudinal drift tail stats
+    by_wake_day: dict[str, dict[str, Any]] = {}
+    for rec in main_ep_records:
+        wd = rec["wakeDay"]
+        if wd not in by_wake_day or rec["durMin"] > by_wake_day[wd]["durMin"]:
+            by_wake_day[wd] = rec
+    ordered_mains = [by_wake_day[d] for d in sorted(by_wake_day)]
+
+    jumps_ge_2h = 0
+    for idx in range(1, len(ordered_mains)):
+        prev_d = datetime.strptime(ordered_mains[idx - 1]["wakeDay"], "%Y-%m-%d").date()
+        cur_d = datetime.strptime(ordered_mains[idx]["wakeDay"], "%Y-%m-%d").date()
+        if (cur_d - prev_d).days == 1:
+            if abs(ordered_mains[idx]["bedSignedMin"] - ordered_mains[idx - 1]["bedSignedMin"]) >= 120:
+                jumps_ge_2h += 1
+
+    late_ge_0300 = sum(1 for rec in ordered_mains if 180 <= rec["bedSignedMin"] < 720)
+    allnighters_ge_0400 = sum(1 for rec in ordered_mains if 240 <= rec["bedSignedMin"] < 720)
+    post_noon_wakes = sum(1 for rec in ordered_mains if late_wake_hour <= rec["wakeHour"] < 20.0)
+    consecutive_late = 0
+    for rec in reversed(ordered_mains):
+        if cutoff_min <= rec["bedSignedMin"] < 720:
+            consecutive_late += 1
+        else:
+            break
 
     # Exact Phillips (2017) contiguous 24h-pair comparison over observed span [obs_lo_min .. obs_hi_min],
     # avoiding artificial midnight/first-day/today-cutoff edge distortion.
@@ -292,6 +357,28 @@ def compute_sleep_regularity_index(
     avg_bed, _ = _circular_mean_sd_minutes(main_bedtimes)
     avg_wake, _ = _circular_mean_sd_minutes(main_waketimes)
 
+    drift_risk = "low"
+    if (
+        (statistically_valid and sri_score is not None and sri_score < 50.0)
+        or allnighters_ge_0400 >= 3
+        or (post_noon_wakes >= 2 and jumps_ge_2h >= 2)
+    ):
+        drift_risk = "severe"
+    elif (
+        (statistically_valid and sri_score is not None and sri_score < 60.0)
+        or allnighters_ge_0400 >= 2
+        or jumps_ge_2h >= 2
+        or (len(ordered_mains) >= 3 and mid_sd_min is not None and mid_sd_min >= 120.0)
+    ):
+        drift_risk = "high"
+    elif (
+        consecutive_late >= 2
+        or late_ge_0300 >= 2
+        or post_noon_wakes >= 1
+        or (mid_sd_min is not None and mid_sd_min >= 75.0)
+    ):
+        drift_risk = "moderate"
+
     return {
         "windowDays": win_n,
         "observedSleepDays": len(days_with_sleep),
@@ -305,6 +392,379 @@ def compute_sleep_regularity_index(
         "avgMidpoint": avg_mid,
         "avgWakeTime": avg_wake,
         "midpointSdMin": mid_sd_min,
+        "recentBedtimeJumpsGe2h": jumps_ge_2h,
+        "recentLateNightsGe0300": late_ge_0300,
+        "recentAllNightersGe0400": allnighters_ge_0400,
+        "recentPostNoonWakes": post_noon_wakes,
+        "consecutiveLateNights": consecutive_late,
+        "driftRiskLevel": drift_risk,
+    }
+
+
+def evaluate_circadian_guardrails(
+    store: HealthRawStore,
+    config: Config,
+    *,
+    as_of_date: str | None = None,
+    now_ts: float | None = None,
+    band_state: dict[str, Any] | None = None,
+    pc_presence: dict[str, Any] | None = None,
+    seated_min: int = 0,
+    sleep_regularity: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Evaluate personalized circadian guardrails grounded in 5-year longitudinal patterns:
+
+    1. Late-night focus circuit-breaker (default 02:30 cutoff, escalates at 03:30+ or >=2 consecutive late nights)
+    2. Post-all-nighter anti-post-noon lock-in & afternoon nap cap guard (prevents the 4.4x next-night rebound)
+    3. Rolling 14-day SRI & circadian drift monitoring (captures both sustained chaos and cold-start jumps)
+    """
+    tz = config.tzinfo
+    cur_ts = float(time.time() if now_ts is None else now_ts)
+    now_loc = datetime.fromtimestamp(cur_ts, tz=timezone.utc).astimezone(tz)
+    now_day = now_loc.strftime("%Y-%m-%d")
+    target_day = as_of_date or now_day
+    is_live_today = target_day == now_day
+
+    sri = (
+        sleep_regularity
+        if sleep_regularity is not None
+        else compute_sleep_regularity_index(store, config, as_of_date=target_day, window_days=14)
+    )
+    cutoff_min = _parse_hhmm_minutes(getattr(config, "circadian_cutoff_hhmm", "02:30"), default_min=150)
+    cutoff_hhmm = f"{cutoff_min // 60:02d}:{cutoff_min % 60:02d}"
+    late_wake_hour = int(getattr(config, "circadian_late_wake_hour", 12) or 12)
+    target_sleep_h = float(getattr(config, "circadian_target_sleep_hours", 7.25) or 7.25)
+
+    bstate = band_state or {}
+    b_st = str(bstate.get("state") or "UNKNOWN")
+    is_sleeping_or_off = b_st in ("SLEEP", "SUSPECTED_SLEEP", "OFF_WRIST") or bool(bstate.get("sleep_signal"))
+    is_explicitly_awake = b_st in ("AWAKE_SEDENTARY", "ACTIVE_LIGHT", "ACTIVE_MODERATE", "ACTIVE_VIGOROUS")
+    live_hr = int(bstate.get("hr") or 0)
+
+    pc_active = False
+    if isinstance(pc_presence, dict) and bool(pc_presence.get("online")):
+        idle_s = pc_presence.get("idleSec")
+        pc_active = (idle_s is None) or (float(idle_s) <= 600.0)
+
+    # Inspect recent sleep episodes first so late-night cutoff never fires if user already woke from sleep!
+    episodes = store.list_merged_sleep_episodes(device_id=config.device_id, limit_rows=30, merge_gap_min=15)
+    target_mains: list[dict[str, Any]] = []
+    afternoon_long_nap = False
+    for ep in episodes:
+        st_ms = int(ep["start_ts_ms"])
+        wk_ms = int(ep["wakeup_ts_ms"])
+        dur_min = int(ep.get("total_min") or ((wk_ms - st_ms) // 60_000))
+        st_loc = datetime.fromtimestamp(st_ms / 1000.0, tz=timezone.utc).astimezone(tz)
+        wk_loc = datetime.fromtimestamp(wk_ms / 1000.0, tz=timezone.utc).astimezone(tz)
+        wk_day = wk_loc.strftime("%Y-%m-%d")
+        if wk_day != target_day:
+            continue
+        if dur_min >= 120:
+            target_mains.append(
+                {
+                    "startLoc": st_loc,
+                    "wakeLoc": wk_loc,
+                    "durMin": dur_min,
+                    "bedSignedMin": _signed_bedtime_minutes(st_loc),
+                    "wakeHour": wk_loc.hour + wk_loc.minute / 60.0,
+                }
+            )
+        if 12 <= st_loc.hour <= 18 and dur_min >= 90:
+            afternoon_long_nap = True
+
+    already_slept_tonight = any(m["wakeLoc"] <= now_loc for m in target_mains)
+    active_signals: list[dict[str, Any]] = []
+
+    # 1. Late-night focus circuit-breaker (live clock in [cutoff_min .. 05:30], strictly awake, hasn't slept yet)
+    now_min = now_loc.hour * 60 + now_loc.minute
+    if is_live_today and (cutoff_min <= now_min <= 330) and not is_sleeping_or_off and not already_slept_tonight:
+        has_focus_evidence = pc_active or (is_explicitly_awake and (live_hr >= 68 or int(seated_min) >= 20))
+        if has_focus_evidence:
+            consec_late = int(sri.get("consecutiveLateNights") or 0)
+            elapsed_past = now_min - cutoff_min
+            is_emergency = elapsed_past >= 60  # e.g. >= 03:30
+            sev = "high" if (is_emergency or consec_late >= 2) else "medium"
+            tier = "emergency_stop_loss" if is_emergency else ("consecutive_late_high" if consec_late >= 2 else "cutoff_warn")
+            src_hint = "电脑持续活跃" if pc_active else f"手环清醒(心率{live_hr or '--'})"
+            consec_note = f"且已连续 {consec_late} 晚晚睡" if consec_late >= 2 else ""
+            if is_emergency:
+                ev = (
+                    f"已过 {now_loc.strftime('%H:%M')}（超 {cutoff_hhmm} 熔断线 {elapsed_past} 分钟，{src_hint}），"
+                    f"进入通宵高危区；请立刻入睡并把闹钟掐在 11:00 前，绝不过午起"
+                )
+            else:
+                ev = (
+                    f"当前 {now_loc.strftime('%H:%M')} 已越过 {cutoff_hhmm} 专注熔断线（{src_hint}{consec_note}），"
+                    f"建议立即收工入睡避免滑向通宵"
+                )
+            active_signals.append(
+                {
+                    "code": "late_night_focus_cutoff",
+                    "severity": sev,
+                    "tier": tier,
+                    "metric": "localClockMin",
+                    "observed": now_loc.strftime("%H:%M"),
+                    "baseline": cutoff_hhmm,
+                    "deltaPct": round(100.0 * elapsed_past / max(1.0, float(cutoff_min)), 1),
+                    "evidence": ev,
+                }
+            )
+
+    # 2. Post-all-nighter anti-post-noon lock-in & short-main afternoon nap cap guard
+    if target_mains:
+        # Primary morning/main sleep = earliest >=120m bout ending on target_day (or longest if multiple)
+        earliest_main = min(target_mains, key=lambda x: x["wakeLoc"])
+        latest_main = max(target_mains, key=lambda x: x["wakeLoc"])
+        bed_s = earliest_main["bedSignedMin"]
+        wk_h = latest_main["wakeHour"]
+        dur_h = round(earliest_main["durMin"] / 60.0, 2)
+        daytime_awake_ok = (not is_live_today) or ((8 * 60 <= now_min <= 22 * 60) and not is_sleeping_or_off)
+
+        if daytime_awake_ok:
+            if late_wake_hour <= wk_h < 20.0 and latest_main["bedSignedMin"] >= 180:
+                active_signals.append(
+                    {
+                        "code": "post_allnighter_noon_guard",
+                        "severity": "high",
+                        "tier": "post_noon_wake",
+                        "metric": "wakeHour",
+                        "observed": latest_main["wakeLoc"].strftime("%H:%M"),
+                        "baseline": f"<{late_wake_hour:02d}:00",
+                        "deltaPct": round(100.0 * (wk_h - late_wake_hour) / max(1.0, float(late_wake_hour)), 1),
+                        "evidence": (
+                            f"{target_day} 醒于 {latest_main['wakeLoc'].strftime('%H:%M')}（过午 {late_wake_hour:02d}:00 锁死红线；"
+                            f"历史显示过午起次晚再熬到 04:00 概率飙升至 ~35%），下午严禁补觉，今晚 00:30-01:30 准时入睡"
+                        ),
+                    }
+                )
+            elif 240 <= bed_s < 720 and dur_h < 6.0:
+                active_signals.append(
+                    {
+                        "code": "post_allnighter_noon_guard",
+                        "severity": "high",
+                        "tier": "allnighter_short_sleep",
+                        "metric": "bedtime+sleepHours",
+                        "observed": f"{earliest_main['startLoc'].strftime('%H:%M')}/{dur_h:.1f}h",
+                        "baseline": f"<02:30/{target_sleep_h:.1f}h",
+                        "deltaPct": round(100.0 * (dur_h - target_sleep_h) / target_sleep_h, 1),
+                        "evidence": (
+                            f"{target_day} 极晚入睡（{earliest_main['startLoc'].strftime('%H:%M')}）且仅睡 {dur_h:.1f}h，"
+                            f"今日下午最多小憩 20-30 分钟、切忌长补觉，把睡压留给今晚 00:30-01:30 一次性补满"
+                        ),
+                    }
+                )
+            elif is_live_today and dur_h < 5.5 and (12 * 60 + 30 <= now_min <= 16 * 60 + 30) and not afternoon_long_nap:
+                active_signals.append(
+                    {
+                        "code": "post_allnighter_noon_guard",
+                        "severity": "medium",
+                        "tier": "short_main_afternoon_nap_guard",
+                        "metric": "mainSleepHours",
+                        "observed": dur_h,
+                        "baseline": target_sleep_h,
+                        "deltaPct": round(100.0 * (dur_h - target_sleep_h) / target_sleep_h, 1),
+                        "evidence": (
+                            f"{target_day} 主睡眠仅 {dur_h:.1f}h（目标 {target_sleep_h:.1f}h），"
+                            f"午后易昏睡：小憩请掐 25 分钟闹钟，避免睡满 2-3h 清空今晚睡压导致凌晨早醒"
+                        ),
+                    }
+                )
+
+    # 3. Rolling 14-day SRI & circadian drift signal
+    sri_val = sri.get("sriScore")
+    sri_valid = bool(sri.get("statisticallyValid"))
+    jumps2h = int(sri.get("recentBedtimeJumpsGe2h") or 0)
+    allnighters = int(sri.get("recentAllNightersGe0400") or 0)
+    post_noon = int(sri.get("recentPostNoonWakes") or 0)
+    mid_sd = sri.get("midpointSdMin")
+    obs_days = int(sri.get("observedSleepDays") or 0)
+
+    if sri_valid and sri_val is not None and float(sri_val) < 60.0:
+        sev = "high" if float(sri_val) < 50.0 else "medium"
+        active_signals.append(
+            {
+                "code": "circadian_sri_drift",
+                "severity": sev,
+                "tier": "sri_low_14d",
+                "metric": "sriScore14d",
+                "observed": float(sri_val),
+                "baseline": 76.5,
+                "deltaPct": round(100.0 * (float(sri_val) - 76.5) / 76.5, 1),
+                "evidence": (
+                    f"近14天睡眠规律指数 SRI={sri_val:.1f}/100（警戒线 <60，5年个人均值 76.5；"
+                    f"入睡跳变>=2h共{jumps2h}次、>=04:00共{allnighters}晚、过午起{post_noon}次）"
+                ),
+            }
+        )
+    elif (jumps2h >= 2) or (allnighters >= 2) or (obs_days >= 3 and mid_sd is not None and float(mid_sd) >= 120.0):
+        sev = "high" if (allnighters >= 3 or (jumps2h >= 3 and post_noon >= 1)) else "medium"
+        sri_note = f"初步SRI={sri_val:.1f}" if sri_val is not None else "SRI累积中"
+        sd_note = f"睡眠中点波动SD={mid_sd:.0f}m" if mid_sd is not None else ""
+        active_signals.append(
+            {
+                "code": "circadian_sri_drift",
+                "severity": sev,
+                "tier": "early_drift_warning",
+                "metric": "midpointSdMin",
+                "observed": float(mid_sd) if mid_sd is not None else float(jumps2h),
+                "baseline": 60.0,
+                "deltaPct": round(100.0 * ((float(mid_sd) - 60.0) / 60.0), 1) if mid_sd is not None else 100.0,
+                "evidence": (
+                    f"作息漂移预警（{sri_note}，{sd_note}，近14天入睡跳变>=2h共{jumps2h}次、"
+                    f">=04:00共{allnighters}晚、过午起{post_noon}次）"
+                ),
+            }
+        )
+
+    risk_status = "normal"
+    if any(s["severity"] == "high" for s in active_signals):
+        risk_status = "high_risk"
+    elif active_signals:
+        risk_status = "warning"
+
+    return {
+        "date": target_day,
+        "status": risk_status,
+        "cutoffHHMM": cutoff_hhmm,
+        "lateWakeHour": late_wake_hour,
+        "targetSleepHours": target_sleep_h,
+        "sriScore": sri_val,
+        "sriStatisticallyValid": sri_valid,
+        "driftRiskLevel": sri.get("driftRiskLevel", "low"),
+        "recentBedtimeJumpsGe2h": jumps2h,
+        "recentAllNightersGe0400": allnighters,
+        "recentPostNoonWakes": post_noon,
+        "consecutiveLateNights": int(sri.get("consecutiveLateNights") or 0),
+        "activeSignals": active_signals,
+        "summary": active_signals[0]["evidence"] if active_signals else f"作息护栏平稳（熔断线 {cutoff_hhmm}，过午红线 {late_wake_hour:02d}:00）",
+    }
+
+
+def evaluate_live_circadian_wrist_alert(
+    store: HealthRawStore,
+    config: Config,
+    *,
+    band_state: dict[str, Any],
+    pc_presence: dict[str, Any] | None,
+    away_from_home: bool,
+    state_coord: Any,
+    seated_min: int = 0,
+    now_ts: float | None = None,
+) -> dict[str, Any] | None:
+    """Fast heartbeat-safe circadian wrist alert dispatcher (02:30 cutoff + anti-post-noon guard).
+
+    Persists dedup markers in `state_coord` meta section `circadianGuard` so restarts never double-fire
+    and each night/day stays strictly rate-limited (max 2 late-night / 1 daytime alert).
+    """
+    if not getattr(config, "circadian_guard_enabled", True):
+        return None
+    cur_ts = float(time.time() if now_ts is None else now_ts)
+    tz = config.tzinfo
+    now_loc = datetime.fromtimestamp(cur_ts, tz=timezone.utc).astimezone(tz)
+    local_day = now_loc.strftime("%Y-%m-%d")
+
+    b_st = str((band_state or {}).get("state") or "UNKNOWN")
+    if b_st in ("SLEEP", "SUSPECTED_SLEEP", "OFF_WRIST") or bool((band_state or {}).get("sleep_signal")):
+        return None
+    if isinstance(pc_presence, dict) and bool(pc_presence.get("inMeeting")):
+        return None
+
+    circ = evaluate_circadian_guardrails(
+        store,
+        config,
+        as_of_date=local_day,
+        now_ts=cur_ts,
+        band_state=band_state,
+        pc_presence=pc_presence,
+        seated_min=seated_min,
+    )
+    # Only wrist-interrupt on actionable acute rules (not background SRI drift summaries)
+    acute = [s for s in circ.get("activeSignals", []) if s["code"] in ("late_night_focus_cutoff", "post_allnighter_noon_guard")]
+    if not acute:
+        return None
+
+    sig = acute[0]
+    code = str(sig["code"])
+    tier = str(sig.get("tier") or "default")
+    # Daytime nap/noon alerts respect away_from_home (don't buzz while driving/outside);
+    # late-night cutoff still fires if user is actively at PC or awake indoors past 02:30.
+    if code == "post_allnighter_noon_guard" and away_from_home:
+        return None
+
+    meta = dict(state_coord.get_meta_section("circadianGuard") or {})
+    sent_keys = dict(meta.get("sentKeys") or {})
+    # Prune stale keys older than 3 days
+    cutoff_prune = cur_ts - 3 * 86400.0
+    sent_keys = {k: v for k, v in sent_keys.items() if float(v or 0.0) >= cutoff_prune}
+
+    dedup_key = f"{local_day}:{code}:{tier}"
+    if dedup_key in sent_keys:
+        return None
+
+    # Enforce >= 55 min spacing between late_night_focus_cutoff stage 1 & stage 2
+    if code == "late_night_focus_cutoff":
+        last_ln = float(meta.get("lastLateNightTs") or 0.0)
+        if last_ln > 0 and (cur_ts - last_ln) < 55 * 60.0:
+            return None
+        meta["lastLateNightTs"] = round(cur_ts, 1)
+
+    # Daytime anti-post-noon / nap guard fires at most ONCE per day across all tiers
+    if code == "post_allnighter_noon_guard":
+        if str(meta.get("lastNoonGuardDay") or "") == local_day:
+            return None
+        meta["lastNoonGuardDay"] = local_day
+
+    if code == "late_night_focus_cutoff":
+        if tier == "emergency_stop_loss":
+            title = "防通宵紧急止损"
+            body = "已过03:30！立刻停手睡觉，闹钟掐11:00前，绝不过午起。"
+        else:
+            title = f"{circ['cutoffHHMM']} 专注熔断"
+            body = "已过晚睡滑坡线，停手洗漱入睡，避免滑向通宵锁死。"
+    else:
+        if tier == "post_noon_wake":
+            title = "过午起床·防锁死"
+            body = "今天醒过12:00，下午严禁补觉，今晚01:00准时入睡拉回。"
+        elif tier == "allnighter_short_sleep":
+            title = "通宵次日止损"
+            body = "昨晚熬夜短睡，下午最多小憩25分钟，睡压留给今晚。"
+        else:
+            title = "午后控睡提醒"
+            body = "昨晚主睡偏短，午睡请掐25分钟闹钟，防今晚早醒反弹。"
+
+    sent_keys[dedup_key] = round(cur_ts, 1)
+    meta["sentKeys"] = sent_keys
+    state_coord.set_meta_section("circadianGuard", meta)
+
+    trace_id = hashlib.sha256(f"{dedup_key}:{int(cur_ts)}".encode("utf-8")).hexdigest()[:12]
+    _append_intervention_ledger(
+        config.data_dir,
+        {
+            "traceId": trace_id,
+            "ts": round(cur_ts, 1),
+            "timestamp": now_loc.replace(microsecond=0).isoformat(),
+            "date": local_day,
+            "fingerprint": hashlib.sha256(dedup_key.encode("utf-8")).hexdigest()[:12],
+            "anomalyCodes": [code],
+            "readinessScore": None,
+            "channel": "band_wrist",
+            "action": f"circadian_{tier}",
+            "reasoner": "circadian_guardrail",
+            "dryRun": False,
+            "suppressedBy": [],
+            "wristQueued": True,
+            "memoryWritebackOk": False,
+        },
+    )
+
+    return {
+        "type": "desk_alert",
+        "title": title[:16],
+        "body": body[:80],
+        "appName": "作息护栏",
+        "launchRpk": "",
+        "reason": f"circadian:{code}:{tier}",
+        "traceId": trace_id,
     }
 
 
@@ -437,6 +897,12 @@ def compute_ewma_readiness(
     )
     hrv_autonomic = compute_hrv_autonomic_metrics(history, target_day)
     sleep_regularity = compute_sleep_regularity_index(store, config, as_of_date=target_day, window_days=14)
+    circadian_risk = evaluate_circadian_guardrails(
+        store,
+        config,
+        as_of_date=target_day,
+        sleep_regularity=sleep_regularity,
+    )
 
     return {
         "ok": True,
@@ -458,6 +924,7 @@ def compute_ewma_readiness(
         },
         "hrvAutonomic": hrv_autonomic,
         "sleepRegularity": sleep_regularity,
+        "circadianRisk": circadian_risk,
         "current": current or {},
         "readinessScore": readiness_score,
         "readinessTier": tier,
@@ -492,6 +959,16 @@ def build_physiological_snapshot(
         "ewmaBaseline": readiness["ewmaBaseline"],
         "hrvAutonomic": readiness.get("hrvAutonomic"),
         "sleepRegularity": readiness.get("sleepRegularity"),
+        "circadianRisk": evaluate_circadian_guardrails(
+            store,
+            config,
+            as_of_date=readiness["date"],
+            now_ts=cur_ts,
+            band_state=bstate,
+            pc_presence=pc,
+            seated_min=seated_min,
+            sleep_regularity=readiness.get("sleepRegularity"),
+        ),
         "readinessScore": readiness["readinessScore"],
         "readinessTier": readiness["readinessTier"],
         "bandState": bstate,
@@ -514,6 +991,7 @@ def detect_physiological_anomalies(
     as_of_date: str | None = None,
     now_ts: float | None = None,
     band_state_override: dict[str, Any] | None = None,
+    pc_presence_override: dict[str, Any] | None = None,
     stress_override: dict[str, Any] | None = None,
     seated_min_override: int | None = None,
 ) -> dict[str, Any]:
@@ -609,10 +1087,11 @@ def detect_physiological_anomalies(
     cur_sleep = current.get("sleepHours")
     cur_deep = current.get("deepSleepPct")
     base_sleep = base.get("sleepHours")
+    target_sleep_cfg = float(getattr(config, "circadian_target_sleep_hours", 7.25) or 7.25)
     if cur_sleep is not None:
         if float(cur_sleep) < 5.5 or (float(cur_sleep) < 6.2 and cur_deep is not None and float(cur_deep) < 12.0):
             sev = "high" if float(cur_sleep) < 4.5 else "medium"
-            ref_sleep = float(base_sleep) if base_sleep else 7.2
+            ref_sleep = float(base_sleep) if base_sleep else target_sleep_cfg
             anomalies.append(
                 {
                     "code": "sleep_debt",
@@ -680,6 +1159,24 @@ def detect_physiological_anomalies(
             }
         )
 
+    # 7. Circadian guardrails (02:30 focus cutoff, post-all-nighter anti-noon lock-in, 14-day SRI drift)
+    pc_live = (
+        pc_presence_override
+        if pc_presence_override is not None
+        else load_pc_presence(config.data_dir, now_ts=cur_ts)
+    )
+    circadian_risk = evaluate_circadian_guardrails(
+        store,
+        config,
+        as_of_date=readiness["date"],
+        now_ts=cur_ts,
+        band_state=bstate,
+        pc_presence=pc_live,
+        seated_min=seated_min,
+        sleep_regularity=readiness.get("sleepRegularity"),
+    )
+    anomalies.extend(circadian_risk.get("activeSignals") or [])
+
     anomalies.sort(key=lambda a: _SEVERITY_RANK.get(str(a.get("severity") or "low"), 0), reverse=True)
     highest = anomalies[0]["severity"] if anomalies else "none"
     return {
@@ -690,6 +1187,7 @@ def detect_physiological_anomalies(
         "ewmaBaseline": base,
         "hrvAutonomic": readiness.get("hrvAutonomic"),
         "sleepRegularity": readiness.get("sleepRegularity"),
+        "circadianRisk": circadian_risk,
         "current": current,
         "bandState": bstate,
         "seatedMinutes": seated_min,
@@ -892,6 +1390,29 @@ def _deterministic_policy_decision(
         title = "血氧波动提醒"
         body = f"静息血氧低至{primary['observed']}%，先深呼吸并静坐复测；如感不适请及时就医。"
         launch_rpk = ""
+    elif "late_night_focus_cutoff" in codes:
+        ln = next(a for a in anomalies if a["code"] == "late_night_focus_cutoff")
+        action = "circadian_cutoff_sleep_now"
+        if ln.get("tier") == "emergency_stop_loss":
+            title = "防通宵紧急止损"
+            body = "已过03:30！立刻停手睡觉，闹钟掐11:00前，绝不过午起。"
+        else:
+            title = "02:30 专注熔断"
+            body = "已越过02:30晚睡滑坡线，停手洗漱入睡，避免滑向通宵。"
+        launch_rpk = ""
+    elif "post_allnighter_noon_guard" in codes:
+        ng = next(a for a in anomalies if a["code"] == "post_allnighter_noon_guard")
+        action = "circadian_anti_noon_lockin"
+        if ng.get("tier") == "post_noon_wake":
+            title = "过午起床·防锁死"
+            body = "醒过12:00次晚通宵概率飙升至35%，下午禁补觉，今晚01:00准时睡。"
+        elif ng.get("tier") == "allnighter_short_sleep":
+            title = "通宵次日止损"
+            body = "昨晚熬夜短睡，下午最多小憩25分钟，把睡压留给今晚一次补满。"
+        else:
+            title = "午后控睡提醒"
+            body = "昨晚主睡偏短，午睡请掐25分钟闹钟，避免清空今晚睡压。"
+        launch_rpk = ""
     elif "acute_load_mismatch" in codes or ("hrv_drop" in codes and "rhr_spike" in codes):
         action = "reduce_training_load"
         title = "恢复偏弱·建议减量"
@@ -907,6 +1428,12 @@ def _deterministic_policy_decision(
             else f"压力{primary['observed']}且静坐{detection.get('seatedMinutes', 45)}m，起身活动并喝口水。"
         )
         launch_rpk = "com.jason.focus"
+    elif "circadian_sri_drift" in codes:
+        dr = next(a for a in anomalies if a["code"] == "circadian_sri_drift")
+        action = "stabilize_circadian_anchor"
+        title = "作息漂移预警"
+        body = f"{dr['evidence'][:68]}。建议稳住01:30入睡与午后控睡。"
+        launch_rpk = ""
     elif "hrv_drop" in codes or "sleep_debt" in codes:
         action = "early_wind_down"
         title = "恢复透支·早休"
@@ -1057,6 +1584,7 @@ def run_proactive_health_cycle(
         as_of_date=as_of_date,
         now_ts=cur_ts,
         band_state_override=band_state_override,
+        pc_presence_override=pc_presence_override,
         stress_override=stress_override,
         seated_min_override=seated_min_override,
     )
