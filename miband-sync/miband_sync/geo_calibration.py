@@ -2014,3 +2014,98 @@ def import_google_timeline_bytes(
         "clustersCreated": created_clusters,
         "crossMatch": cm,
     }
+
+
+# ---------------------------------------------------------------------------
+# 8. Geometric Football-Pitch Classifier (Separates Football from Track/Road Loops)
+# ---------------------------------------------------------------------------
+
+
+def _bearing_deg(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dl = math.radians(lon2 - lon1)
+    y = math.sin(dl) * math.cos(p2)
+    x = math.cos(p1) * math.sin(p2) - math.sin(p1) * math.cos(p2) * math.cos(dl)
+    return (math.degrees(math.atan2(y, x)) + 360.0) % 360.0
+
+
+def classify_pitch_football_track(
+    polyline: list[list[float]] | list[tuple[float, float]],
+    distance_km: float,
+    *,
+    sport: str = "",
+) -> dict[str, Any]:
+    """Detect football matches logged as 'Running'/'Walking' via spatial confinement + interior fill + reversals.
+
+    Distinguishes chaotic pitch play (filled center >= 22%, sharp >100 deg heading reversals >= 15%,
+    path-to-diagonal tortuosity >= 10x inside a <= 140m pitch box) from hollow 400m athletics tracks
+    and park/neighborhood loops (hollow center < 15%, reversal rate < 5%).
+    """
+    sp_l = (sport or "").strip().lower()
+    explicit = any(k in sp_l for k in ("football", "soccer", "futsal", "足球"))
+    if explicit:
+        return {
+            "isFootball": True,
+            "detectedSport": "football",
+            "reason": "explicit_sport",
+            "widthM": None,
+            "heightM": None,
+            "centerFillPct": None,
+            "reversalPct": None,
+            "tortuosity": None,
+        }
+
+    n = len(polyline)
+    if n < 15 or distance_km < 0.5:
+        return {
+            "isFootball": False,
+            "detectedSport": sp_l or "unknown",
+            "reason": "too_short",
+            "widthM": 0.0,
+            "heightM": 0.0,
+            "centerFillPct": 0.0,
+            "reversalPct": 0.0,
+            "tortuosity": 0.0,
+        }
+
+    s_la = sorted(float(p[0]) for p in polyline)
+    s_lo = sorted(float(p[1]) for p in polyline)
+    la1, la2 = s_la[int(n * 0.05)], s_la[min(n - 1, int(n * 0.95))]
+    lo1, lo2 = s_lo[int(n * 0.05)], s_lo[min(n - 1, int(n * 0.95))]
+    la_c, lo_c = (la1 + la2) / 2.0, (lo1 + lo2) / 2.0
+    w_m = haversine_m(la_c, lo1, la_c, lo2)
+    h_m = haversine_m(la1, lo_c, la2, lo_c)
+    max_side = max(w_m, h_m)
+    diag_m = max(10.0, math.hypot(w_m, h_m))
+    tort = (float(distance_km) * 1000.0) / diag_m
+
+    # Interior fill: fraction of samples inside the central 60% ellipse (radius 0.6 => 0.36)
+    rx = max((lo2 - lo1) / 2.0, 1e-6)
+    ry = max((la2 - la1) / 2.0, 1e-6)
+    in_center = sum(1 for p in polyline if ((float(p[1]) - lo_c) / rx) ** 2 + ((float(p[0]) - la_c) / ry) ** 2 <= 0.36)
+    center_pct = round(100.0 * in_center / n, 1)
+
+    # Sharp heading reversals (>= 100 deg between consecutive >= 2.5m steps)
+    bears: list[float] = []
+    for i in range(1, n):
+        if haversine_m(float(polyline[i - 1][0]), float(polyline[i - 1][1]), float(polyline[i][0]), float(polyline[i][1])) >= 2.5:
+            bears.append(_bearing_deg(float(polyline[i - 1][0]), float(polyline[i - 1][1]), float(polyline[i][0]), float(polyline[i][1])))
+    revs = 0
+    for i in range(1, len(bears)):
+        diff = abs(bears[i] - bears[i - 1])
+        diff = min(diff, 360.0 - diff)
+        if diff >= 100.0:
+            revs += 1
+    rev_pct = round(100.0 * revs / max(1, len(bears) - 1), 1)
+
+    is_fb = (max_side <= 145.0) and (tort >= 10.0) and (center_pct >= 22.0) and (rev_pct >= 15.0)
+    return {
+        "isFootball": is_fb,
+        "detectedSport": "football" if is_fb else (sp_l or "running"),
+        "reason": "pitch_geometry_match" if is_fb else "linear_or_hollow_loop",
+        "widthM": round(w_m, 1),
+        "heightM": round(h_m, 1),
+        "centerFillPct": center_pct,
+        "reversalPct": rev_pct,
+        "tortuosity": round(tort, 1),
+    }

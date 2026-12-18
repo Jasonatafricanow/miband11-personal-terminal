@@ -193,6 +193,7 @@ def parse_gpx_bytes(raw: bytes, filename: str) -> dict[str, Any]:
     poly = [[round(pts[i][1], 5), round(pts[i][2], 5)] for i in range(0, len(pts), step)]
     if poly[-1] != [round(pts[-1][1], 5), round(pts[-1][2], 5)]:
         poly.append([round(pts[-1][1], 5), round(pts[-1][2], 5)])
+    pitch_cls = classify_pitch_football_poly(poly, dist_m / 1000.0)
     return {
         "filename": filename,
         "sha256": sha,
@@ -208,6 +209,44 @@ def parse_gpx_bytes(raw: bytes, filename: str) -> dict[str, Any]:
         "end_lon": round(pts[-1][2], 6),
         "region": guess_region(pts[0][1], pts[0][2]),
         "simplified_polyline_json": json.dumps(poly),
+        "detected_sport": "football" if pitch_cls["isFootball"] else "",
+        "pitch_metrics_json": json.dumps(pitch_cls, ensure_ascii=False),
+    }
+
+
+def classify_pitch_football_poly(poly: list[list[float]], distance_km: float) -> dict[str, Any]:
+    """Detect confined-pitch football matches (filled center + sharp reversals + high tortuosity)."""
+    n = len(poly)
+    if n < 15 or distance_km < 0.5:
+        return {"isFootball": False, "widthM": 0.0, "heightM": 0.0, "centerFillPct": 0.0, "reversalPct": 0.0, "tortuosity": 0.0}
+    s_la = sorted(p[0] for p in poly)
+    s_lo = sorted(p[1] for p in poly)
+    la1, la2 = s_la[int(n * 0.05)], s_la[min(n - 1, int(n * 0.95))]
+    lo1, lo2 = s_lo[int(n * 0.05)], s_lo[min(n - 1, int(n * 0.95))]
+    la_c, lo_c = (la1 + la2) / 2.0, (lo1 + lo2) / 2.0
+    w_m = haversine_m(la_c, lo1, la_c, lo2)
+    h_m = haversine_m(la1, lo_c, la2, lo_c)
+    diag_m = max(10.0, math.hypot(w_m, h_m))
+    tort = (distance_km * 1000.0) / diag_m
+    rx = max((lo2 - lo1) / 2.0, 1e-6)
+    ry = max((la2 - la1) / 2.0, 1e-6)
+    center_pct = round(100.0 * sum(1 for la, lo in poly if ((lo - lo_c) / rx) ** 2 + ((la - la_c) / ry) ** 2 <= 0.36) / n, 1)
+    bears: list[float] = []
+    for i in range(1, n):
+        if haversine_m(poly[i - 1][0], poly[i - 1][1], poly[i][0], poly[i][1]) >= 2.5:
+            p1, p2 = math.radians(poly[i - 1][0]), math.radians(poly[i][0])
+            dl = math.radians(poly[i][1] - poly[i - 1][1])
+            bears.append((math.degrees(math.atan2(math.sin(dl) * math.cos(p2), math.cos(p1) * math.sin(p2) - math.sin(p1) * math.cos(p2) * math.cos(dl))) + 360.0) % 360.0)
+    revs = sum(1 for i in range(1, len(bears)) if min(abs(bears[i] - bears[i - 1]), 360.0 - abs(bears[i] - bears[i - 1])) >= 100.0)
+    rev_pct = round(100.0 * revs / max(1, len(bears) - 1), 1)
+    is_fb = (max(w_m, h_m) <= 145.0) and (tort >= 10.0) and (center_pct >= 22.0) and (rev_pct >= 15.0)
+    return {
+        "isFootball": is_fb,
+        "widthM": round(w_m, 1),
+        "heightM": round(h_m, 1),
+        "centerFillPct": center_pct,
+        "reversalPct": rev_pct,
+        "tortuosity": round(tort, 1),
     }
 
 
@@ -792,7 +831,7 @@ def build_apple_health_vault(
                 filename TEXT PRIMARY KEY, sha256 TEXT NOT NULL, start_utc TEXT, end_utc TEXT,
                 duration_min REAL, distance_km REAL, ascent_m INTEGER, point_count INTEGER,
                 start_lat REAL, start_lon REAL, end_lat REAL, end_lon REAL, region TEXT,
-                simplified_polyline_json TEXT
+                simplified_polyline_json TEXT, detected_sport TEXT, pitch_metrics_json TEXT
             );
             CREATE TABLE body_metrics (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, recorded_at TEXT, date TEXT,
@@ -868,6 +907,28 @@ def build_apple_health_vault(
             "INSERT INTO sleep_nights_cleaned VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             cleaned_sleep_rows,
         )
+        # Auto-reclassify Running/Walking/Other workouts whose matched GPX route is a confined football pitch
+        fb_route_ts: list[float] = []
+        for rt in routes_parsed:
+            if rt.get("detected_sport") == "football" and rt.get("start_utc"):
+                try:
+                    fb_route_ts.append(datetime.fromisoformat(rt["start_utc"].replace("Z", "+00:00")).timestamp())
+                except Exception:
+                    pass
+        if fb_route_ts:
+            tz_sign = "+" if export_offset_h >= 0 else "-"
+            tz_hh = int(abs(export_offset_h))
+            tz_mm = int(round((abs(export_offset_h) - tz_hh) * 60))
+            tz_sfx = f"{tz_sign}{tz_hh:02d}:{tz_mm:02d}"
+            for w in workouts:
+                if w.get("activity_type") in ("Running", "Walking", "Other", ""):
+                    try:
+                        wts = datetime.fromisoformat(w["start_local"] + tz_sfx).timestamp()
+                        if any(abs(wts - fts) <= 900.0 for fts in fb_route_ts):
+                            w["activity_type"] = "Football (Auto-Detected)"
+                    except Exception:
+                        pass
+
         conn.executemany(
             "INSERT INTO workouts (activity_type,date,start_local,end_local,duration_min,distance_km,energy_kcal,avg_hr,max_hr,source_name,device,indoor) "
             "VALUES (:activity_type,:date,:start_local,:end_local,:duration_min,:distance_km,:energy_kcal,:avg_hr,:max_hr,:source_name,:device,:indoor)",
@@ -877,11 +938,12 @@ def build_apple_health_vault(
             if rt.get("point_count", 0) <= 0:
                 continue
             conn.execute(
-                "INSERT INTO workout_routes VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO workout_routes VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     rt["filename"], rt["sha256"], rt["start_utc"], rt["end_utc"], rt["duration_min"],
                     rt["distance_km"], rt["ascent_m"], rt["point_count"], rt["start_lat"], rt["start_lon"],
                     rt["end_lat"], rt["end_lon"], rt["region"], rt["simplified_polyline_json"],
+                    rt.get("detected_sport") or "", rt.get("pitch_metrics_json") or "{}",
                 ),
             )
         conn.executemany("INSERT INTO body_metrics (recorded_at,date,metric,value,unit,source_name) VALUES (?,?,?,?,?,?)", body_rows)
