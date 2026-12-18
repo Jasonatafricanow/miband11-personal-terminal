@@ -12,6 +12,7 @@ from miband_sync.geo_calibration import (
     batch_calibrate_clusters,
     build_tracks_overview,
     calibrate_coord_gemini_maps,
+    classify_pitch_football_track,
     delete_mine_site,
     ensure_vault_schema,
     gcj02_to_wgs84,
@@ -349,3 +350,41 @@ def test_import_google_timeline_modern_and_legacy(tmp_path: Path) -> None:
     assert ov["summary"]["totalTracks"] == 2
     assert any(t["source"] == "google_timeline" and t["sport"] == "walking" for t in ov["tracks"])
     assert any(c["placeName"] == "Demo Coastal Cafe" for c in ov["clusters"])
+
+
+def test_classify_pitch_football_vs_running_track() -> None:
+    import math
+
+    # 1. Synthetic 5-a-side football match: crisscrossing inside 34m x 24m pitch (~0.00022 deg lat x 0.00034 deg lon)
+    base_lat, base_lon = 0.0, 0.0
+    fb_poly = []
+    # Zig-zag back and forth through the pitch interior
+    waypoints = [
+        (0.00000, 0.00000),
+        (0.00010, 0.00015),
+        (-0.00008, 0.00002),
+        (0.00002, -0.00014),
+        (0.00011, 0.00005),
+        (-0.00001, 0.00001),
+        (-0.00010, -0.00012),
+        (0.00000, 0.00000),
+    ]
+    for rep in range(10):
+        for dy, dx in waypoints:
+            fb_poly.append([base_lat + dy, base_lon + dx])
+    res_fb = classify_pitch_football_track(fb_poly, distance_km=2.6, sport="running")
+    assert res_fb["isFootball"] is True
+    assert res_fb["detectedSport"] == "football"
+    assert res_fb["centerFillPct"] >= 22.0
+    assert res_fb["reversalPct"] >= 15.0
+
+    # 2. Synthetic 400m oval track / park loop: 200m x 140m hollow ring (zero center points, zero reversals)
+    loop_poly = []
+    for i in range(120):
+        ang = 2.0 * math.pi * (i / 40.0)
+        loop_poly.append([0.00090 * math.sin(ang), 0.00065 * math.cos(ang)])
+    res_loop = classify_pitch_football_track(loop_poly, distance_km=4.8, sport="running")
+    assert res_loop["isFootball"] is False
+    assert res_loop["detectedSport"] == "running"
+    assert res_loop["centerFillPct"] < 5.0
+    assert res_loop["reversalPct"] < 5.0
