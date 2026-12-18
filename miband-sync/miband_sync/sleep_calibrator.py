@@ -93,18 +93,44 @@ def detect_calibrated_boundaries(
     core_rows = [r for r in rows if raw_start_ms <= int(r["ts_ms"]) <= raw_wake_ms]
     sleep_hr_med = _compute_sleep_hr_baseline(core_rows, rhr)
     # Early-night N1/N2 sleep physiologically runs +5..+7 bpm above deep-sleep median;
-    # keep cap bounded below waking desk/settling HR while avoiding false wall-off on 73-74 bpm waves.
-    hr_cap = min(sleep_hr_med + 7.0, float((rhr or 60) + 12))
+    # keep cap bounded below waking desk/settling HR while never crushing it below `sleep_hr_med + 4`
+    # when an acute cold/illness elevates nightly HR above a stale healthy daily RHR.
+    hr_cap = max(sleep_hr_med + 4.0, min(sleep_hr_med + 7.0, float((rhr or 60) + 12)))
 
     # Never pull sleep onset inside pre-sleep breathing/mindfulness or active phone screen usage
     mind_rows = store.list_mindfulness_sessions(device_id, since_ms=lo_ms - 3600_000, limit=20)
     earliest_allowed_ms = lo_ms
+    recent_breathing_end_ms: int | None = None
     for ms in mind_rows:
         end_m = int(ms.get("end_ts_ms") or 0)
         if lo_ms <= end_m <= raw_start_ms:
             earliest_allowed_ms = max(earliest_allowed_ms, end_m + 60_000)
+            if (raw_start_ms - end_m) <= 25 * 60_000:
+                if recent_breathing_end_ms is None or end_m > recent_breathing_end_ms:
+                    recent_breathing_end_ms = end_m
     if phone_screen_off_ms is not None and lo_ms <= int(phone_screen_off_ms) <= raw_start_ms:
         earliest_allowed_ms = max(earliest_allowed_ms, int(phone_screen_off_ms) + 60_000)
+
+    def _minute_flags(min_idx: int) -> tuple[bool, bool, bool]:
+        """Return `(present, is_asleep_like, is_still_zero_motion)` for `min_idx`."""
+        r = by_min.get(min_idx)
+        if r is None:
+            return (False, False, False)
+        steps = int(r.get("steps") or 0)
+        intensity = int(r.get("raw_intensity") or 0)
+        hr = int(r["heart_rate"]) if r.get("heart_rate") else None
+        worn = r.get("is_worn")
+        m1 = mot1hz.get(min_idx)
+        high_1hz_motion = bool(
+            m1
+            and (
+                float(m1.get("activePct") or 0.0) >= 0.25
+                or float(m1.get("maxBoutSec") or 0.0) >= 15.0
+            )
+        )
+        is_still = steps == 0 and (worn is None or int(worn) == 1) and intensity <= 1 and not high_1hz_motion
+        is_asleep_like = is_still and (hr is None or hr <= hr_cap)
+        return (True, is_asleep_like, is_still)
 
     # Walk backward from raw_start_ms while minutes look unequivocally asleep/still
     best_start_min = raw_start_ms // 60_000
@@ -122,7 +148,6 @@ def detect_calibrated_boundaries(
         steps = int(r.get("steps") or 0)
         intensity = int(r.get("raw_intensity") or 0)
         hr = int(r["heart_rate"]) if r.get("heart_rate") else None
-        worn = r.get("is_worn")
         m1 = mot1hz.get(m)
         high_1hz_motion = bool(
             m1
@@ -131,13 +156,7 @@ def detect_calibrated_boundaries(
                 or float(m1.get("maxBoutSec") or 0.0) >= 15.0
             )
         )
-        is_asleep_like = (
-            steps == 0
-            and (worn is None or int(worn) == 1)
-            and intensity <= 1
-            and not high_1hz_motion
-            and (hr is None or hr <= hr_cap)
-        )
+        _present, is_asleep_like, _is_still = _minute_flags(m)
         if is_asleep_like:
             best_start_min = m
             bad_streak = 0
@@ -146,6 +165,39 @@ def detect_calibrated_boundaries(
             if steps > 0 or intensity >= 3 or high_1hz_motion or (hr is not None and hr >= hr_cap + 5) or bad_streak >= 3:
                 break
         m -= 1
+
+    # Post-breathing brief micro-arousal bridge: when the user finished a breathing session within
+    # <=25 min of firmware start and turned off the phone screen, a brief 1–3 min motionless HR bump
+    # (e.g., turning over or coughing while sick) right at firmware onset should not wall off >=4 min
+    # of clear sleep-level stillness immediately preceding it.
+    if recent_breathing_end_ms is not None and best_start_min > min_allowed_min:
+        for bridge_len in (1, 2, 3):
+            if best_start_min - bridge_len < min_allowed_min:
+                break
+            # Every bridged minute must be completely motionless (0 steps, intensity<=1, no 1Hz burst)
+            bridge_ok = True
+            for b_off in range(1, bridge_len + 1):
+                present_b, _asleep_b, still_b = _minute_flags(best_start_min - b_off)
+                if not present_b or not still_b:
+                    bridge_ok = False
+                    break
+            if not bridge_ok:
+                break
+            # Probe contiguous quiet sleep-level minutes immediately before the bridged micro-bump
+            probe_m = best_start_min - bridge_len - 1
+            quiet_run = 0
+            cand_start = best_start_min
+            while probe_m >= min_allowed_min:
+                present_p, asleep_p, _still_p = _minute_flags(probe_m)
+                if present_p and asleep_p:
+                    quiet_run += 1
+                    cand_start = probe_m
+                    probe_m -= 1
+                else:
+                    break
+            if quiet_run >= 4:
+                best_start_min = cand_start
+                break
 
     # Walk forward from raw_wake_ms while user stays completely motionless at low HR
     best_wake_min = raw_wake_ms // 60_000

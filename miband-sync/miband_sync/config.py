@@ -82,6 +82,11 @@ class Config:
     mrmem_push_enabled: bool = False
     mrmem_require_approval: bool = True
     mrmem_approver_token: str = ""
+    # Optional read-only cross-scope MR-Mem conversational context (for symptom/illness recovery tracking)
+    mrmem_context_url: str = ""
+    mrmem_context_token: str = ""
+    mrmem_context_user_id: str = ""
+    mrmem_context_scope: str = ""
 
     # Proactive Health Intervention Agent (LLM optional, deterministic policy fallback)
     agent_llm_base_url: str = ""
@@ -178,6 +183,10 @@ class Config:
             mrmem_push_enabled=_env_bool("MRMEM_PUSH_ENABLED", False),
             mrmem_require_approval=_env_bool("MRMEM_REQUIRE_APPROVAL", True),
             mrmem_approver_token=os.getenv("MRMEM_APPROVER_TOKEN", "").strip(),
+            mrmem_context_url=os.getenv("MRMEM_CONTEXT_URL", "").strip().rstrip("/"),
+            mrmem_context_token=os.getenv("MRMEM_CONTEXT_TOKEN", "").strip(),
+            mrmem_context_user_id=os.getenv("MRMEM_CONTEXT_USER_ID", "").strip(),
+            mrmem_context_scope=os.getenv("MRMEM_CONTEXT_SCOPE", "").strip(),
             agent_llm_base_url=os.getenv("MIBAND_AGENT_LLM_URL", "").strip().rstrip("/"),
             agent_llm_api_key=os.getenv("MIBAND_AGENT_LLM_API_KEY", "").strip(),
             agent_llm_model=os.getenv("MIBAND_AGENT_LLM_MODEL", "gpt-4o-mini").strip()

@@ -129,6 +129,16 @@
 
   <!-- TAB 1: PRE-MATCH -->
   <section id="pane-pre" class="pane active">
+    <div class="card" id="illness-card" style="display:none;border-color:#f59e0b;background:linear-gradient(180deg,#fffbeb,#ffffff);">
+      <h3>
+        <span>🩺 病程恢复追踪 <span class="pill warn" id="ill-stage">--</span></span>
+        <span class="muted" id="ill-days">--</span>
+      </h3>
+      <div class="diag" id="ill-summary" style="border-left-color:#d97706;background:#fef3c7;margin-bottom:10px;"></div>
+      <div class="grid-3" id="ill-kpis" style="margin-bottom:10px;"></div>
+      <div id="ill-checklist" style="font-size:13px;line-height:1.65;color:#334155;"></div>
+    </div>
+
     <div class="grid-2">
       <div class="card">
         <h3>今日启动准备度 <span class="pill" id="pre-prog">--</span></h3>
@@ -353,7 +363,38 @@ async function loadData() {
   renderShareCard();
 }
 
+function renderIllness() {
+  const card = document.getElementById('illness-card');
+  const ir = DATA && DATA.illnessRecovery;
+  if (!card || !ir || !ir.active) {
+    if (card) card.style.display = 'none';
+    return;
+  }
+  card.style.display = 'block';
+  document.getElementById('ill-stage').textContent = ir.recoveryStageLabel || ir.recoveryStage || '恢复监测中';
+  document.getElementById('ill-days').textContent = `病程第 ${ir.daysSinceOnset || 1} 天 · 起始 ${ir.onsetDate || '--'}`;
+  document.getElementById('ill-summary').textContent = ir.summary || '';
+  const v = ir.vitals || {};
+  const hrvVal = v.latestSleepHrvMs != null ? v.latestSleepHrvMs : v.dailySleepHrvMs;
+  const hrvSub = (v.hrvDeltaPct != null && v.baselineHrvMs != null)
+    ? `${v.hrvDeltaPct >= 0 ? '+' : ''}${v.hrvDeltaPct}% vs 基线 ${Math.round(v.baselineHrvMs)}ms`
+    : '等待基线对照';
+  const hrVal = v.latestSleepHrBpm != null ? `${Math.round(v.latestSleepHrBpm)} bpm` : (v.rhrBpm != null ? `${v.rhrBpm} bpm` : '--');
+  const hrSub = v.sleepHrElevationBpm != null
+    ? `${v.sleepHrElevationBpm >= 0 ? '+' : ''}${v.sleepHrElevationBpm} bpm vs 睡眠常态`
+    : '睡眠心率监测';
+  const spVal = v.spo2Min != null ? `${v.spo2Min}%` : '--';
+  const spSub = `饮水 ${v.waterCount != null ? v.waterCount : 0}/${v.waterTarget || 8} 杯`;
+  document.getElementById('ill-kpis').innerHTML =
+    `<div class="kpi"><div class="kpi-k">最近睡眠 HRV</div><div class="kpi-v">${hrvVal != null ? hrvVal + 'ms' : '--'}</div><div class="kpi-s">${hrvSub}</div></div>`
+    + `<div class="kpi"><div class="kpi-k">最近睡眠心率中位</div><div class="kpi-v">${hrVal}</div><div class="kpi-s">${hrSub}</div></div>`
+    + `<div class="kpi"><div class="kpi-k">血氧最低 / 补水</div><div class="kpi-v">${spVal}</div><div class="kpi-s">${spSub}</div></div>`;
+  const list = Array.isArray(ir.checklist) ? ir.checklist : [];
+  document.getElementById('ill-checklist').innerHTML = list.map(x => `<div>• ${x}</div>`).join('');
+}
+
 function renderPre() {
+  renderIllness();
   const p = DATA.pre;
   document.getElementById('pre-ready').textContent = p.readyStr;
   document.getElementById('pre-prog').textContent = p.progress;
