@@ -1,0 +1,473 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>8年轨迹与矿点标定看板 · Mi Band 11 Personal Terminal</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #ffffff; --ink: #111827; --muted: #6b7280;
+    --border: #e5e7eb; --accent: #0f766e; --warn: #d97706; --danger: #dc2626; --blue: #2563eb;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif; background: var(--bg); color: var(--ink); height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
+  header { background: var(--card); border-bottom: 1px solid var(--border); padding: 10px 16px; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .brand { font-weight: 700; font-size: 15px; display: flex; align-items: center; gap: 10px; }
+  .brand a { color: var(--muted); text-decoration: none; font-weight: 500; font-size: 13px; border: 1px solid var(--border); padding: 3px 8px; border-radius: 6px; }
+  .stats-bar { display: flex; gap: 14px; font-size: 12px; color: var(--muted); align-items: center; flex-wrap: wrap; }
+  .stats-bar strong { color: var(--ink); font-size: 14px; }
+  .pill { font-size: 11px; padding: 2px 8px; border-radius: 999px; font-weight: 600; }
+  .pill-ok { background: #d1fae5; color: #065f46; }
+  .pill-warn { background: #fef3c7; color: #92400e; }
+  .layout { flex: 1; display: flex; min-height: 0; }
+  aside { width: 380px; background: var(--card); border-right: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0; }
+  .controls { padding: 12px; border-bottom: 1px solid var(--border); display: grid; gap: 8px; }
+  .row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  select, input[type="text"], input[type="number"] {
+    border: 1px solid var(--border); border-radius: 6px; padding: 5px 8px; font-size: 12px; background: #fff; color: var(--ink);
+  }
+  select { flex: 1; min-width: 90px; }
+  button {
+    border: 1px solid var(--border); background: #fff; color: var(--ink); border-radius: 6px;
+    padding: 5px 10px; font-size: 12px; cursor: pointer; font-weight: 600;
+  }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.warn { background: #fffbeb; border-color: #f59e0b; color: #92400e; }
+  button:disabled { opacity: 0.55; cursor: not-allowed; }
+  .tabs { display: flex; border-bottom: 1px solid var(--border); }
+  .tab { flex: 1; text-align: center; padding: 8px; font-size: 12px; font-weight: 600; cursor: pointer; color: var(--muted); border-bottom: 2px solid transparent; }
+  .tab.active { color: var(--accent); border-bottom-color: var(--accent); }
+  .list { flex: 1; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+  .item { border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; cursor: pointer; transition: background 0.12s; background: #fff; }
+  .item:hover { background: #f9fafb; }
+  .item.active { border-color: var(--accent); background: #f0fdfa; }
+  .item-title { font-size: 13px; font-weight: 600; display: flex; justify-content: space-between; gap: 6px; }
+  .item-meta { font-size: 11px; color: var(--muted); margin-top: 3px; display: flex; gap: 8px; flex-wrap: wrap; }
+  .badge { font-size: 10px; padding: 1px 6px; border-radius: 4px; background: #f3f4f6; color: #374151; }
+  .badge-mine { background: #fef3c7; color: #92400e; }
+  .badge-osrm { background: #dbeafe; color: #1e40af; }
+  .map-wrap { flex: 1; position: relative; min-width: 0; }
+  #map { width: 100%; height: 100%; }
+  .detail-card {
+    position: absolute; right: 14px; bottom: 16px; z-index: 1000; width: 340px; max-width: calc(100% - 28px);
+    background: rgba(255,255,255,0.96); backdrop-filter: blur(8px); border: 1px solid var(--border);
+    border-radius: 10px; padding: 12px; box-shadow: 0 8px 24px rgba(0,0,0,0.12); display: none; font-size: 12px;
+  }
+  .detail-card h4 { margin: 0 0 6px; font-size: 14px; display: flex; justify-content: space-between; align-items: center; }
+  .toast {
+    position: absolute; top: 12px; left: 50%; transform: translateX(-50%); z-index: 1200;
+    background: #111827; color: #fff; padding: 6px 14px; border-radius: 999px; font-size: 12px; display: none;
+  }
+  .modal-bg {
+    position: fixed; inset: 0; background: rgba(0,0,0,0.4); z-index: 2000; display: none; align-items: center; justify-content: center;
+  }
+  .modal { background: #fff; border-radius: 10px; padding: 16px; width: 380px; max-width: 92vw; display: grid; gap: 8px; font-size: 13px; }
+  .modal label { font-size: 12px; color: var(--muted); display: grid; gap: 3px; }
+  .legend {
+    position: absolute; left: 14px; bottom: 16px; z-index: 900; background: rgba(255,255,255,0.92);
+    border: 1px solid var(--border); border-radius: 8px; padding: 7px 10px; font-size: 11px; display: flex; gap: 10px; flex-wrap: wrap;
+  }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 4px; vertical-align: middle; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span>🗺️ 个人轨迹与矿点标定看板</span>
+    <a href="/">← 返回准备度控制台</a>
+  </div>
+  <div class="stats-bar" id="statsBar">加载中...</div>
+</header>
+
+<div class="layout">
+  <aside>
+    <div class="controls">
+      <div class="row">
+        <select id="fRegion">
+          <option value="mozambique">莫桑比克 (WGS-84)</option>
+          <option value="">全部区域</option>
+          <option value="china_mainland">中国大陆</option>
+          <option value="other">其他</option>
+        </select>
+        <select id="fYear"><option value="">全部年份</option></select>
+        <select id="fCat">
+          <option value="">全部类型</option>
+          <option value="athletic">正式运动</option>
+          <option value="travel_drive">野外探查/出行</option>
+          <option value="tactical_other">低速/徒步探查</option>
+        </select>
+      </div>
+      <div class="row">
+        <button class="primary" id="btnCalibrate">📍 标定高频驻点</button>
+        <button class="warn" id="btnImportMine">⛏️ 导入矿点文件</button>
+        <button id="btnAddMine">+ 手动落点</button>
+        <input type="file" id="mineFileInput" accept=".kml,.kmz,.gpx,.csv,.tsv,.geojson,.json" style="display:none" />
+      </div>
+    </div>
+
+    <div class="tabs">
+      <div class="tab active" data-tab="tracks">轨迹 (<span id="cntTracks">0</span>)</div>
+      <div class="tab" data-tab="clusters">高频驻点 (<span id="cntClusters">0</span>)</div>
+      <div class="tab" data-tab="mines">矿点 (<span id="cntMines">0</span>)</div>
+    </div>
+
+    <div class="list" id="sideList"></div>
+  </aside>
+
+  <div class="map-wrap">
+    <div id="map"></div>
+    <div class="toast" id="toast"></div>
+    <div class="legend">
+      <span><i class="dot" style="background:#0f766e"></i>运动轨迹</span>
+      <span><i class="dot" style="background:#2563eb"></i>探查/出行</span>
+      <span><i class="dot" style="background:#f97316"></i>OSRM野外无路越野段</span>
+      <span><i class="dot" style="background:#eab308"></i>矿点/驻点</span>
+    </div>
+    <div class="detail-card" id="detailCard"></div>
+  </div>
+</div>
+
+<div class="modal-bg" id="mineModal">
+  <div class="modal">
+    <div style="font-weight:700;font-size:15px" id="modalTitle">新增 / 标定矿点</div>
+    <label>名称<input type="text" id="mName" placeholder="例如：野外探查点 #1 / 常去地点" /></label>
+    <div class="row">
+      <label style="flex:1">纬度 (WGS-84)<input type="text" id="mLat" placeholder="-25.9692" /></label>
+      <label style="flex:1">经度 (WGS-84)<input type="text" id="mLon" placeholder="32.5892" /></label>
+    </div>
+    <div class="row">
+      <label style="flex:1">矿种<input type="text" id="mMineral" placeholder="金 / 锂 / 钽 / 宝石 / 重砂" /></label>
+      <label style="flex:1">矿权/探矿证号<input type="text" id="mLicense" placeholder="可选" /></label>
+    </div>
+    <label>品位 / 现场采样备注<input type="text" id="mNotes" placeholder="岩性、品位、道路通行条件..." /></label>
+    <div class="row" style="justify-content:flex-end;margin-top:4px">
+      <button id="mCancel">取消</button>
+      <button class="primary" id="mSave">保存并匹配历史轨迹</button>
+    </div>
+  </div>
+</div>
+
+<script>
+const map = L.map("map", { preferCanvas: true }).setView([-16.5, 37.5], 6);
+const satLayer = L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}", {
+  maxZoom: 18, attribution: "Esri World Imagery (WGS-84)"
+}).addTo(map);
+const topoLayer = L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}", {
+  maxZoom: 18, attribution: "Esri Topo"
+});
+const osmLayer = L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+  maxZoom: 19, attribution: "&copy; OpenStreetMap"
+});
+L.control.layers({ "🛰️ 高清卫星图 (推荐矿点)": satLayer, "⛰️ 地形等高线图": topoLayer, "🗺️ OSM 道路图": osmLayer }).addTo(map);
+
+const trackGroup = L.layerGroup().addTo(map);
+const highlightGroup = L.layerGroup().addTo(map);
+const clusterGroup = L.layerGroup().addTo(map);
+const mineGroup = L.layerGroup().addTo(map);
+
+let STATE = { tracks: [], clusters: [], mineSites: [], summary: {}, tab: "tracks", activeTrackId: null, modalClusterId: null };
+
+function toast(msg, ms = 3200) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.style.display = "block";
+  clearTimeout(el._t);
+  el._t = setTimeout(() => { el.style.display = "none"; }, ms);
+}
+
+async function apiGet(url) {
+  const r = await fetch(url);
+  return r.json();
+}
+async function apiPost(url, payload) {
+  const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+  return r.json();
+}
+
+async function loadData(fitView = true) {
+  const reg = document.getElementById("fRegion").value;
+  const yr = document.getElementById("fYear").value;
+  const cat = document.getElementById("fCat").value;
+  const q = new URLSearchParams();
+  if (reg) q.set("region", reg);
+  if (yr) q.set("year", yr);
+  if (cat) q.set("category", cat);
+  const res = await apiGet("/api/tracks/overview?" + q.toString());
+  if (!res.ok) { toast("加载失败: " + (res.error || "unknown")); return; }
+  STATE.tracks = res.tracks || [];
+  STATE.clusters = res.clusters || [];
+  STATE.mineSites = res.mineSites || [];
+  STATE.summary = res.summary || {};
+
+  // Populate years once
+  const ySel = document.getElementById("fYear");
+  if (ySel.options.length <= 1 && STATE.summary.years) {
+    STATE.summary.years.forEach(y => {
+      const o = document.createElement("option");
+      o.value = String(y); o.textContent = y + "年"; ySel.appendChild(o);
+    });
+  }
+
+  const gBadge = STATE.summary.geminiMapsReady
+    ? '<span class="pill pill-ok">Gemini Maps 已就绪</span>'
+    : '<span class="pill pill-warn">OSM 免费标定 (未配 GEMINI_API_KEY)</span>';
+  document.getElementById("statsBar").innerHTML =
+    `<span>轨迹 <strong>${STATE.summary.totalTracks}</strong> 条</span>` +
+    `<span>总里程 <strong>${STATE.summary.totalKm} km</strong></span>` +
+    `<span>GPS点 <strong>${(STATE.summary.totalPoints || 0).toLocaleString()}</strong></span>` +
+    `<span>矿点 <strong>${STATE.summary.mineSiteCount || 0}</strong></span>` + gBadge;
+
+  document.getElementById("cntTracks").textContent = STATE.tracks.length;
+  document.getElementById("cntClusters").textContent = STATE.clusters.length;
+  document.getElementById("cntMines").textContent = STATE.mineSites.length;
+
+  renderMap(fitView);
+  renderList();
+}
+
+function renderMap(fitView) {
+  trackGroup.clearLayers();
+  highlightGroup.clearLayers();
+  clusterGroup.clearLayers();
+  mineGroup.clearLayers();
+  const bounds = [];
+
+  STATE.tracks.forEach(t => {
+    if (!t.polyline || t.polyline.length < 2) return;
+    const color = t.category === "athletic" ? "#0f766e" : (t.category === "tactical_other" ? "#9333ea" : "#2563eb");
+    const line = L.polyline(t.polyline, { color, weight: 2.3, opacity: 0.65 });
+    line.on("click", () => selectTrack(t));
+    line.addTo(trackGroup);
+    bounds.push(t.polyline[0], t.polyline[t.polyline.length - 1]);
+  });
+
+  STATE.clusters.forEach(c => {
+    const r = Math.min(12, 4 + Math.sqrt(c.visitCount) * 1.4);
+    const m = L.circleMarker([c.lat, c.lon], {
+      radius: r, color: "#92400e", fillColor: "#facc15", fillOpacity: 0.85, weight: 1.5
+    });
+    const label = c.placeName || `驻点 #${c.clusterId}`;
+    m.bindPopup(
+      `<div style="min-width:200px;font-size:12px">` +
+      `<strong>${label}</strong> (${c.visitCount}次)<br/>` +
+      `坐标: ${c.lat.toFixed(5)}, ${c.lon.toFixed(5)}<br/>` +
+      `时段: ${(c.firstSeenUtc || "").slice(0,10)} ~ ${(c.lastSeenUtc || "").slice(0,10)}<br/>` +
+      `${c.notes ? "备注: " + c.notes + "<br/>" : ""}` +
+      `<div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap">` +
+      `<a href="${c.mapsUri}" target="_blank">Google Maps ↗</a>` +
+      `<button onclick="openClusterMineModal(${c.clusterId})">⛏️ 标定为矿点/命名</button>` +
+      `</div></div>`
+    );
+    m.addTo(clusterGroup);
+  });
+
+  STATE.mineSites.forEach(s => {
+    const icon = L.divIcon({
+      className: "",
+      html: `<div style="background:#dc2626;color:#fff;border:2px solid #fff;border-radius:6px;padding:1px 5px;font-size:11px;font-weight:700;white-space:nowrap;box-shadow:0 2px 6px rgba(0,0,0,0.35)">⛏️ ${s.name}</div>`,
+      iconAnchor: [12, 12]
+    });
+    const m = L.marker([s.lat, s.lon], { icon });
+    const visitsHtml = (s.matchedVisits || []).slice(0, 6).map(v => `${v.date} (${v.minDistM}m, HR ${v.avgHr || "--"})`).join("<br/>") || "暂无轨迹命中";
+    m.bindPopup(
+      `<div style="min-width:220px;font-size:12px">` +
+      `<strong>⛏️ ${s.name}</strong> ${s.mineralType ? "[" + s.mineralType + "]" : ""}<br/>` +
+      `坐标: ${s.lat.toFixed(5)}, ${s.lon.toFixed(5)}<br/>` +
+      `${s.licenseNo ? "证号: " + s.licenseNo + "<br/>" : ""}` +
+      `${s.gradeNotes ? "备注: " + s.gradeNotes + "<br/>" : ""}` +
+      `<div style="margin-top:4px;color:#374151"><strong>历史轨迹命中 (${s.matchedTrackCount}次):</strong><br/>${visitsHtml}</div>` +
+      `</div>`
+    );
+    m.addTo(mineGroup);
+    bounds.push([s.lat, s.lon]);
+  });
+
+  if (fitView && bounds.length > 0) {
+    map.fitBounds(bounds, { padding: [26, 26], maxZoom: 13 });
+  }
+}
+
+function renderList() {
+  const el = document.getElementById("sideList");
+  el.innerHTML = "";
+  if (STATE.tab === "tracks") {
+    STATE.tracks.forEach(t => {
+      const div = document.createElement("div");
+      div.className = "item" + (STATE.activeTrackId === t.trackId ? " active" : "");
+      const mBadges = (t.matchedMineSites || []).map(ms => `<span class="badge badge-mine">⛏️ ${ms.name}</span>`).join(" ");
+      const oBadge = t.osrmStats ? `<span class="badge badge-osrm">贴路 ${t.osrmStats.matchedPct}% / 越野 ${t.osrmStats.offRoadPct}%</span>` : "";
+      div.innerHTML =
+        `<div class="item-title"><span>${(t.startUtc || "").slice(0,10)} · ${t.sport}</span><span>${t.distanceKm} km</span></div>` +
+        `<div class="item-meta"><span>${t.durationMin}m</span><span>HR ${t.avgHr || "--"}/${t.maxHr || "--"}</span><span>${t.region}</span>${oBadge}${mBadges}</div>`;
+      div.onclick = () => selectTrack(t);
+      el.appendChild(div);
+    });
+  } else if (STATE.tab === "clusters") {
+    STATE.clusters.forEach(c => {
+      const div = document.createElement("div");
+      div.className = "item";
+      const prov = c.provider ? `<span class="badge">${c.provider}</span>` : "";
+      div.innerHTML =
+        `<div class="item-title"><span>${c.placeName || ("驻点 #" + c.clusterId)}</span><span>${c.visitCount}次</span></div>` +
+        `<div class="item-meta"><span>${c.lat.toFixed(4)}, ${c.lon.toFixed(4)}</span><span>${(c.firstSeenUtc || "").slice(0,10)}..${(c.lastSeenUtc || "").slice(0,10)}</span>${prov}</div>`;
+      div.onclick = () => { map.setView([c.lat, c.lon], 14); };
+      el.appendChild(div);
+    });
+  } else {
+    if (!STATE.mineSites.length) {
+      el.innerHTML = `<div style="padding:16px;color:#6b7280;font-size:12px">尚未导入矿点。点击上方「⛏️ 导入矿点文件」上传 KML/KMZ/GPX/CSV，或在高频驻点中点击「标定为矿点」。</div>`;
+      return;
+    }
+    STATE.mineSites.forEach(s => {
+      const div = document.createElement("div");
+      div.className = "item";
+      div.innerHTML =
+        `<div class="item-title"><span>⛏️ ${s.name}</span><span>命中 ${s.matchedTrackCount} 轨</span></div>` +
+        `<div class="item-meta"><span>${s.mineralType || "未填矿种"}</span><span>${s.lat.toFixed(4)}, ${s.lon.toFixed(4)}</span></div>`;
+      div.onclick = () => { map.setView([s.lat, s.lon], 13); };
+      el.appendChild(div);
+    });
+  }
+}
+
+function selectTrack(t) {
+  STATE.activeTrackId = t.trackId;
+  highlightGroup.clearLayers();
+  if (t.polyline && t.polyline.length >= 2) {
+    const rawLine = L.polyline(t.polyline, { color: "#dc2626", weight: 3.5, dashArray: "6 5", opacity: 0.9 }).addTo(highlightGroup);
+    map.fitBounds(rawLine.getBounds(), { padding: [36, 36], maxZoom: 15 });
+  }
+  const card = document.getElementById("detailCard");
+  const osrmTxt = t.osrmStats
+    ? `贴路率 <strong>${t.osrmStats.matchedPct}%</strong> · 野外无路越野段 <strong>${t.osrmStats.offRoadPct}%</strong> · 中位偏离 ${t.osrmStats.medianSnapOffsetM ?? "--"}m`
+    : "尚未做 OSRM 几何贴路";
+  const mineTxt = (t.matchedMineSites || []).map(m => `${m.name}(${m.minDistM}m)`).join("、") || "无";
+  card.innerHTML =
+    `<h4><span>${(t.startUtc || "").slice(0,16).replace("T"," ")} · ${t.sport}</span><button onclick="document.getElementById('detailCard').style.display='none'">×</button></h4>` +
+    `<div>里程 <strong>${t.distanceKm} km</strong> · 时长 <strong>${t.durationMin}m</strong> · 爬升 ${t.ascentM ?? "--"}m</div>` +
+    `<div>心率 均 <strong>${t.avgHr ?? "--"}</strong> / 峰 <strong>${t.maxHr ?? "--"}</strong> · 关联矿点: ${mineTxt}</div>` +
+    `<div style="margin-top:4px;color:#374151" id="osrmLine">${osrmTxt}</div>` +
+    `<div class="row" style="margin-top:8px">` +
+    `<button class="primary" onclick="runOsrmSnap('${t.trackId}')">🛣️ OSRM 贴路去噪(保留越野矿道)</button>` +
+    `<a href="https://www.google.com/maps/search/?api=1&query=${t.startLat},${t.startLon}" target="_blank" style="font-size:12px">起点地图 ↗</a>` +
+    `</div>`;
+  card.style.display = "block";
+  renderList();
+}
+
+async function runOsrmSnap(trackId) {
+  toast("正在调用 OSRM 路网贴合（野外矿道自动保真）...");
+  const res = await apiPost("/api/tracks/snap-osrm", { trackId });
+  if (!res.ok) { toast("OSRM 贴路失败: " + (res.error || "network")); return; }
+  if (res.snappedPolyline && res.snappedPolyline.length >= 2) {
+    L.polyline(res.snappedPolyline, { color: "#2563eb", weight: 4, opacity: 0.9 }).addTo(highlightGroup);
+  }
+  (res.offRoadSegments || []).forEach(seg => {
+    if (seg.length >= 2) {
+      L.polyline(seg, { color: "#f97316", weight: 5, opacity: 0.95 }).addTo(highlightGroup);
+    }
+  });
+  const st = res.stats || {};
+  document.getElementById("osrmLine").innerHTML =
+    `贴路 <strong>${st.matchedPct}%</strong> · 野外无路越野段 <strong style="color:#ea580c">${st.offRoadPct}%</strong> · 里程 ${st.rawKm}→${st.snappedKm} km`;
+  toast(`贴路完成：道路 ${st.matchedPct}%，保真越野段 ${st.offRoadPct}%`);
+}
+
+window.openClusterMineModal = function(clusterId) {
+  const c = STATE.clusters.find(x => x.clusterId === clusterId);
+  if (!c) return;
+  STATE.modalClusterId = clusterId;
+  document.getElementById("modalTitle").textContent = `标定驻点 #${clusterId} (${c.visitCount}次)`;
+  document.getElementById("mName").value = c.placeName || "";
+  document.getElementById("mLat").value = c.lat.toFixed(6);
+  document.getElementById("mLon").value = c.lon.toFixed(6);
+  document.getElementById("mMineral").value = "";
+  document.getElementById("mLicense").value = "";
+  document.getElementById("mNotes").value = c.notes || "";
+  document.getElementById("mineModal").style.display = "flex";
+};
+
+document.getElementById("btnAddMine").onclick = () => {
+  STATE.modalClusterId = null;
+  const ctr = map.getCenter();
+  document.getElementById("modalTitle").textContent = "新增莫桑比克/野外矿点";
+  document.getElementById("mName").value = "";
+  document.getElementById("mLat").value = ctr.lat.toFixed(6);
+  document.getElementById("mLon").value = ctr.lng.toFixed(6);
+  document.getElementById("mMineral").value = "";
+  document.getElementById("mLicense").value = "";
+  document.getElementById("mNotes").value = "";
+  document.getElementById("mineModal").style.display = "flex";
+};
+document.getElementById("mCancel").onclick = () => { document.getElementById("mineModal").style.display = "none"; };
+document.getElementById("mSave").onclick = async () => {
+  const name = document.getElementById("mName").value.trim();
+  const lat = parseFloat(document.getElementById("mLat").value);
+  const lon = parseFloat(document.getElementById("mLon").value);
+  const mineralType = document.getElementById("mMineral").value.trim();
+  const licenseNo = document.getElementById("mLicense").value.trim();
+  const gradeNotes = document.getElementById("mNotes").value.trim();
+  if (!name || isNaN(lat) || isNaN(lon)) { toast("请填写名称与有效经纬度"); return; }
+  let res;
+  if (STATE.modalClusterId) {
+    res = await apiPost("/api/tracks/clusters/label", {
+      clusterId: STATE.modalClusterId, customLabel: name, siteCategory: mineralType ? "mine_site" : "place",
+      notes: gradeNotes, promoteToMineSite: true, mineralType
+    });
+  } else {
+    res = await apiPost("/api/tracks/mines/upsert", { name, lat, lon, mineralType, licenseNo, gradeNotes });
+  }
+  document.getElementById("mineModal").style.display = "none";
+  toast(res.ok ? "矿点已保存并完成历史轨迹空间匹配" : ("保存失败: " + res.error));
+  loadData(false);
+};
+
+document.getElementById("btnImportMine").onclick = () => document.getElementById("mineFileInput").click();
+document.getElementById("mineFileInput").onchange = async (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  toast("正在解析并叠加矿点文件: " + file.name);
+  const buf = await file.arrayBuffer();
+  const r = await fetch("/api/tracks/mines/import?filename=" + encodeURIComponent(file.name), {
+    method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: buf
+  });
+  const res = await r.json();
+  e.target.value = "";
+  if (res.ok) {
+    toast(`导入 ${res.imported} 个矿点，关联命中 ${res.crossMatch.linkedTrackPairs} 次历史轨迹`);
+    loadData(false);
+  } else {
+    toast("导入失败: " + (res.error || "格式不支持"));
+  }
+};
+
+document.getElementById("btnCalibrate").onclick = async () => {
+  const reg = document.getElementById("fRegion").value;
+  toast("正在批量标定高频驻点（优先 Gemini Maps，无 Key 自动降级 OSM）...", 6000);
+  const res = await apiPost("/api/tracks/clusters/calibrate", { region: reg, minVisits: 3, maxItems: 15, provider: "auto" });
+  if (res.ok) {
+    toast(`标定完成 (${res.provider}): 更新 ${res.updatedCount} 个驻点`);
+    loadData(false);
+  } else {
+    toast("标定失败: " + (res.error || "unknown"));
+  }
+};
+
+document.querySelectorAll(".tab").forEach(el => {
+  el.onclick = () => {
+    document.querySelectorAll(".tab").forEach(x => x.classList.remove("active"));
+    el.classList.add("active");
+    STATE.tab = el.dataset.tab;
+    renderList();
+  };
+});
+["fRegion", "fYear", "fCat"].forEach(id => {
+  document.getElementById(id).onchange = () => loadData(true);
+});
+
+loadData(true);
+</script>
+</body>
+</html>

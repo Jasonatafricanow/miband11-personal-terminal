@@ -1645,15 +1645,27 @@ def append_mobile_timeline_events(config: Config, events: list[dict[str, Any]]) 
             deduped += 1
             continue
         seen_keys.add(key)
+        lat_v = round(float(ev["lat"]), 5) if ev.get("lat") is not None else None
+        lon_v = round(float(ev["lon"]), 5) if ev.get("lon") is not None else None
+        place_v = str(ev.get("place") or "")[:48]
+        if not place_v and lat_v is not None and lon_v is not None:
+            try:
+                from .geo_calibration import lookup_calibrated_place
+
+                hit = lookup_calibrated_place(config.archive_dir, lat_v, lon_v)
+                if hit and hit.get("name"):
+                    place_v = str(hit["name"])[:48]
+            except Exception:
+                pass
         rec = {
             "tsMs": ts_ms,
             "kind": kind,  # wifi_home_exit, wifi_home_enter, geofence_enter, geofence_exit, activity, note
             "label": str(ev.get("label") or "")[:48],
-            "place": str(ev.get("place") or "")[:48],
+            "place": place_v,
             "activity": str(ev.get("activity") or "")[:24],  # STILL, WALKING, RUNNING, IN_VEHICLE, ON_BICYCLE
             "wifiSsid": str(ev.get("wifiSsid") or "")[:40],
-            "lat": round(float(ev["lat"]), 5) if ev.get("lat") is not None else None,
-            "lon": round(float(ev["lon"]), 5) if ev.get("lon") is not None else None,
+            "lat": lat_v,
+            "lon": lon_v,
         }
         rows_to_write.append(json.dumps(rec, ensure_ascii=False, separators=(",", ":")))
         accepted += 1

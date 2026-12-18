@@ -1,0 +1,204 @@
+"""Unit tests for geo_calibration (WGS84/GCJ02, off-road-aware OSRM, Gemini Maps, mine-site importer)."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+
+from miband_sync.config import Config
+from miband_sync.geo_calibration import (
+    batch_calibrate_clusters,
+    build_tracks_overview,
+    calibrate_coord_gemini_maps,
+    ensure_vault_schema,
+    gcj02_to_wgs84,
+    haversine_m,
+    import_mine_sites_bytes,
+    lookup_calibrated_place,
+    parse_coord_value,
+    resolve_vault_dir,
+    snap_points_osrm,
+    update_cluster_label,
+    wgs84_to_gcj02,
+)
+from miband_sync.mobile_bridge import append_mobile_timeline_events
+
+
+def test_wgs84_gcj02_and_dms_parsing() -> None:
+    # China mainland coordinate transforms & inverts accurately (<1m)
+    lat_c, lon_c = 30.274100, 120.155100
+    glat, glon = wgs84_to_gcj02(lat_c, lon_c)
+    assert haversine_m(lat_c, lon_c, glat, glon) > 200.0
+    wlat, wlon = gcj02_to_wgs84(glat, glon)
+    assert haversine_m(lat_c, lon_c, wlat, wlon) < 1.0
+
+    # Overseas (southern Africa) MUST stay pure WGS-84 (0m shift)
+    lat_o, lon_o = -25.969200, 32.589200
+    assert wgs84_to_gcj02(lat_o, lon_o) == (lat_o, lon_o)
+    assert gcj02_to_wgs84(lat_o, lon_o) == (lat_o, lon_o)
+
+    # DMS & decimal coordinate parsing
+    assert abs(parse_coord_value("25°58'09.1\"S") - (-25.969194)) < 0.001
+    assert abs(parse_coord_value("32°35'21.1\"E") - 32.589194) < 0.001
+    assert parse_coord_value("-25.9692") == -25.9692
+
+
+def test_osrm_snap_preserves_off_road_exploration_tracks() -> None:
+    # 2 on-road points followed by 3 off-road field-approach points
+    pts = [
+        (1700000000, -25.9600, 32.5800),
+        (1700000030, -25.9610, 32.5805),
+        (1700000060, -25.9650, 32.5850),
+        (1700000090, -25.9660, 32.5860),
+        (1700000120, -25.9670, 32.5870),
+    ]
+
+    def fake_osrm(url: str):
+        return {
+            "code": "Ok",
+            "tracepoints": [
+                {"location": [32.58005, -25.96002], "distance": 6.0},
+                {"location": [32.58055, -25.96102], "distance": 7.5},
+                {"location": [32.56000, -25.96500], "distance": 1600.0},  # >60m -> must NOT warp!
+                None,  # unmapped bush track
+                None,
+            ],
+        }
+
+    res = snap_points_osrm(pts, profile="driving", off_road_threshold_m=60.0, http_get_fn=fake_osrm)
+    assert res["ok"] is True
+    assert res["matchedPts"] == 2
+    assert res["offRoadPts"] == 3
+    assert res["matchedPct"] == 40.0
+    assert res["offRoadPct"] == 60.0
+    # Verify off-road point #3 kept raw WGS-84 (-25.9650, 32.5850), NOT snapped to 32.5600!
+    assert res["snappedPolyline"][2] == [-25.965, 32.585]
+    assert len(res["offRoadSegments"]) == 1
+    assert len(res["offRoadSegments"][0]) == 3
+
+
+def test_gemini_maps_grounding_and_osm_fallback(tmp_path: Path) -> None:
+    def fake_gemini(url: str, body: dict):
+        assert "tools" in body and body["tools"][0] == {"google_maps": {}}
+        assert abs(body["toolConfig"]["retrievalConfig"]["latLng"]["latitude"] - (-25.9692)) < 1e-4
+        return {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "text": json.dumps(
+                                    {
+                                        "place_name": "示例海岸大道",
+                                        "place_type": "landmark",
+                                        "province_city": "Maputo",
+                                        "summary": "靠近海滨主干道与港口区域",
+                                    },
+                                    ensure_ascii=False,
+                                )
+                            }
+                        ]
+                    },
+                    "groundingMetadata": {
+                        "groundingChunks": [
+                            {"maps": {"title": "Av. Marginal", "uri": "https://maps.google.com/?cid=123", "placeId": "p1"}}
+                        ]
+                    },
+                }
+            ]
+        }
+
+    g_res = calibrate_coord_gemini_maps(-25.9692, 32.5892, api_key="test-key", http_post_fn=fake_gemini)
+    assert g_res["ok"] is True
+    assert g_res["provider"] == "gemini_google_maps"
+    assert g_res["placeName"] == "示例海岸大道"
+    assert g_res["mapsUri"] == "https://maps.google.com/?cid=123"
+
+    # Batch calibrate falls back to OSM when no Gemini key is provided
+    vault = resolve_vault_dir(tmp_path)
+    db_path = ensure_vault_schema(vault)
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "INSERT INTO stay_point_clusters (center_lat,center_lon,region,needs_gcj02,visit_count,first_seen_utc,last_seen_utc) VALUES (?,?,?,?,?,?,?)",
+        (-25.969, 32.589, "mozambique", 0, 8, "2020-01-01T00:00:00Z", "2023-09-30T00:00:00Z"),
+    )
+    conn.commit()
+    conn.close()
+
+    def fake_osm(url: str):
+        return {
+            "name": "Sample Coastal Plaza",
+            "display_name": "Sample Coastal Plaza, Maputo, Mozambique",
+            "category": "place",
+            "address": {"state": "Maputo", "town": "Maputo", "country": "Mozambique"},
+        }
+
+    b_res = batch_calibrate_clusters(vault, provider="osm", sleep_sec=0.0, http_get_fn=fake_osm)
+    assert b_res["ok"] is True
+    assert b_res["updatedCount"] == 1
+    assert "Maputo" in b_res["updated"][0]["placeName"]
+
+
+def test_mine_site_import_cross_match_and_live_timeline_lookup(tmp_path: Path) -> None:
+    cfg = Config.from_env(base_dir=tmp_path)
+    vault = resolve_vault_dir(cfg.archive_dir)
+    db_path = ensure_vault_schema(vault)
+
+    # Seed one synthetic archived field track passing near (-25.969, 32.589)
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        """
+        INSERT INTO tracks (
+            track_id, sha256, source, orig_filename, start_utc, end_utc, year, sport, category,
+            duration_min, distance_km, avg_hr, max_hr, point_count,
+            start_lat, start_lon, end_lat, end_lon, min_lat, max_lat, min_lon, max_lon,
+            region, needs_gcj02, gpx_rel_path, simplified_polyline_json
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        """,
+        (
+            "trk001", "sha001", "garmin_cloud_fit", "test.fit", "2023-09-28T08:00:00Z", "2023-09-28T11:00:00Z",
+            2023, "tactical", "travel_drive", 180.0, 42.5, 96, 128, 300,
+            -25.969, 32.589, -25.975, 32.595, -25.975, -25.969, 32.589, 32.595,
+            "mozambique", 0, "gpx/test.gpx", json.dumps([[-25.9692, 32.5891], [-25.973, 32.593]]),
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+    # Import CSV with DMS coordinates
+    csv_data = (
+        "矿点名称,纬度,经度,矿种,证号,品位备注\n"
+        "示例野外点A,25°58'09.1\"S,32°35'20.8\"E,测试矿种,DEMO-001,合成测试点位\n"
+    ).encode("utf-8")
+    imp = import_mine_sites_bytes(vault, "prospects.csv", csv_data)
+    assert imp["ok"] is True
+    assert imp["imported"] == 1
+    assert imp["crossMatch"]["linkedTrackPairs"] == 1
+
+    # Import KML placemark
+    kml_data = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <kml xmlns="http://www.opengis.net/kml/2.2"><Document>
+      <Placemark><name>KML Sample Point</name><description>Synthetic demo point</description>
+      <Point><coordinates>32.5930,-25.9730,0</coordinates></Point></Placemark>
+    </Document></kml>"""
+    imp2 = import_mine_sites_bytes(vault, "pits.kml", kml_data)
+    assert imp2["ok"] is True
+    assert imp2["crossMatch"]["linkedTrackPairs"] == 2
+
+    # Verify overview includes both sites linked onto trk001
+    ov = build_tracks_overview(vault, region="mozambique")
+    assert ov["ok"] is True
+    assert len(ov["mineSites"]) == 2
+    assert len(ov["tracks"][0]["matchedMineSites"]) == 2
+
+    # Verify live outing event auto-resolves place name from calibrated mine_sites!
+    hit = lookup_calibrated_place(cfg.archive_dir, -25.9691, 32.5891)
+    assert hit is not None and hit["name"] == "示例野外点A"
+
+    append_mobile_timeline_events(
+        cfg,
+        [{"tsMs": 1797550000000, "kind": "geofence_enter", "lat": -25.9691, "lon": 32.5891}],
+    )
+    saved = json.loads((cfg.data_dir / "mobile_timeline.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    assert saved["place"] == "示例野外点A"
