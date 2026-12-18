@@ -122,8 +122,10 @@
     <div class="legend">
       <span><i class="dot" style="background:#0f766e"></i>运动轨迹</span>
       <span><i class="dot" style="background:#2563eb"></i>探查/出行</span>
-      <span><i class="dot" style="background:#f97316"></i>OSRM野外无路越野段</span>
-      <span><i class="dot" style="background:#eab308"></i>矿点/驻点</span>
+      <span><i class="dot" style="background:#f97316"></i>OSRM越野段</span>
+      <span><i class="dot" style="background:#d97706"></i>公开矿点(USGS/Mindat)</span>
+      <span><i class="dot" style="background:#dc2626"></i>我的自定义标定</span>
+      <span style="color:#6b7280">💡 卫星图右键可直接落点标定</span>
     </div>
     <div class="detail-card" id="detailCard"></div>
   </div>
@@ -131,20 +133,32 @@
 
 <div class="modal-bg" id="mineModal">
   <div class="modal">
-    <div style="font-weight:700;font-size:15px" id="modalTitle">新增 / 标定矿点</div>
-    <label>名称<input type="text" id="mName" placeholder="例如：野外探查点 #1 / 常去地点" /></label>
+    <div style="font-weight:700;font-size:15px" id="modalTitle">新增 / 自定义标定矿点</div>
+    <label>名称<input type="text" id="mName" placeholder="例如：野外探查点 #1 / 常去地标" /></label>
     <div class="row">
-      <label style="flex:1">纬度 (WGS-84)<input type="text" id="mLat" placeholder="-25.9692" /></label>
-      <label style="flex:1">经度 (WGS-84)<input type="text" id="mLon" placeholder="32.5892" /></label>
+      <label style="flex:1">纬度 (WGS-84)<input type="text" id="mLat" placeholder="-25.96920" /></label>
+      <label style="flex:1">经度 (WGS-84)<input type="text" id="mLon" placeholder="32.58920" /></label>
     </div>
     <div class="row">
-      <label style="flex:1">矿种<input type="text" id="mMineral" placeholder="金 / 锂 / 钽 / 宝石 / 重砂" /></label>
-      <label style="flex:1">矿权/探矿证号<input type="text" id="mLicense" placeholder="可选" /></label>
+      <label style="flex:1">矿种<input type="text" id="mMineral" placeholder="钽 / 锂 / 铍 / 石墨 / 红宝石 / 重砂" /></label>
+      <label style="flex:1">分类状态
+        <select id="mStatus">
+          <option value="prospect">我的探查点 (prospect)</option>
+          <option value="sampled">已采样 (sampled)</option>
+          <option value="active">在采/重点矿区 (active)</option>
+          <option value="public_ref">公开矿点参考 (public_ref)</option>
+          <option value="archived">归档 (archived)</option>
+        </select>
+      </label>
     </div>
-    <label>品位 / 现场采样备注<input type="text" id="mNotes" placeholder="岩性、品位、道路通行条件..." /></label>
-    <div class="row" style="justify-content:flex-end;margin-top:4px">
-      <button id="mCancel">取消</button>
-      <button class="primary" id="mSave">保存并匹配历史轨迹</button>
+    <label>矿权 / 探矿证号<input type="text" id="mLicense" placeholder="可选（例如 USGS 编号或探矿证号）" /></label>
+    <label>品位 / 地质与现场备注<input type="text" id="mNotes" placeholder="岩性、品位、矿坑方位、通行条件..." /></label>
+    <div class="row" style="justify-content:space-between;margin-top:4px">
+      <button id="mDelete" style="color:#dc2626;border-color:#fecaca;display:none">🗑️ 删除此点</button>
+      <div class="row">
+        <button id="mCancel">取消</button>
+        <button class="primary" id="mSave">保存并匹配历史轨迹</button>
+      </div>
     </div>
   </div>
 </div>
@@ -167,7 +181,11 @@ const highlightGroup = L.layerGroup().addTo(map);
 const clusterGroup = L.layerGroup().addTo(map);
 const mineGroup = L.layerGroup().addTo(map);
 
-let STATE = { tracks: [], clusters: [], mineSites: [], summary: {}, tab: "tracks", activeTrackId: null, modalClusterId: null };
+let STATE = { tracks: [], clusters: [], mineSites: [], summary: {}, tab: "tracks", mineFilter: "all", activeTrackId: null, modalClusterId: null, modalSiteId: null };
+
+function esc(s) {
+  return String(s || "").replace(/[&<>"']/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
+}
 
 function toast(msg, ms = 3200) {
   const el = document.getElementById("toast");
@@ -211,7 +229,7 @@ async function loadData(fitView = true) {
   }
 
   const gBadge = STATE.summary.geminiMapsReady
-    ? '<span class="pill pill-ok">Gemini Maps 已就绪</span>'
+    ? '<span class="pill pill-ok">Gemini + OSM 混合标定已就绪</span>'
     : '<span class="pill pill-warn">OSM 免费标定 (未配 GEMINI_API_KEY)</span>';
   document.getElementById("statsBar").innerHTML =
     `<span>轨迹 <strong>${STATE.summary.totalTracks}</strong> 条</span>` +
@@ -264,24 +282,33 @@ function renderMap(fitView) {
   });
 
   STATE.mineSites.forEach(s => {
+    const isPub = s.status === "public_ref";
+    const isHit = (s.matchedTrackCount || 0) > 0;
+    const bg = isPub ? (isHit ? "#d97706" : "#64748b") : "#dc2626";
+    const prefix = isPub ? (isHit ? "⛏️" : "○") : "📍";
     const icon = L.divIcon({
       className: "",
-      html: `<div style="background:#dc2626;color:#fff;border:2px solid #fff;border-radius:6px;padding:1px 5px;font-size:11px;font-weight:700;white-space:nowrap;box-shadow:0 2px 6px rgba(0,0,0,0.35)">⛏️ ${s.name}</div>`,
+      html: `<div style="background:${bg};color:#fff;border:2px solid #fff;border-radius:6px;padding:1px 5px;font-size:11px;font-weight:700;white-space:nowrap;box-shadow:0 2px 6px rgba(0,0,0,0.35);opacity:${isPub && !isHit ? 0.78 : 1}">${prefix} ${esc(s.name)}</div>`,
       iconAnchor: [12, 12]
     });
     const m = L.marker([s.lat, s.lon], { icon });
-    const visitsHtml = (s.matchedVisits || []).slice(0, 6).map(v => `${v.date} (${v.minDistM}m, HR ${v.avgHr || "--"})`).join("<br/>") || "暂无轨迹命中";
+    const visitsHtml = (s.matchedVisits || []).slice(0, 6).map(v => `${v.date} (${v.minDistM}m, HR ${v.avgHr || "--"})`).join("<br/>") || "暂无轨迹直接命中";
+    const tagTxt = isPub ? "公开参考矿点" : "我的自定义标定";
     m.bindPopup(
-      `<div style="min-width:220px;font-size:12px">` +
-      `<strong>⛏️ ${s.name}</strong> ${s.mineralType ? "[" + s.mineralType + "]" : ""}<br/>` +
+      `<div style="min-width:230px;font-size:12px">` +
+      `<strong>${prefix} ${esc(s.name)}</strong> <span class="badge">${tagTxt}</span><br/>` +
+      `${s.mineralType ? "矿种: <strong>" + esc(s.mineralType) + "</strong><br/>" : ""}` +
       `坐标: ${s.lat.toFixed(5)}, ${s.lon.toFixed(5)}<br/>` +
-      `${s.licenseNo ? "证号: " + s.licenseNo + "<br/>" : ""}` +
-      `${s.gradeNotes ? "备注: " + s.gradeNotes + "<br/>" : ""}` +
+      `${s.licenseNo ? "编号/证号: " + esc(s.licenseNo) + "<br/>" : ""}` +
+      `${s.gradeNotes ? "地质/备注: " + esc(s.gradeNotes) + "<br/>" : ""}` +
       `<div style="margin-top:4px;color:#374151"><strong>历史轨迹命中 (${s.matchedTrackCount}次):</strong><br/>${visitsHtml}</div>` +
-      `</div>`
+      `<div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap">` +
+      `<a href="https://www.google.com/maps/search/?api=1&query=${s.lat},${s.lon}" target="_blank">Google Maps ↗</a>` +
+      `<button onclick="openEditMineModal('${s.siteId}')">✏️ ${isPub ? "转为自定义标定" : "编辑此矿点"}</button>` +
+      `</div></div>`
     );
     m.addTo(mineGroup);
-    bounds.push([s.lat, s.lon]);
+    if (isHit || !isPub) bounds.push([s.lat, s.lon]);
   });
 
   if (fitView && bounds.length > 0) {
@@ -316,16 +343,41 @@ function renderList() {
       el.appendChild(div);
     });
   } else {
-    if (!STATE.mineSites.length) {
-      el.innerHTML = `<div style="padding:16px;color:#6b7280;font-size:12px">尚未导入矿点。点击上方「⛏️ 导入矿点文件」上传 KML/KMZ/GPX/CSV，或在高频驻点中点击「标定为矿点」。</div>`;
+    const bar = document.createElement("div");
+    bar.className = "row";
+    bar.style.marginBottom = "4px";
+    [["all", "全部"], ["hit", "已命中轨迹"], ["custom", "我的自定义"], ["public_ref", "公开参考"]].forEach(([k, lbl]) => {
+      const b = document.createElement("button");
+      b.textContent = lbl;
+      if (STATE.mineFilter === k) b.className = "primary";
+      b.onclick = () => { STATE.mineFilter = k; renderList(); };
+      bar.appendChild(b);
+    });
+    el.appendChild(bar);
+    const filtered = STATE.mineSites.filter(s => {
+      if (STATE.mineFilter === "hit") return (s.matchedTrackCount || 0) > 0;
+      if (STATE.mineFilter === "custom") return s.status !== "public_ref";
+      if (STATE.mineFilter === "public_ref") return s.status === "public_ref";
+      return true;
+    });
+    if (!filtered.length) {
+      const empty = document.createElement("div");
+      empty.style.cssText = "padding:16px;color:#6b7280;font-size:12px";
+      empty.textContent = "当前筛选下暂无矿点。可点击上方「⛏️ 导入矿点文件」，或在卫星图右键任意位置直接自定义落点。";
+      el.appendChild(empty);
       return;
     }
-    STATE.mineSites.forEach(s => {
+    filtered.forEach(s => {
       const div = document.createElement("div");
       div.className = "item";
+      const isPub = s.status === "public_ref";
+      const badge = isPub
+        ? '<span class="badge" style="background:#fef3c7;color:#92400e">公开参考</span>'
+        : '<span class="badge" style="background:#fee2e2;color:#991b1b">我的标定</span>';
+      const minD = (s.matchedVisits && s.matchedVisits.length) ? `最近 ${Math.min(...s.matchedVisits.map(v => v.minDistM))}m` : "";
       div.innerHTML =
-        `<div class="item-title"><span>⛏️ ${s.name}</span><span>命中 ${s.matchedTrackCount} 轨</span></div>` +
-        `<div class="item-meta"><span>${s.mineralType || "未填矿种"}</span><span>${s.lat.toFixed(4)}, ${s.lon.toFixed(4)}</span></div>`;
+        `<div class="item-title"><span>${isPub ? "⛏️" : "📍"} ${esc(s.name)}</span><span>${s.matchedTrackCount ? ("命中 " + s.matchedTrackCount + " 轨") : "未命中"}</span></div>` +
+        `<div class="item-meta">${badge}<span>${esc(s.mineralType || "未填矿种")}</span>${minD ? "<span>" + minD + "</span>" : ""}<button style="margin-left:auto;padding:1px 6px;font-size:11px" onclick="event.stopPropagation();openEditMineModal('${s.siteId}')">✏️ 标定</button></div>`;
       div.onclick = () => { map.setView([s.lat, s.lon], 13); };
       el.appendChild(div);
     });
@@ -379,34 +431,74 @@ window.openClusterMineModal = function(clusterId) {
   const c = STATE.clusters.find(x => x.clusterId === clusterId);
   if (!c) return;
   STATE.modalClusterId = clusterId;
-  document.getElementById("modalTitle").textContent = `标定驻点 #${clusterId} (${c.visitCount}次)`;
+  STATE.modalSiteId = null;
+  document.getElementById("modalTitle").textContent = `标定高频驻点 #${clusterId} (${c.visitCount}次)`;
   document.getElementById("mName").value = c.placeName || "";
   document.getElementById("mLat").value = c.lat.toFixed(6);
   document.getElementById("mLon").value = c.lon.toFixed(6);
   document.getElementById("mMineral").value = "";
+  document.getElementById("mStatus").value = "prospect";
   document.getElementById("mLicense").value = "";
   document.getElementById("mNotes").value = c.notes || "";
+  document.getElementById("mDelete").style.display = "none";
   document.getElementById("mineModal").style.display = "flex";
 };
 
-document.getElementById("btnAddMine").onclick = () => {
+window.openEditMineModal = function(siteId) {
+  const s = STATE.mineSites.find(x => x.siteId === siteId);
+  if (!s) return;
   STATE.modalClusterId = null;
-  const ctr = map.getCenter();
-  document.getElementById("modalTitle").textContent = "新增莫桑比克/野外矿点";
-  document.getElementById("mName").value = "";
-  document.getElementById("mLat").value = ctr.lat.toFixed(6);
-  document.getElementById("mLon").value = ctr.lng.toFixed(6);
-  document.getElementById("mMineral").value = "";
-  document.getElementById("mLicense").value = "";
-  document.getElementById("mNotes").value = "";
+  STATE.modalSiteId = siteId;
+  document.getElementById("modalTitle").textContent = s.status === "public_ref" ? `自定义覆盖公开矿点: ${s.name}` : `编辑自定义矿点: ${s.name}`;
+  document.getElementById("mName").value = s.name || "";
+  document.getElementById("mLat").value = s.lat.toFixed(6);
+  document.getElementById("mLon").value = s.lon.toFixed(6);
+  document.getElementById("mMineral").value = s.mineralType || "";
+  document.getElementById("mStatus").value = s.status === "public_ref" ? "prospect" : (s.status || "prospect");
+  document.getElementById("mLicense").value = s.licenseNo || "";
+  document.getElementById("mNotes").value = s.gradeNotes || "";
+  document.getElementById("mDelete").style.display = "inline-block";
   document.getElementById("mineModal").style.display = "flex";
 };
+
+function openNewMineAt(lat, lon, titleText = "新增自定义矿点 / 探查落点") {
+  STATE.modalClusterId = null;
+  STATE.modalSiteId = null;
+  document.getElementById("modalTitle").textContent = titleText;
+  document.getElementById("mName").value = "";
+  document.getElementById("mLat").value = lat.toFixed(6);
+  document.getElementById("mLon").value = lon.toFixed(6);
+  document.getElementById("mMineral").value = "";
+  document.getElementById("mStatus").value = "prospect";
+  document.getElementById("mLicense").value = "";
+  document.getElementById("mNotes").value = "";
+  document.getElementById("mDelete").style.display = "none";
+  document.getElementById("mineModal").style.display = "flex";
+}
+
+map.on("contextmenu", (e) => {
+  openNewMineAt(e.latlng.lat, e.latlng.lng, "🛰️ 卫星图右键自定义落点标定");
+});
+
+document.getElementById("btnAddMine").onclick = () => {
+  const ctr = map.getCenter();
+  openNewMineAt(ctr.lat, ctr.lng);
+};
 document.getElementById("mCancel").onclick = () => { document.getElementById("mineModal").style.display = "none"; };
+document.getElementById("mDelete").onclick = async () => {
+  if (!STATE.modalSiteId) return;
+  if (!confirm("确认删除此矿点记录？")) return;
+  const res = await apiPost("/api/tracks/mines/delete", { siteId: STATE.modalSiteId });
+  document.getElementById("mineModal").style.display = "none";
+  toast(res.ok ? "矿点已删除并重新匹配轨迹" : ("删除失败: " + res.error));
+  loadData(false);
+};
 document.getElementById("mSave").onclick = async () => {
   const name = document.getElementById("mName").value.trim();
   const lat = parseFloat(document.getElementById("mLat").value);
   const lon = parseFloat(document.getElementById("mLon").value);
   const mineralType = document.getElementById("mMineral").value.trim();
+  const status = document.getElementById("mStatus").value;
   const licenseNo = document.getElementById("mLicense").value.trim();
   const gradeNotes = document.getElementById("mNotes").value.trim();
   if (!name || isNaN(lat) || isNaN(lon)) { toast("请填写名称与有效经纬度"); return; }
@@ -417,10 +509,10 @@ document.getElementById("mSave").onclick = async () => {
       notes: gradeNotes, promoteToMineSite: true, mineralType
     });
   } else {
-    res = await apiPost("/api/tracks/mines/upsert", { name, lat, lon, mineralType, licenseNo, gradeNotes });
+    res = await apiPost("/api/tracks/mines/upsert", { siteId: STATE.modalSiteId, name, lat, lon, mineralType, status, licenseNo, gradeNotes });
   }
   document.getElementById("mineModal").style.display = "none";
-  toast(res.ok ? "矿点已保存并完成历史轨迹空间匹配" : ("保存失败: " + res.error));
+  toast(res.ok ? "矿点标定已保存并刷新历史轨迹空间匹配" : ("保存失败: " + res.error));
   loadData(false);
 };
 

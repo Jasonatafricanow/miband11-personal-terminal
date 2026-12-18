@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import urllib.error
 from pathlib import Path
 
 from miband_sync.config import Config
@@ -11,6 +12,7 @@ from miband_sync.geo_calibration import (
     batch_calibrate_clusters,
     build_tracks_overview,
     calibrate_coord_gemini_maps,
+    delete_mine_site,
     ensure_vault_schema,
     gcj02_to_wgs84,
     haversine_m,
@@ -20,6 +22,7 @@ from miband_sync.geo_calibration import (
     resolve_vault_dir,
     snap_points_osrm,
     update_cluster_label,
+    upsert_mine_site,
     wgs84_to_gcj02,
 )
 from miband_sync.mobile_bridge import append_mobile_timeline_events
@@ -80,7 +83,7 @@ def test_osrm_snap_preserves_off_road_exploration_tracks() -> None:
 
 def test_gemini_maps_grounding_and_osm_fallback(tmp_path: Path) -> None:
     def fake_gemini(url: str, body: dict):
-        assert "tools" in body and body["tools"][0] == {"google_maps": {}}
+        assert "tools" in body and body["tools"][0] == {"googleMaps": {}}
         assert abs(body["toolConfig"]["retrievalConfig"]["latLng"]["latitude"] - (-25.9692)) < 1e-4
         return {
             "candidates": [
@@ -138,6 +141,45 @@ def test_gemini_maps_grounding_and_osm_fallback(tmp_path: Path) -> None:
     assert b_res["ok"] is True
     assert b_res["updatedCount"] == 1
     assert "Maputo" in b_res["updated"][0]["placeName"]
+
+    # Free-tier Gemini HTTP 429 on googleMaps tool automatically degrades to grounded OSM + Gemini Free!
+    def fake_gemini_free_429(url: str, body: dict):
+        if "tools" in body:
+            raise urllib.error.HTTPError(url, 429, "Quota exceeded", {}, None)
+        return {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "text": json.dumps(
+                                    {
+                                        "place_name": "马普托 · 海滨广场",
+                                        "place_type": "city_hub",
+                                        "summary": "基于OSM核实地址生成的无幻觉海滨城市标定",
+                                    },
+                                    ensure_ascii=False,
+                                )
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+
+    hyb = batch_calibrate_clusters(
+        vault,
+        provider="gemini",
+        gemini_api_key="free-key-mock",
+        sleep_sec=0.0,
+        force=True,
+        http_get_fn=fake_osm,
+        http_post_fn=fake_gemini_free_429,
+    )
+    assert hyb["ok"] is True
+    assert hyb["provider"] == "osm+gemini_free"
+    assert hyb["updatedCount"] == 1
+    assert hyb["updated"][0]["placeName"] == "马普托 · 海滨广场"
 
 
 def test_mine_site_import_cross_match_and_live_timeline_lookup(tmp_path: Path) -> None:
@@ -202,3 +244,27 @@ def test_mine_site_import_cross_match_and_live_timeline_lookup(tmp_path: Path) -
     )
     saved = json.loads((cfg.data_dir / "mobile_timeline.jsonl").read_text(encoding="utf-8").splitlines()[-1])
     assert saved["place"] == "示例野外点A"
+
+    # Public reference import + promote to custom + delete
+    pub_geo = json.dumps(
+        {
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "geometry": {"type": "Point", "coordinates": [32.5891, -25.9691]},
+                    "properties": {"name": "公开参考点", "mineral": "测试矿种", "notes": "USGS公开参考"},
+                }
+            ],
+        }
+    ).encode("utf-8")
+    imp_pub = import_mine_sites_bytes(vault, "public_ref.geojson", pub_geo, status="public_ref")
+    assert imp_pub["ok"] is True
+    ov2 = build_tracks_overview(vault, region="mozambique")
+    pub_site = next(s for s in ov2["mineSites"] if s["name"] == "公开参考点")
+    assert pub_site["status"] == "public_ref"
+
+    up = upsert_mine_site(vault, site_id=pub_site["siteId"], name="我的自定义矿点", lat=-25.9691, lon=32.5891, status="sampled")
+    assert up["ok"] is True
+    dl = delete_mine_site(vault, pub_site["siteId"])
+    assert dl["ok"] is True and dl["deleted"] == 1
