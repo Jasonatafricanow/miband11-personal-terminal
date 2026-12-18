@@ -25,6 +25,15 @@ from .config import Config
 from .desk_coach import DeskCoach, load_pc_presence, save_pc_presence
 from .football_bridge import build_football_dashboard_data, get_football_store
 from .football_store import analyze_gpx_bytes, build_quick_match_from_band_hr, generate_demo_gpx_bytes
+from .geo_calibration import (
+    batch_calibrate_clusters,
+    build_tracks_overview,
+    import_mine_sites_bytes,
+    resolve_vault_dir,
+    snap_vault_track_osrm,
+    update_cluster_label,
+    upsert_mine_site,
+)
 from .http_utils import JsonHttpHandlerMixin, serve_http_forever
 from .intervention_agent import (
     detect_physiological_anomalies,
@@ -63,6 +72,7 @@ from .sleep_calibrator import apply_sleep_calibration, find_sleep_start_for_date
 logger = logging.getLogger("miband_sync.web_console")
 
 _TEMPLATE_PATH = Path(__file__).with_name("web_assets") / "readiness_console.html"
+_TRACKS_MAP_PATH = Path(__file__).with_name("web_assets") / "tracks_map.html"
 MAX_CONSOLE_POST_BYTES = 25 * 1024 * 1024
 
 
@@ -70,6 +80,12 @@ MAX_CONSOLE_POST_BYTES = 25 * 1024 * 1024
 def load_console_html() -> str:
     """Load the externalized Porcelain Light readiness console HTML template."""
     return _TEMPLATE_PATH.read_text(encoding="utf-8")
+
+
+@lru_cache(maxsize=1)
+def load_tracks_map_html() -> str:
+    """Load the interactive GPS trajectory & mine-site exploration map HTML template."""
+    return _TRACKS_MAP_PATH.read_text(encoding="utf-8")
 
 
 def make_console_handler(config: Config, store: HealthRawStore):
@@ -121,6 +137,20 @@ def make_console_handler(config: Config, store: HealthRawStore):
 
             if path in ("/", "/football", "/console", "/index.html"):
                 self._send_bytes(200, load_console_html().encode("utf-8"), "text/html; charset=utf-8")
+                return
+            if path in ("/tracks", "/map", "/tracks-map"):
+                self._send_bytes(200, load_tracks_map_html().encode("utf-8"), "text/html; charset=utf-8")
+                return
+            if path == "/api/tracks/overview":
+                if not self._check_mobile_auth():
+                    self._send_json(401, {"ok": False, "error": "unauthorized"})
+                    return
+                reg = (qs.get("region") or [""])[0].strip()
+                yr_raw = (qs.get("year") or [""])[0].strip()
+                yr = int(yr_raw) if yr_raw.isdigit() else None
+                cat = (qs.get("category") or [""])[0].strip()
+                vault_dir = resolve_vault_dir(config.archive_dir)
+                self._send_json(200, build_tracks_overview(vault_dir, region=reg, year=yr, category=cat))
                 return
             if path == "/health":
                 self._send_json(200, {"ok": True, "service": "miband-web-console"})
@@ -471,6 +501,79 @@ def make_console_handler(config: Config, store: HealthRawStore):
                             auto_approve=bool(body.get("autoApprove", False)),
                             auto_commit=bool(body.get("autoCommit", False)),
                         )
+                    self._send_json(200 if res.get("ok") else 400, res)
+                    return
+
+                if path == "/api/tracks/snap-osrm":
+                    if not self._check_mobile_auth():
+                        self._send_json(401, {"ok": False, "error": "unauthorized"})
+                        return
+                    body = json.loads(raw.decode("utf-8"))
+                    tid = str(body.get("trackId") or "").strip()
+                    res = snap_vault_track_osrm(resolve_vault_dir(config.archive_dir), tid)
+                    self._send_json(200 if res.get("ok") else 400, res)
+                    return
+
+                if path == "/api/tracks/clusters/calibrate":
+                    if not self._check_mobile_auth():
+                        self._send_json(401, {"ok": False, "error": "unauthorized"})
+                        return
+                    body = json.loads(raw.decode("utf-8")) if raw else {}
+                    res = batch_calibrate_clusters(
+                        resolve_vault_dir(config.archive_dir),
+                        cluster_ids=body.get("clusterIds"),
+                        min_visits=int(body.get("minVisits") or 3),
+                        region=str(body.get("region") or ""),
+                        provider=str(body.get("provider") or "auto"),
+                        max_items=max(1, min(60, int(body.get("maxItems") or 20))),
+                        force=bool(body.get("force", False)),
+                    )
+                    self._send_json(200 if res.get("ok") else 400, res)
+                    return
+
+                if path == "/api/tracks/clusters/label":
+                    if not self._check_mobile_auth():
+                        self._send_json(401, {"ok": False, "error": "unauthorized"})
+                        return
+                    body = json.loads(raw.decode("utf-8"))
+                    res = update_cluster_label(
+                        resolve_vault_dir(config.archive_dir),
+                        cluster_id=int(body.get("clusterId") or 0),
+                        custom_label=str(body.get("customLabel") or ""),
+                        site_category=str(body.get("siteCategory") or ""),
+                        notes=str(body.get("notes") or ""),
+                        promote_to_mine_site=bool(body.get("promoteToMineSite", False)),
+                        mineral_type=str(body.get("mineralType") or ""),
+                    )
+                    self._send_json(200 if res.get("ok") else 400, res)
+                    return
+
+                if path == "/api/tracks/mines/upsert":
+                    if not self._check_mobile_auth():
+                        self._send_json(401, {"ok": False, "error": "unauthorized"})
+                        return
+                    body = json.loads(raw.decode("utf-8"))
+                    res = upsert_mine_site(
+                        resolve_vault_dir(config.archive_dir),
+                        name=str(body.get("name") or ""),
+                        lat=float(body.get("lat")),
+                        lon=float(body.get("lon")),
+                        mineral_type=str(body.get("mineralType") or ""),
+                        license_no=str(body.get("licenseNo") or ""),
+                        grade_notes=str(body.get("gradeNotes") or ""),
+                        status=str(body.get("status") or "prospect"),
+                        site_id=body.get("siteId"),
+                    )
+                    self._send_json(200 if res.get("ok") else 400, res)
+                    return
+
+                if path == "/api/tracks/mines/import":
+                    if not self._check_mobile_auth():
+                        self._send_json(401, {"ok": False, "error": "unauthorized"})
+                        return
+                    qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    fname = (qs.get("filename") or ["sites.kml"])[0]
+                    res = import_mine_sites_bytes(resolve_vault_dir(config.archive_dir), fname, raw)
                     self._send_json(200 if res.get("ok") else 400, res)
                     return
 
