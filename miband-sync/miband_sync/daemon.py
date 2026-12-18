@@ -442,13 +442,16 @@ async def handle_rpk_command(
             "medication": str(msg["medication"]),
             "amount": str(msg.get("amount") or "1份"),
         }
-        if msg.get("eventId") or msg.get("event_id"):
-            dose_kwargs["event_id"] = str(msg.get("eventId") or msg.get("event_id"))
-        if msg.get("tsMs") or msg.get("ts"):
-            raw_t = msg.get("tsMs") or msg.get("ts")
+        raw_ev = msg["eventId"] if "eventId" in msg else msg.get("event_id")
+        if raw_ev is not None and not isinstance(raw_ev, bool) and str(raw_ev).strip() != "":
+            dose_kwargs["event_id"] = str(raw_ev).strip()
+        raw_t = msg["tsMs"] if "tsMs" in msg else msg.get("ts")
+        if raw_t is not None and not isinstance(raw_t, bool):
             try:
                 t_int = int(raw_t)
-                dose_kwargs["taken_at_ms"] = t_int if t_int > 10_000_000_000 else t_int * 1000
+                t_ms = t_int if t_int > 10_000_000_000 else t_int * 1000
+                if 1_577_836_800_000 <= t_ms <= 4_102_444_800_000:
+                    dose_kwargs["taken_at_ms"] = t_ms
             except (TypeError, ValueError):
                 pass
         status, _resp = await asyncio.to_thread(

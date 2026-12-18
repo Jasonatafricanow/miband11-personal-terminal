@@ -568,5 +568,61 @@ def test_daily_summary_upsert_protects_rhr_extrema_and_aggregator_reconciles_min
     assert rec2.rhr_bpm == 55  # falls back to minute PPG p05 instead of corrupted 70
     assert rec2.hr_min == 51
 
+    # 5. Initial INSERT with uint8 sentinels (0 / 255) is clamped to NULL; healthy full-day RHR=60 (min=49, p05=54) is NOT false-overridden
+    day3 = "2026-12-16"
+    base3 = int(datetime(2026, 12, 16, 0, 0, tzinfo=TZ).timestamp() * 1000)
+    store.upsert_daily_summaries([
+        DailySummaryRow(
+            device_id="miband11-eeff",
+            day_date=day3,
+            ts_ms=base3 + 12 * 3600_000,
+            steps=2155,
+            hr_resting=60,
+            hr_avg=72,
+            hr_min=255,
+            hr_max=0,
+            spo2_avg=0,
+            spo2_min=0,
+            spo2_max=255,
+            stress_avg=255,
+            stress_min=0,
+            stress_max=255,
+            calories=347,
+            active_calories=340,
+            standing=11,
+            recovery_hours=None,
+            vitality_current=20,
+            source="mobile_spp",
+        )
+    ])
+    mins3 = [
+        ActivityMinuteRow(
+            device_id="miband11-eeff",
+            ts_ms=base3 + i * 60_000,
+            local_date=day3,
+            steps=5,
+            heart_rate=49 if i < 5 else (54 if i < 20 else 74),
+            spo2=None,
+            stress=None,
+            distance_cm=None,
+            active_calories=None,
+            energy=None,
+            raw_intensity=0,
+            raw_kind=0,
+            source="mobile_spp",
+        )
+        for i in range(200)
+    ]
+    store.upsert_activity_minutes(mins3)
+    raw3 = store.query_day_raw(day3, device_id="miband11-eeff")
+    assert raw3["daily_summary"]["hr_min"] is None
+    assert raw3["daily_summary"]["hr_max"] is None
+    assert raw3["daily_summary"]["spo2_min"] is None
+    rec3 = aggregate_day(store, day3, device_id="miband11-eeff", tz=TZ)
+    assert rec3.rhr_bpm == 60  # genuine RHR=60 (diff vs p05=6 < 8) must NOT be falsely overridden
+    assert rec3.hr_min == 49
+    assert rec3.hr_max == 74
+    assert rec3.spo2_min is None
+
 
 

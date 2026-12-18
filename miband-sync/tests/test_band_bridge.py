@@ -514,6 +514,14 @@ def test_sqlite_connect_context_managers_close_handles_and_dose_idempotency(tmp_
         assert c3 == 200 and c4 == 200
         assert dose_posts[2]["sourceEventId"] == dose_posts[3]["sourceEventId"]
         assert dose_posts[2]["takenAt"] == "2026-12-14T19:12:48Z"
+
+        # Numeric event_id=0 is preserved; malformed/out-of-range/bool timestamps safely fall back to now()
+        c5, _ = forward_band_dose_action(cfg, medication="维生素D3", event_id=0, taken_at_ms=999999999999999999)
+        c6, _ = forward_band_dose_action(cfg, medication="维生素D3", event_id=0, taken_at_ms=True)  # type: ignore[arg-type]
+        assert c5 == 200 and c6 == 200
+        assert dose_posts[4]["sourceEventId"] == dose_posts[5]["sourceEventId"]
+        assert not dose_posts[4]["takenAt"].startswith("1970-")
+        assert not dose_posts[5]["takenAt"].startswith("1970-")
     finally:
         srv.shutdown()
 

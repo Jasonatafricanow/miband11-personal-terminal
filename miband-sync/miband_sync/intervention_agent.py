@@ -931,7 +931,8 @@ def compute_ewma_readiness(
         cur_sleep = current.get("sleepHours")
         ep_count = int(current.get("sleepEpisodesCount") or 0)
         max_ep_min = int(current.get("maxSleepEpisodeMin") or 0)
-        is_fragmented_sleep = ep_count >= 3 or (ep_count >= 2 and 0 < max_ep_min < 240)
+        # Fragmented only when split across >=2 chunks without any consolidated >=4h main sleep block
+        is_fragmented_sleep = ep_count >= 2 and 0 < max_ep_min < 240
         if cur_sleep is not None:
             if cur_sleep < 4.5:
                 score -= 22.0
@@ -969,17 +970,20 @@ def compute_ewma_readiness(
         circ_status = str((circadian_risk or {}).get("status") or "")
         drift_level = str((sleep_regularity or {}).get("driftRiskLevel") or "")
         sri_val = (sleep_regularity or {}).get("sriScore")
+        sri_note = f", SRI={sri_val}" if sri_val is not None else ""
+        # Monotonic circadian penalty aligned with evaluate_circadian_guardrails ({normal, warning, high_risk})
+        # and compute_sleep_regularity_index ({low, moderate, high, severe}).
         if circ_status == "high_risk":
             score -= 10.0
-            sri_note = f", SRI={sri_val}" if sri_val is not None else ""
             breakdown.append({"factor": "circadian", "delta": -10, "detail": f"昼夜节律高风险{sri_note}"})
-        elif circ_status == "elevated" or drift_level == "severe":
+        elif circ_status == "warning" or drift_level == "severe":
             score -= 6.0
-            sri_note = f", SRI={sri_val}" if sri_val is not None else ""
-            breakdown.append({"factor": "circadian", "delta": -6, "detail": f"昼夜节律漂移偏高{sri_note}"})
+            breakdown.append({"factor": "circadian", "delta": -6, "detail": f"昼夜节律告警/严重漂移{sri_note}"})
+        elif drift_level == "high":
+            score -= 5.0
+            breakdown.append({"factor": "circadian", "delta": -5, "detail": f"昼夜节律高漂移{sri_note}"})
         elif drift_level == "moderate":
             score -= 3.0
-            sri_note = f", SRI={sri_val}" if sri_val is not None else ""
             breakdown.append({"factor": "circadian", "delta": -3, "detail": f"昼夜节律中度漂移{sri_note}"})
 
     readiness_score = int(max(15, min(100, round(score))))

@@ -1053,25 +1053,32 @@ class HealthRawStore:
 
     def upsert_daily_summaries(self, rows: Iterable[DailySummaryRow]) -> int:
         now = utc_now_iso()
+
+        def _bound(val: int | None, lo: int, hi: int) -> int | None:
+            if val is None:
+                return None
+            iv = int(val)
+            return iv if lo <= iv <= hi else None
+
         batch = [
             (
                 r.device_id,
                 r.day_date,
                 r.ts_ms,
                 r.steps,
-                r.hr_resting,
-                r.hr_avg,
-                r.hr_min,
-                r.hr_max,
-                r.spo2_avg,
-                r.spo2_min,
-                r.spo2_max,
-                r.stress_avg,
-                r.stress_min,
-                r.stress_max,
+                _bound(r.hr_resting, 35, 140),
+                _bound(r.hr_avg, 30, 230),
+                _bound(r.hr_min, 30, 230),
+                _bound(r.hr_max, 30, 230),
+                _bound(r.spo2_avg, 50, 100),
+                _bound(r.spo2_min, 50, 100),
+                _bound(r.spo2_max, 50, 100),
+                _bound(r.stress_avg, 1, 100),
+                _bound(r.stress_min, 1, 100),
+                _bound(r.stress_max, 1, 100),
                 r.calories,
                 r.active_calories,
-                int(r.standing) if r.standing is not None and 0 <= int(r.standing) <= 24 else None,
+                _bound(r.standing, 0, 24),
                 r.recovery_hours,
                 r.vitality_current,
                 r.source,
@@ -1092,41 +1099,48 @@ class HealthRawStore:
             ts_ms            = MAX(daily_summaries.ts_ms, excluded.ts_ms),
             steps            = COALESCE(MAX(daily_summaries.steps, excluded.steps), excluded.steps, daily_summaries.steps),
             hr_resting       = CASE
-                                   WHEN excluded.hr_resting IS NULL OR excluded.hr_resting < 35 OR excluded.hr_resting > 140 THEN daily_summaries.hr_resting
-                                   WHEN daily_summaries.hr_resting IS NULL OR daily_summaries.hr_resting < 35 OR daily_summaries.hr_resting > 140 THEN excluded.hr_resting
+                                   WHEN excluded.hr_resting IS NULL THEN
+                                       CASE WHEN daily_summaries.hr_resting BETWEEN 35 AND 140 THEN daily_summaries.hr_resting ELSE NULL END
+                                   WHEN daily_summaries.hr_resting IS NULL OR daily_summaries.hr_resting NOT BETWEEN 35 AND 140 THEN excluded.hr_resting
                                    ELSE MIN(daily_summaries.hr_resting, excluded.hr_resting)
                                END,
-            hr_avg           = COALESCE(excluded.hr_avg, daily_summaries.hr_avg),
+            hr_avg           = COALESCE(excluded.hr_avg, CASE WHEN daily_summaries.hr_avg BETWEEN 30 AND 230 THEN daily_summaries.hr_avg ELSE NULL END),
             hr_min           = CASE
-                                   WHEN excluded.hr_min IS NULL OR excluded.hr_min < 30 OR excluded.hr_min > 230 THEN daily_summaries.hr_min
-                                   WHEN daily_summaries.hr_min IS NULL OR daily_summaries.hr_min < 30 OR daily_summaries.hr_min > 230 THEN excluded.hr_min
+                                   WHEN excluded.hr_min IS NULL THEN
+                                       CASE WHEN daily_summaries.hr_min BETWEEN 30 AND 230 THEN daily_summaries.hr_min ELSE NULL END
+                                   WHEN daily_summaries.hr_min IS NULL OR daily_summaries.hr_min NOT BETWEEN 30 AND 230 THEN excluded.hr_min
                                    ELSE MIN(daily_summaries.hr_min, excluded.hr_min)
                                END,
             hr_max           = CASE
-                                   WHEN excluded.hr_max IS NULL OR excluded.hr_max < 30 OR excluded.hr_max > 230 THEN daily_summaries.hr_max
-                                   WHEN daily_summaries.hr_max IS NULL OR daily_summaries.hr_max < 30 OR daily_summaries.hr_max > 230 THEN excluded.hr_max
+                                   WHEN excluded.hr_max IS NULL THEN
+                                       CASE WHEN daily_summaries.hr_max BETWEEN 30 AND 230 THEN daily_summaries.hr_max ELSE NULL END
+                                   WHEN daily_summaries.hr_max IS NULL OR daily_summaries.hr_max NOT BETWEEN 30 AND 230 THEN excluded.hr_max
                                    ELSE MAX(daily_summaries.hr_max, excluded.hr_max)
                                END,
-            spo2_avg         = COALESCE(excluded.spo2_avg, daily_summaries.spo2_avg),
+            spo2_avg         = COALESCE(excluded.spo2_avg, CASE WHEN daily_summaries.spo2_avg BETWEEN 50 AND 100 THEN daily_summaries.spo2_avg ELSE NULL END),
             spo2_min         = CASE
-                                   WHEN excluded.spo2_min IS NULL OR excluded.spo2_min < 50 OR excluded.spo2_min > 100 THEN daily_summaries.spo2_min
-                                   WHEN daily_summaries.spo2_min IS NULL OR daily_summaries.spo2_min < 50 OR daily_summaries.spo2_min > 100 THEN excluded.spo2_min
+                                   WHEN excluded.spo2_min IS NULL THEN
+                                       CASE WHEN daily_summaries.spo2_min BETWEEN 50 AND 100 THEN daily_summaries.spo2_min ELSE NULL END
+                                   WHEN daily_summaries.spo2_min IS NULL OR daily_summaries.spo2_min NOT BETWEEN 50 AND 100 THEN excluded.spo2_min
                                    ELSE MIN(daily_summaries.spo2_min, excluded.spo2_min)
                                END,
             spo2_max         = CASE
-                                   WHEN excluded.spo2_max IS NULL OR excluded.spo2_max < 50 OR excluded.spo2_max > 100 THEN daily_summaries.spo2_max
-                                   WHEN daily_summaries.spo2_max IS NULL OR daily_summaries.spo2_max < 50 OR daily_summaries.spo2_max > 100 THEN excluded.spo2_max
+                                   WHEN excluded.spo2_max IS NULL THEN
+                                       CASE WHEN daily_summaries.spo2_max BETWEEN 50 AND 100 THEN daily_summaries.spo2_max ELSE NULL END
+                                   WHEN daily_summaries.spo2_max IS NULL OR daily_summaries.spo2_max NOT BETWEEN 50 AND 100 THEN excluded.spo2_max
                                    ELSE MAX(daily_summaries.spo2_max, excluded.spo2_max)
                                END,
-            stress_avg       = COALESCE(excluded.stress_avg, daily_summaries.stress_avg),
+            stress_avg       = COALESCE(excluded.stress_avg, CASE WHEN daily_summaries.stress_avg BETWEEN 1 AND 100 THEN daily_summaries.stress_avg ELSE NULL END),
             stress_min       = CASE
-                                   WHEN excluded.stress_min IS NULL OR excluded.stress_min < 1 OR excluded.stress_min > 100 THEN daily_summaries.stress_min
-                                   WHEN daily_summaries.stress_min IS NULL OR daily_summaries.stress_min < 1 OR daily_summaries.stress_min > 100 THEN excluded.stress_min
+                                   WHEN excluded.stress_min IS NULL THEN
+                                       CASE WHEN daily_summaries.stress_min BETWEEN 1 AND 100 THEN daily_summaries.stress_min ELSE NULL END
+                                   WHEN daily_summaries.stress_min IS NULL OR daily_summaries.stress_min NOT BETWEEN 1 AND 100 THEN excluded.stress_min
                                    ELSE MIN(daily_summaries.stress_min, excluded.stress_min)
                                END,
             stress_max       = CASE
-                                   WHEN excluded.stress_max IS NULL OR excluded.stress_max < 1 OR excluded.stress_max > 100 THEN daily_summaries.stress_max
-                                   WHEN daily_summaries.stress_max IS NULL OR daily_summaries.stress_max < 1 OR daily_summaries.stress_max > 100 THEN excluded.stress_max
+                                   WHEN excluded.stress_max IS NULL THEN
+                                       CASE WHEN daily_summaries.stress_max BETWEEN 1 AND 100 THEN daily_summaries.stress_max ELSE NULL END
+                                   WHEN daily_summaries.stress_max IS NULL OR daily_summaries.stress_max NOT BETWEEN 1 AND 100 THEN excluded.stress_max
                                    ELSE MAX(daily_summaries.stress_max, excluded.stress_max)
                                END,
             calories         = COALESCE(MAX(daily_summaries.calories, excluded.calories), excluded.calories, daily_summaries.calories),
@@ -1463,13 +1477,15 @@ class HealthRawStore:
                 """
                 SELECT MIN(hrv_avg) AS min_hrv
                 FROM sleep_sessions
-                WHERE device_id = ? AND wake_date = ? AND hrv_avg IS NOT NULL AND hrv_avg BETWEEN 1 AND 250
+                WHERE device_id = ? AND wake_date = ?
+                  AND (is_awake = 0 OR COALESCE(total_min, 0) > 0)
+                  AND hrv_avg IS NOT NULL AND hrv_avg BETWEEN 1 AND 250
                 """,
                 (device_id, day_date),
             ).fetchone()
             if row and row["min_hrv"] is not None:
                 return int(row["min_hrv"])
-        return None
+        return self.get_day_sleep_hrv_avg(device_id, day_date)
 
     def list_mindfulness_sessions(
         self,
@@ -1734,6 +1750,7 @@ class HealthRawStore:
         act_dict = dict(act_agg) if act_agg else None
         if act_dict is not None:
             act_dict["hr_sample_count"] = len(hr_vals)
+            act_dict["hr_floor_35"] = hr_vals[0] if hr_vals else None
             act_dict["hr_p05"] = hr_vals[int(len(hr_vals) * 0.05)] if len(hr_vals) >= 60 else None
 
         return {
