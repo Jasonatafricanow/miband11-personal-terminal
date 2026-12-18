@@ -837,6 +837,9 @@ def compute_ewma_readiness(
     for day in window_dates:
         rec = aggregate_day(store, day, device_id=config.device_id, tz=config.tzinfo)
         hrv_avg = store.get_day_sleep_hrv_avg(config.device_id, day)
+        hrv_min_sess = store.get_day_sleep_hrv_min(config.device_id, day)
+        ep_count = len(rec.sleep_episodes)
+        max_ep_min = max((int(ep.get("totalMin") or 0) for ep in rec.sleep_episodes), default=0)
         history.append(
             {
                 "date": day,
@@ -844,6 +847,9 @@ def compute_ewma_readiness(
                 "deepSleepPct": rec.deep_sleep_pct,
                 "rhrBpm": rec.rhr_bpm,
                 "sleepHrvMs": hrv_avg,
+                "minSessionHrvMs": hrv_min_sess,
+                "sleepEpisodesCount": ep_count,
+                "maxSleepEpisodeMin": max_ep_min,
                 "spo2Min": rec.spo2_min,
                 "spo2Avg": rec.spo2_avg,
                 "stressAvg": rec.stress_avg,
@@ -881,6 +887,15 @@ def compute_ewma_readiness(
     except Exception:
         pass
 
+    hrv_autonomic = compute_hrv_autonomic_metrics(history, target_day)
+    sleep_regularity = compute_sleep_regularity_index(store, config, as_of_date=target_day, window_days=14)
+    circadian_risk = evaluate_circadian_guardrails(
+        store,
+        config,
+        as_of_date=target_day,
+        sleep_regularity=sleep_regularity,
+    )
+
     score = 85.0
     breakdown: list[dict[str, Any]] = []
     if current is not None:
@@ -914,6 +929,9 @@ def compute_ewma_readiness(
                 breakdown.append({"factor": "rhr", "delta": 4, "detail": f"静息心率 {cur_rhr}bpm ({rhr_diff:+.1f} vs EWMA {rhr_ewma})"})
 
         cur_sleep = current.get("sleepHours")
+        ep_count = int(current.get("sleepEpisodesCount") or 0)
+        max_ep_min = int(current.get("maxSleepEpisodeMin") or 0)
+        is_fragmented_sleep = ep_count >= 3 or (ep_count >= 2 and 0 < max_ep_min < 240)
         if cur_sleep is not None:
             if cur_sleep < 4.5:
                 score -= 22.0
@@ -924,6 +942,15 @@ def compute_ewma_readiness(
             elif cur_sleep < 6.5:
                 score -= 6.0
                 breakdown.append({"factor": "sleep", "delta": -6, "detail": f"睡眠 {cur_sleep:.1f}h (<6.5h)"})
+            elif is_fragmented_sleep:
+                score -= 6.0
+                breakdown.append(
+                    {
+                        "factor": "sleep_fragmentation",
+                        "delta": -6,
+                        "detail": f"睡眠 {cur_sleep:.1f}h 分散为 {ep_count} 段（最长单段 {max_ep_min/60.0:.1f}h）",
+                    }
+                )
             elif cur_sleep >= 7.2:
                 score += 5.0
                 breakdown.append({"factor": "sleep", "delta": 5, "detail": f"睡眠 {cur_sleep:.1f}h 充足"})
@@ -939,19 +966,27 @@ def compute_ewma_readiness(
             score -= 8.0
             breakdown.append({"factor": "stress", "delta": -8, "detail": f"日均压力 {cur_stress:.0f}"})
 
+        circ_status = str((circadian_risk or {}).get("status") or "")
+        drift_level = str((sleep_regularity or {}).get("driftRiskLevel") or "")
+        sri_val = (sleep_regularity or {}).get("sriScore")
+        if circ_status == "high_risk":
+            score -= 10.0
+            sri_note = f", SRI={sri_val}" if sri_val is not None else ""
+            breakdown.append({"factor": "circadian", "delta": -10, "detail": f"昼夜节律高风险{sri_note}"})
+        elif circ_status == "elevated" or drift_level == "severe":
+            score -= 6.0
+            sri_note = f", SRI={sri_val}" if sri_val is not None else ""
+            breakdown.append({"factor": "circadian", "delta": -6, "detail": f"昼夜节律漂移偏高{sri_note}"})
+        elif drift_level == "moderate":
+            score -= 3.0
+            sri_note = f", SRI={sri_val}" if sri_val is not None else ""
+            breakdown.append({"factor": "circadian", "delta": -3, "detail": f"昼夜节律中度漂移{sri_note}"})
+
     readiness_score = int(max(15, min(100, round(score))))
     tier = (
         "optimal"
         if readiness_score >= 80
         else ("moderate" if readiness_score >= 62 else ("strained" if readiness_score >= 45 else "recovery_needed"))
-    )
-    hrv_autonomic = compute_hrv_autonomic_metrics(history, target_day)
-    sleep_regularity = compute_sleep_regularity_index(store, config, as_of_date=target_day, window_days=14)
-    circadian_risk = evaluate_circadian_guardrails(
-        store,
-        config,
-        as_of_date=target_day,
-        sleep_regularity=sleep_regularity,
     )
 
     return {
