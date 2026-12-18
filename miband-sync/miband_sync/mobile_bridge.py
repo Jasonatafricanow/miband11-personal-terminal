@@ -1528,6 +1528,27 @@ def record_mobile_heartbeat_and_poll_outbox(
                     spo2_sched.mark_opened(now_wall=now_ts)
                     commands.append({"type": "set_spo2_mode", "mode": 2, "durationSec": 240, "reason": reason})
 
+        # 2.5 Evaluate live circadian guardrails (02:30 focus cutoff + post-allnighter anti-noon lock-in)
+        if alert is None and getattr(config, "circadian_guard_enabled", True):
+            try:
+                from .intervention_agent import evaluate_live_circadian_wrist_alert
+
+                seated_now = coach.current_seated_minutes(band_state=binfo, now_ts=now_ts)
+                circ_cmd = evaluate_live_circadian_wrist_alert(
+                    store,
+                    config,
+                    band_state=binfo,
+                    pc_presence=pc,
+                    away_from_home=away_now,
+                    state_coord=coord,
+                    seated_min=seated_now,
+                    now_ts=now_ts,
+                )
+                if circ_cmd is not None:
+                    commands.append(circ_cmd)
+            except Exception as exc:
+                logger.warning("Circadian guardrail check error: %s", exc)
+
         # 3. Change-driven silent WatchFace sync via `launch_rpk` + persisted one-shot autoClose.
         # On Mi Band 11 Vela OS, `@system.interconnect` messages to closed QuickApps are dropped,
         # so launching at most ONE dirty QuickApp (never during sleep/off-wrist, 5-min cooldown)
@@ -2048,7 +2069,9 @@ def build_day_activity_timeline(
         # exists and the outing was heavily overlapped by sleep or had near-zero band steps with phone
         # screen continuously off, suppress the phantom slice.
         screen_on_ts = [int(e.get("tsMs") or 0) for e in mob_events if str(e.get("kind") or "") == "phone_screen_on"]
-        has_context_evidence = bool(places or acts)
+        screen_off_ts = [int(e.get("tsMs") or 0) for e in mob_events if str(e.get("kind") or "") == "phone_screen_off"]
+        has_driving_evidence = any(min(b_ms, db) > max(a_ms, da) for da, db in driving_ranges)
+        has_context_evidence = bool(places or acts or has_driving_evidence)
         for idx_s, (sa, sb) in enumerate(slices):
             sl_ongoing = ongoing and idx_s == len(slices) - 1
             if not has_context_evidence and not sl_ongoing:
@@ -2063,7 +2086,13 @@ def build_day_activity_timeline(
                     if sleep_ov_ms >= 0.40 * (b_ms - a_ms) and sl_steps <= 15:
                         continue
                     # Drop >=20m pure-still screen-off phantom Doze disconnect (<=10 steps, no screen on)
-                    if (sb - sa) >= 20 * 60_000 and sl_steps <= 10 and not any(sa <= t <= sb for t in screen_on_ts):
+                    has_still_evidence = sleep_ov_ms > 0 or bool(screen_off_ts) or int(st_slice.get("samples") or 0) >= 10
+                    if (
+                        (sb - sa) >= 20 * 60_000
+                        and sl_steps <= 10
+                        and has_still_evidence
+                        and not any(sa <= t <= sb for t in screen_on_ts)
+                    ):
                         continue
             _emit_outing_slice(sa, sb, places, acts, ongoing=sl_ongoing)
 
