@@ -242,6 +242,10 @@ def ensure_vault_schema(vault_dir: Path) -> Path:
         ):
             if col_def[0] not in cluster_cols:
                 conn.execute(f"ALTER TABLE stay_point_clusters ADD COLUMN {col_def[0]} {col_def[1]}")
+
+        mine_cols = {r[1] for r in conn.execute("PRAGMA table_info(mine_sites)")}
+        if "polygon_json" not in mine_cols:
+            conn.execute("ALTER TABLE mine_sites ADD COLUMN polygon_json TEXT")
         conn.commit()
     finally:
         conn.close()
@@ -860,23 +864,37 @@ def _parse_kml_sites(xml_bytes: bytes, source_file: str) -> list[dict[str, Any]]
         name = ""
         desc = ""
         coords_text = ""
+        is_polygon = False
         for ch in pm.iter():
             if ch.tag.endswith("name") and ch.text and not name:
                 name = ch.text.strip()
             elif ch.tag.endswith("description") and ch.text and not desc:
                 desc = re.sub(r"<[^>]+>", " ", ch.text).strip()
+            elif ch.tag.endswith("Polygon"):
+                is_polygon = True
             elif ch.tag.endswith("coordinates") and ch.text and not coords_text:
                 coords_text = ch.text.strip()
         if not coords_text:
             continue
-        first_tok = coords_text.split()[0]
-        parts = first_tok.split(",")
-        if len(parts) < 2:
+        ring: list[list[float]] = []
+        for tok in coords_text.split():
+            parts = tok.split(",")
+            if len(parts) < 2:
+                continue
+            lo = parse_coord_value(parts[0])
+            la = parse_coord_value(parts[1])
+            if la is not None and lo is not None:
+                ring.append([round(la, 6), round(lo, 6)])
+        if not ring:
             continue
-        lon = parse_coord_value(parts[0])
-        lat = parse_coord_value(parts[1])
-        if lat is None or lon is None:
-            continue
+        if is_polygon and len(ring) >= 3:
+            pts_u = ring[:-1] if ring[0] == ring[-1] and len(ring) > 3 else ring
+            lat = round(sum(p[0] for p in pts_u) / len(pts_u), 6)
+            lon = round(sum(p[1] for p in pts_u) / len(pts_u), 6)
+            poly_out: list[list[float]] | None = ring
+        else:
+            lat, lon = ring[0][0], ring[0][1]
+            poly_out = None
         sites.append(
             {
                 "name": name or f"矿点 {lat:.4f},{lon:.4f}",
@@ -886,6 +904,7 @@ def _parse_kml_sites(xml_bytes: bytes, source_file: str) -> list[dict[str, Any]]
                 "license_no": "",
                 "grade_notes": desc[:300],
                 "source_file": source_file,
+                "polygon": poly_out,
             }
         )
     return sites
@@ -978,8 +997,23 @@ def _parse_geojson_sites(raw_bytes: bytes, source_file: str) -> list[dict[str, A
         geom = f.get("geometry") or {}
         props = f.get("properties") or {}
         coords = geom.get("coordinates")
+        poly_out: list[list[float]] | None = None
         if geom.get("type") == "Point" and isinstance(coords, list) and len(coords) >= 2:
             lon, lat = parse_coord_value(coords[0]), parse_coord_value(coords[1])
+        elif geom.get("type") == "Polygon" and isinstance(coords, list) and coords and isinstance(coords[0], list):
+            ring = []
+            for pt in coords[0]:
+                if isinstance(pt, list) and len(pt) >= 2:
+                    lo, la = parse_coord_value(pt[0]), parse_coord_value(pt[1])
+                    if la is not None and lo is not None:
+                        ring.append([round(la, 6), round(lo, 6)])
+            if len(ring) >= 3:
+                pts_u = ring[:-1] if ring[0] == ring[-1] and len(ring) > 3 else ring
+                lat = round(sum(p[0] for p in pts_u) / len(pts_u), 6)
+                lon = round(sum(p[1] for p in pts_u) / len(pts_u), 6)
+                poly_out = ring
+            else:
+                lat, lon = None, None
         else:
             lat = parse_coord_value(props.get("lat") or props.get("latitude") or f.get("lat"))
             lon = parse_coord_value(props.get("lon") or props.get("longitude") or f.get("lon"))
@@ -994,6 +1028,7 @@ def _parse_geojson_sites(raw_bytes: bytes, source_file: str) -> list[dict[str, A
                 "license_no": str(props.get("license") or props.get("license_no") or "")[:60],
                 "grade_notes": str(props.get("notes") or props.get("description") or props.get("grade_notes") or "")[:300],
                 "source_file": source_file,
+                "polygon": poly_out,
             }
         )
     return sites
@@ -1039,17 +1074,19 @@ def import_mine_sites_bytes(
             lat, lon = float(s["lat"]), float(s["lon"])
             reg = guess_region(lat, lon)
             sid = hashlib.sha256(f"{s['name']}:{lat:.5f}:{lon:.5f}".encode("utf-8")).hexdigest()[:12]
+            poly_json = json.dumps(s["polygon"]) if s.get("polygon") else None
             conn.execute(
                 """
                 INSERT INTO mine_sites (
                     site_id, name, region, lat, lon, mineral_type, license_no,
-                    grade_notes, source_file, status, created_at_utc, updated_at_utc
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                    grade_notes, source_file, status, polygon_json, created_at_utc, updated_at_utc
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(site_id) DO UPDATE SET
                     name = excluded.name,
                     mineral_type = CASE WHEN excluded.mineral_type != '' THEN excluded.mineral_type ELSE mine_sites.mineral_type END,
                     license_no = CASE WHEN excluded.license_no != '' THEN excluded.license_no ELSE mine_sites.license_no END,
                     grade_notes = CASE WHEN excluded.grade_notes != '' THEN excluded.grade_notes ELSE mine_sites.grade_notes END,
+                    polygon_json = COALESCE(excluded.polygon_json, mine_sites.polygon_json),
                     updated_at_utc = excluded.updated_at_utc
                 """,
                 (
@@ -1063,6 +1100,7 @@ def import_mine_sites_bytes(
                     s.get("grade_notes") or "",
                     s.get("source_file") or filename,
                     eff_status,
+                    poly_json,
                     now_utc,
                     now_utc,
                 ),
@@ -1342,6 +1380,7 @@ def build_tracks_overview(
                 "status": r["status"],
                 "matchedTrackCount": r["matched_track_count"],
                 "matchedVisits": json.loads(r["matched_visits_json"] or "[]"),
+                "polygon": json.loads(r["polygon_json"]) if r["polygon_json"] else None,
             }
             for r in conn.execute(
                 f"SELECT * FROM mine_sites {m_where} ORDER BY matched_track_count DESC, name ASC",
