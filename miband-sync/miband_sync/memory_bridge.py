@@ -13,9 +13,10 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import time
 import urllib.parse
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from .aggregator import DailyHealthRecord, aggregate_day
@@ -173,16 +174,18 @@ class MrMemClient:
         filter_session_id: str | None = None,
         user_id: str | None = None,
         scope: str | None = None,
-        limit: int = 8,
+        limit: int | None = 8,
     ) -> dict[str, Any]:
+        eff_scope = self.scope if scope is None else scope.strip()
         payload: dict[str, Any] = {
             "user_id": (user_id or self.user_id).strip(),
-            "scope": (scope or self.scope).strip(),
             "query": query,
             "preset": preset,
             "include_spans": include_spans,
             "include_standing": include_standing,
         }
+        if eff_scope:
+            payload["scope"] = eff_scope
         if time_from:
             payload["time_from"] = time_from
         if time_to:
@@ -202,7 +205,7 @@ class MrMemClient:
                 "ok": False,
                 "status": status,
                 "userId": payload["user_id"],
-                "scope": payload["scope"],
+                "scope": eff_scope,
                 "hits": [],
                 "standing": [],
                 "abstained": True,
@@ -268,16 +271,17 @@ class MrMemClient:
                     }
                 )
 
+        out_hits = hits if (limit is None or limit <= 0) else hits[:limit]
         return {
             "ok": True,
             "status": status,
             "userId": payload["user_id"],
-            "scope": payload["scope"],
+            "scope": eff_scope,
             "engineMode": body.get("engine_mode") or "truespan_v41",
             "retrievalMode": body.get("retrieval_mode") or "",
             "abstained": bool(body.get("abstained", False)),
-            "hitCount": len(hits[:limit]),
-            "hits": hits[:limit],
+            "hitCount": len(out_hits),
+            "hits": out_hits,
             "standing": standing[:5],
         }
 
@@ -789,4 +793,237 @@ def writeback_intervention_episode(
             platform=config.nutrition_source,
         )
 
+    return out
+
+
+_ILLNESS_SYMPTOM_MAP: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("感冒", ("感冒", "受凉", "着凉", "伤风", "流感")),
+    ("发烧", ("发烧", "发热", "低烧", "高烧", "退烧")),
+    ("咳嗽", ("咳嗽", "干咳", "咳痰")),
+    ("流鼻涕/鼻塞", ("流鼻涕", "流涕", "鼻塞", "打喷嚏", "鼻子不通")),
+    ("咽喉痛", ("喉咙痛", "嗓子痛", "咽痛", "咽喉痛", "嗓子疼", "喉咙疼")),
+    ("头昏/乏力", ("头脑昏沉", "头昏", "头晕", "头痛", "头疼", "发冷", "乏力", "酸痛")),
+    ("服药", ("感冒吃药", "吃感冒药", "吃药", "退烧药", "布洛芬", "连花清瘟", "感康", "泰诺")),
+)
+_ILLNESS_NOISE_MARKERS: tuple[str, ...] = ("彩蛋", "剧情", "场景卡", "小说", "角色扮演")
+_ILLNESS_NEGATION_MARKERS: tuple[str, ...] = ("没感冒", "不是感冒", "没有感冒", "没发烧", "没生病", "不发烧")
+_ILLNESS_RECOVERY_MARKERS: tuple[str, ...] = (
+    "感冒好了",
+    "完全好了",
+    "痊愈",
+    "康复了",
+    "退烧了",
+    "不流鼻涕了",
+    "症状消了",
+    "已经恢复",
+    "病好了",
+)
+
+_ILLNESS_RECALL_CACHE: dict[tuple[str, str, str, str, int], tuple[float, dict[str, Any]]] = {}
+_ILLNESS_RECALL_TTL_SEC = 180.0
+
+
+def _parse_iso_to_local(ts_raw: str, tz: Any) -> datetime | None:
+    s = str(ts_raw or "").strip()
+    if not s:
+        return None
+    try:
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(tz)
+    except Exception:
+        return None
+
+
+def recall_recent_illness_context(
+    config: Config,
+    *,
+    as_of_date: str | None = None,
+    lookback_days: int = 10,
+    client: MrMemClient | None = None,
+    use_cache: bool = True,
+) -> dict[str, Any]:
+    """Read-only cross-scope MR-Mem recall for recent self-reported illness/cold episodes.
+
+    Never writes back into conversational memory. Deduplicates multi-summary timestamps and
+    detects explicit recovery confirmations so the wearable physiological tracker can monitor
+    illness onset -> acute dip -> baseline recovery cleanly.
+    """
+    tz = config.tzinfo
+    target_day = (as_of_date or "").strip() or datetime.now(tz).strftime("%Y-%m-%d")
+    empty: dict[str, Any] = {
+        "active": False,
+        "status": "unconfigured",
+        "asOfDate": target_day,
+        "lookbackDays": int(lookback_days),
+        "onsetDate": None,
+        "lastMentionDate": None,
+        "daysSinceOnset": 0,
+        "symptoms": [],
+        "medicationMentioned": False,
+        "recoveryMentionedAt": None,
+        "mentionCount": 0,
+        "mentions": [],
+    }
+
+    ctx_url = str(getattr(config, "mrmem_context_url", "") or "").strip()
+    ctx_tok = str(getattr(config, "mrmem_context_token", "") or "").strip()
+    ctx_uid = str(getattr(config, "mrmem_context_user_id", "") or "").strip()
+    ctx_scope = str(getattr(config, "mrmem_context_scope", "") or "").strip()
+
+    if client is None:
+        if not ctx_uid:
+            return empty
+        eff_url = ctx_url or config.mrmem_url
+        eff_tok = ctx_tok or config.mrmem_token
+        cache_key = (eff_url, ctx_uid, ctx_scope, target_day, int(lookback_days))
+        now_mono = time.monotonic()
+        if use_cache and cache_key in _ILLNESS_RECALL_CACHE:
+            ts_c, cached = _ILLNESS_RECALL_CACHE[cache_key]
+            if (now_mono - ts_c) < _ILLNESS_RECALL_TTL_SEC:
+                return dict(cached)
+        mm = MrMemClient(
+            base_url=eff_url,
+            token=eff_tok,
+            user_id=ctx_uid,
+            scope=ctx_scope,
+            timeout=6.0,
+        )
+    else:
+        mm = client
+        cache_key = None
+        now_mono = time.monotonic()
+
+    try:
+        as_of_dt = datetime.strptime(target_day, "%Y-%m-%d").replace(tzinfo=tz)
+    except ValueError:
+        as_of_dt = datetime.now(tz).replace(hour=0, minute=0, second=0, microsecond=0)
+        target_day = as_of_dt.strftime("%Y-%m-%d")
+
+    win_start_dt = as_of_dt - timedelta(days=max(1, int(lookback_days)))
+    win_end_dt = as_of_dt + timedelta(days=1, hours=4)
+    time_from_iso = win_start_dt.astimezone(timezone.utc).strftime("%Y-%m-%dT00:00:00Z")
+
+    res = mm.search(
+        "感冒 发烧 咳嗽 喉咙痛 鼻塞 流涕 生病 吃药 退烧 身体不舒服 康复",
+        preset="v4.1_interactive",
+        include_spans=True,
+        include_standing=False,
+        time_from=time_from_iso,
+        scope=ctx_scope if client is None else None,
+        limit=None,
+    )
+    if not res.get("ok"):
+        out_err = {**empty, "status": "unavailable", "httpStatus": res.get("status"), "error": res.get("error")}
+        if cache_key is not None and use_cache:
+            _ILLNESS_RECALL_CACHE[cache_key] = (now_mono, out_err)
+        return out_err
+
+    raw_hits = list(res.get("hits") or [])
+    symptom_events: list[dict[str, Any]] = []
+    latest_recovery_dt: datetime | None = None
+    seen_dedup: set[tuple[str, int, tuple[str, ...]]] = set()
+
+    for hit in raw_hits:
+        txt = str(hit.get("text") or "").strip()
+        if not txt:
+            continue
+        if any(n in txt for n in _ILLNESS_NOISE_MARKERS):
+            continue
+        loc_dt = _parse_iso_to_local(str(hit.get("timestamp") or ""), tz)
+        if loc_dt is None:
+            continue
+        if loc_dt < win_start_dt or loc_dt > win_end_dt:
+            continue
+        if any(rec_kw in txt for rec_kw in _ILLNESS_RECOVERY_MARKERS):
+            if latest_recovery_dt is None or loc_dt > latest_recovery_dt:
+                latest_recovery_dt = loc_dt
+            continue
+        if any(neg in txt for neg in _ILLNESS_NEGATION_MARKERS):
+            continue
+
+        found_syms: list[str] = []
+        for label, kws in _ILLNESS_SYMPTOM_MAP:
+            if any(kw in txt for kw in kws):
+                found_syms.append(label)
+        # Require at least one concrete physical symptom (not bare "吃药" alone without illness words)
+        core_syms = [s for s in found_syms if s != "服药"]
+        if not core_syms:
+            continue
+
+        day_s = loc_dt.strftime("%Y-%m-%d")
+        dedup_key = (day_s, loc_dt.hour, tuple(found_syms))
+        if dedup_key in seen_dedup:
+            continue
+        seen_dedup.add(dedup_key)
+
+        symptom_events.append(
+            {
+                "dt": loc_dt,
+                "date": day_s,
+                "localTime": loc_dt.strftime("%Y-%m-%d %H:%M"),
+                "symptoms": found_syms,
+                "mentionsLastNight": ("昨晚起" in txt or "昨晚开始" in txt) and loc_dt.hour < 10,
+                "excerpt": txt[:90],
+            }
+        )
+
+    if not symptom_events:
+        out_none = {**empty, "status": "none"}
+        if cache_key is not None and use_cache:
+            _ILLNESS_RECALL_CACHE[cache_key] = (now_mono, out_none)
+        return out_none
+
+    symptom_events.sort(key=lambda e: e["dt"])
+    earliest = symptom_events[0]
+    latest = symptom_events[-1]
+
+    onset_dt = earliest["dt"]
+    if earliest.get("mentionsLastNight"):
+        onset_dt = onset_dt - timedelta(days=1)
+    onset_date = onset_dt.strftime("%Y-%m-%d")
+    last_mention_date = latest["date"]
+    days_since_onset = max(1, (as_of_dt.date() - onset_dt.date()).days + 1)
+
+    is_resolved = bool(latest_recovery_dt is not None and latest_recovery_dt > latest["dt"])
+    # Auto-expire active status if no symptom mention for >7 days
+    stale_days = (as_of_dt.date() - latest["dt"].date()).days
+    is_active = (not is_resolved) and (stale_days <= 7)
+
+    all_syms: list[str] = []
+    for ev in symptom_events:
+        for s in ev["symptoms"]:
+            if s not in all_syms:
+                all_syms.append(s)
+
+    mentions_out = [
+        {
+            "date": ev["date"],
+            "localTime": ev["localTime"],
+            "symptoms": ev["symptoms"],
+            "excerpt": ev["excerpt"],
+        }
+        for ev in reversed(symptom_events[-5:])
+    ]
+
+    out: dict[str, Any] = {
+        "active": is_active,
+        "status": "active" if is_active else ("resolved" if is_resolved else "expired"),
+        "asOfDate": target_day,
+        "lookbackDays": int(lookback_days),
+        "onsetDate": onset_date,
+        "lastMentionDate": last_mention_date,
+        "daysSinceOnset": days_since_onset,
+        "symptoms": all_syms,
+        "medicationMentioned": "服药" in all_syms,
+        "recoveryMentionedAt": latest_recovery_dt.strftime("%Y-%m-%d %H:%M") if latest_recovery_dt else None,
+        "mentionCount": len(symptom_events),
+        "mentions": mentions_out,
+        "readOnlyCrossScope": True,
+    }
+    if cache_key is not None and use_cache:
+        _ILLNESS_RECALL_CACHE[cache_key] = (now_mono, out)
     return out

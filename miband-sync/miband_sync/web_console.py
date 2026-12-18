@@ -187,7 +187,14 @@ def make_console_handler(config: Config, store: HealthRawStore):
                 self._send_json(200, {"ok": True, "service": "miband-web-console"})
                 return
             if path == "/api/data":
-                self._send_json(200, build_football_dashboard_data(store, config))
+                dash = build_football_dashboard_data(store, config)
+                try:
+                    det = detect_physiological_anomalies(store, config)
+                    dash["illnessRecovery"] = det.get("illnessRecovery")
+                    dash["circadianRisk"] = det.get("circadianRisk")
+                except Exception as exc:
+                    logger.debug("Skipping illness/circadian enrichment on /api/data: %s", exc)
+                self._send_json(200, dash)
                 return
             if path == "/api/desk-status":
                 bstate = store.classify_band_activity_state(config.device_id)

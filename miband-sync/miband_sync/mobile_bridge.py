@@ -1148,8 +1148,19 @@ def ingest_mobile_raw_bins(
     # If a newly ingested band workout is soccer with GPS, drop its GPX into football_inbox/ too
     if counts.get("sport_workouts"):
         try:
+            ingested_sw_ts = [
+                int(sw.start_ts_ms)
+                for pf in parsed_files
+                for sw in getattr(pf, "sport_workouts", ()) or ()
+                if getattr(sw, "start_ts_ms", None)
+            ]
+            since_sw_ms = (
+                max(0, min(ingested_sw_ts) - 3600_000)
+                if ingested_sw_ts
+                else max(0, int(time.time() * 1000) - 48 * 3600 * 1000)
+            )
             recent_sports = store.list_sport_workouts(
-                config.device_id, since_ms=int(time.time() * 1000) - 48 * 3600 * 1000, limit=20
+                config.device_id, since_ms=since_sw_ms, limit=50
             )
             fb_inbox = config.data_dir / "football_inbox"
             for sw in recent_sports:
@@ -1997,6 +2008,30 @@ def build_day_activity_timeline(
             workout_ranges.append((wa, wb))
             workout_entries.append((wa, wb, w_seg))
 
+    # Pre-load PC Desk Work active blocks before outing resolution so Tailscale/VPN/Wi-Fi flaps
+    # occurring while actively seated at the desktop PC are suppressed instead of hijacking `outing`.
+    pc_rows = load_pc_presence_window(config.data_dir, s_ms / 1000.0, e_ms / 1000.0)
+    active_pc = [p for p in pc_rows if p.get("active") and not p.get("locked") and int(p.get("idleSec", 999)) < 300]
+    active_pc.sort(key=lambda p: float(p.get("ts") or 0.0))
+
+    raw_pc_blocks: list[tuple[int, int]] = []
+    blk_start: float | None = None
+    blk_end: float | None = None
+    for p in active_pc:
+        ts = float(p.get("ts") or 0.0)
+        if blk_start is None:
+            blk_start = ts
+            blk_end = ts
+        elif ts - float(blk_end or ts) <= 8 * 60.0:
+            blk_end = ts
+        else:
+            if float(blk_end or 0) - blk_start >= 10 * 60.0:
+                raw_pc_blocks.append((max(s_ms, int(blk_start * 1000)), min(e_ms, int(float(blk_end) * 1000))))
+            blk_start = ts
+            blk_end = ts
+    if blk_start is not None and blk_end is not None and (blk_end - blk_start) >= 10 * 60.0:
+        raw_pc_blocks.append((max(s_ms, int(blk_start * 1000)), min(e_ms, int(float(blk_end) * 1000))))
+
     # 2b. Phone away-from-home & place/activity segments (subtract driving & workout intervals to avoid overlap)
     away_start: dict[str, Any] | None = None
     away_places: list[str] = []
@@ -2046,7 +2081,30 @@ def build_day_activity_timeline(
         # Subtract driving, structured workouts, AND sleep intervals so a nighttime Android Doze
         # Wi-Fi disconnect can never overlap or overwrite a sleep block as "外出活动".
         sleep_ov_ms = sum(max(0, min(b_ms, sb) - max(a_ms, sa)) for sa, sb in sleep_ranges)
-        cutouts = driving_ranges + workout_ranges + sleep_ranges
+        pc_ov_ms = sum(max(0, min(b_ms, pb) - max(a_ms, pa)) for pa, pb in raw_pc_blocks)
+        has_driving_evidence = any(min(b_ms, db) > max(a_ms, da) for da, db in driving_ranges)
+        has_meal_in_span = any(
+            idx not in consumed_meal_idx and (a_ms - 5 * 60_000) <= mc["startTsMs"] <= (b_ms + 5 * 60_000)
+            for idx, mc in enumerate(meal_clusters)
+        )
+        has_context_evidence = bool(places or acts or has_driving_evidence or has_meal_in_span)
+
+        # Guard against VPN / Tailscale exit-node / Wi-Fi toggle flaps while physically at home:
+        # a bare `wifi_home_exit` with zero external context (no geofence/place, no WALKING/IN_VEHICLE,
+        # no car BT, no meal) that overlaps active desktop PC use OR exhibits indoor-only band movement
+        # (<150 steps and <4 steps/min when band telemetry is present) is a network toggle, not an outing.
+        span_band_rows = [r for r in act_rows if a_ms <= int(r.get("ts_ms") or 0) <= b_ms]
+        span_steps = sum(int(r.get("steps") or 0) for r in span_band_rows)
+        span_min = max(1.0, (b_ms - a_ms) / 60_000.0)
+        if not has_context_evidence:
+            if (pc_ov_ms >= 5 * 60_000 or (pc_ov_ms / float(max(1, b_ms - a_ms))) >= 0.25) and (
+                span_steps < 150 or (span_steps / span_min) < 5.0
+            ):
+                return
+            if not ongoing and len(span_band_rows) >= 5 and span_steps < 150 and (span_steps / span_min) < 4.0:
+                return
+
+        cutouts = driving_ranges + workout_ranges + sleep_ranges + ([] if has_context_evidence else raw_pc_blocks)
         slices = _subtract_intervals((a_ms, b_ms), cutouts, min_len_ms=3 * 60_000) if cutouts else [(a_ms, b_ms)]
         if not slices and workout_entries:
             # Outing was fully covered by a structured workout (e.g. outdoor walk to breakfast):
@@ -2082,8 +2140,6 @@ def build_day_activity_timeline(
         # screen continuously off, suppress the phantom slice.
         screen_on_ts = [int(e.get("tsMs") or 0) for e in mob_events if str(e.get("kind") or "") == "phone_screen_on"]
         screen_off_ts = [int(e.get("tsMs") or 0) for e in mob_events if str(e.get("kind") or "") == "phone_screen_off"]
-        has_driving_evidence = any(min(b_ms, db) > max(a_ms, da) for da, db in driving_ranges)
-        has_context_evidence = bool(places or acts or has_driving_evidence)
         for idx_s, (sa, sb) in enumerate(slices):
             sl_ongoing = ongoing and idx_s == len(slices) - 1
             if not has_context_evidence and not sl_ongoing:
@@ -2098,7 +2154,7 @@ def build_day_activity_timeline(
                     if sleep_ov_ms >= 0.40 * (b_ms - a_ms) and sl_steps <= 15:
                         continue
                     # Drop >=20m pure-still screen-off phantom Doze disconnect (<=10 steps, no screen on)
-                    has_still_evidence = sleep_ov_ms > 0 or bool(screen_off_ts) or int(st_slice.get("samples") or 0) >= 10
+                    has_still_evidence = sleep_ov_ms > 0 or bool(screen_off_ts) or len(span_band_rows) >= 10
                     if (
                         (sb - sa) >= 20 * 60_000
                         and sl_steps <= 10
@@ -2285,31 +2341,15 @@ def build_day_activity_timeline(
             _add_seg(walk_start, w_end, "walk", f"步行活动 ({walk_steps}步)", source="band_steps")
 
     # 8. PC Desk Work blocks + Deterministic In-Desk Sedentary Break Activities (`desk_break`)
-    pc_rows = load_pc_presence_window(config.data_dir, s_ms / 1000.0, e_ms / 1000.0)
-    active_pc = [p for p in pc_rows if p.get("active") and not p.get("locked") and int(p.get("idleSec", 999)) < 300]
-    active_pc.sort(key=lambda p: float(p.get("ts") or 0.0))
-
-    raw_pc_blocks: list[tuple[int, int]] = []
-    blk_start: float | None = None
-    blk_end: float | None = None
-    for p in active_pc:
-        ts = float(p.get("ts") or 0.0)
-        if blk_start is None:
-            blk_start = ts
-            blk_end = ts
-        elif ts - float(blk_end or ts) <= 8 * 60.0:
-            blk_end = ts
-        else:
-            if float(blk_end or 0) - blk_start >= 10 * 60.0:
-                raw_pc_blocks.append((max(s_ms, int(blk_start * 1000)), min(e_ms, int(float(blk_end) * 1000))))
-            blk_start = ts
-            blk_end = ts
-    if blk_start is not None and blk_end is not None and (blk_end - blk_start) >= 10 * 60.0:
-        raw_pc_blocks.append((max(s_ms, int(blk_start * 1000)), min(e_ms, int(blk_end * 1000))))
-
+    # (`raw_pc_blocks` was already pre-loaded above Step 2b to suppress VPN/Wi-Fi flaps during desk work.)
     # 8a. Explicit Guided Desk Breaks (`focus_state.json` breakHistory + legacy lastBreakTs)
     #     and DeskCoach acknowledged breaks (`desk_coach_state.json` breakLog + legacy lastBreakTs)
     recorded_break_centers: list[int] = []
+    non_desk_blockers = [
+        (seg["startTsMs"], seg["endTsMs"])
+        for seg in segments
+        if seg["kind"] in ("sleep_main", "sleep_nap", "outing", "driving", "workout", "breathing")
+    ]
     focus_raw = _read_json(config.data_dir / "focus_state.json")
     f_breaks: list[dict[str, Any]] = []
     if isinstance(focus_raw.get("breakHistory"), list):
@@ -2363,29 +2403,42 @@ def build_day_activity_timeline(
         recorded_break_centers.append((b_st_ms + b_en_ms) // 2)
 
     coach_raw = _read_json(config.data_dir / "desk_coach_state.json")
-    c_breaks: list[float] = []
+    c_breaks: list[tuple[float, str]] = []
     if isinstance(coach_raw.get("breakLog"), list):
         for item in coach_raw["breakLog"]:
             if isinstance(item, dict) and float(item.get("ts") or 0.0) > 1_700_000_000:
-                c_breaks.append(float(item["ts"]))
+                c_breaks.append((float(item["ts"]), str(item.get("source") or "")))
     last_c_ts = float(coach_raw.get("lastBreakTs") or 0.0)
-    if last_c_ts > 1_700_000_000 and not any(abs(t - last_c_ts) < 60.0 for t in c_breaks):
-        c_breaks.append(last_c_ts)
-    for c_ts in c_breaks:
+    if last_c_ts > 1_700_000_000 and not any(abs(t - last_c_ts) < 60.0 for t, _ in c_breaks):
+        c_breaks.append((last_c_ts, "manual"))
+    for c_ts, c_src in c_breaks:
         b_en_ms = int(round(c_ts * 1000))
         b_st_ms = b_en_ms - 120_000
         if b_en_ms <= s_ms or b_st_ms >= e_ms:
             continue
         mid = (b_st_ms + b_en_ms) // 2
+        if any(ba <= mid <= bb for ba, bb in non_desk_blockers):
+            continue
         if any(abs(mid - prev_mid) <= 4 * 60_000 for prev_mid in recorded_break_centers):
             continue
+        # Only slice `desk_work` for `pc_away_break` when the band corroborates actual movement (>=15 steps);
+        # passive mouse/keyboard pauses reset DeskCoach live timers without fragmenting the daily timeline.
+        band_break_steps = sum(
+            int(r.get("steps") or 0)
+            for r in act_rows
+            if (b_st_ms - 180_000) <= int(r.get("ts_ms") or 0) <= (b_en_ms + 180_000)
+        )
+        if c_src == "pc_away_break" and band_break_steps < 15:
+            continue
+        lbl = f"久坐起身活动 ({band_break_steps}步)" if band_break_steps >= 15 else "久坐起身活动 (已打卡)"
         _add_seg(
             max(s_ms, b_st_ms),
             min(e_ms, b_en_ms),
             "desk_break",
-            "久坐起身活动 (已打卡)",
+            lbl,
             place="书房",
             source="desk_coach",
+            extra={"steps": band_break_steps} if band_break_steps >= 15 else None,
         )
         recorded_break_centers.append(mid)
 
@@ -2462,6 +2515,11 @@ def build_day_activity_timeline(
         return float(sv[mid]) if (n % 2 == 1) else 0.5 * (sv[mid - 1] + sv[mid])
 
     sleep_ranges_for_ref = [(seg["startTsMs"], seg["endTsMs"]) for seg in segments if seg["kind"] in ("sleep_main", "sleep_nap")]
+    sleep_and_breath_ranges = [
+        (seg["startTsMs"], seg["endTsMs"])
+        for seg in segments
+        if seg["kind"] in ("sleep_main", "sleep_nap", "breathing")
+    ]
     desk_ranges_for_ref = [(seg["startTsMs"], seg["endTsMs"]) for seg in segments if seg["kind"] == "desk_work"]
     sleep_hrs = [
         float(r["heart_rate"])
@@ -2478,11 +2536,14 @@ def build_day_activity_timeline(
     ]
     sleep_hr_ref = _med(sleep_hrs) if len(sleep_hrs) >= 15 else float(rhr_base)
     desk_hr_ref = _med(desk_hrs) if len(desk_hrs) >= 10 else None
-    if desk_hr_ref is not None and desk_hr_ref >= sleep_hr_ref + 10.0:
-        bed_hr_ceil = min(desk_hr_ref - 6.0, sleep_hr_ref + 0.65 * (desk_hr_ref - sleep_hr_ref))
+    if desk_hr_ref is not None and desk_hr_ref >= sleep_hr_ref + 12.0:
+        bed_hr_ceil = min(desk_hr_ref - 4.0, sleep_hr_ref + 0.72 * (desk_hr_ref - sleep_hr_ref))
     else:
-        bed_hr_ceil = sleep_hr_ref + 15.0
-    bed_hr_ceil = max(58.0, min(92.0, bed_hr_ceil))
+        bed_hr_ceil = sleep_hr_ref + 14.0
+    bed_hr_ceil = max(62.0, min(90.0, bed_hr_ceil))
+    # Corroborated ceiling when strict non-desk stillness (0 steps, low motion, PC idle) co-occurs
+    # with sustained phone scrolling or evening/pre-sleep rest (tolerates +8..+12 bpm cold/illness HR).
+    elevated_bed_hr_ceil = max(bed_hr_ceil, min(84.0, sleep_hr_ref + 15.0))
 
     # Reconstruct phone screen-on intervals from `mob_events`
     screen_intervals: list[tuple[int, int]] = []
@@ -2540,7 +2601,7 @@ def build_day_activity_timeline(
         int_m = int(r.get("raw_intensity") or 0)
         is_cand = (
             worn_m != 0
-            and 35 <= hr_m <= (bed_hr_ceil + 5.0)
+            and 35 <= hr_m <= (elevated_bed_hr_ceil + 4.0)
             and st_m <= 5
             and int_m <= 2
         )
@@ -2581,8 +2642,6 @@ def build_day_activity_timeline(
         if len(hrs) < 10:
             return
         med_hr = _med(hrs)
-        if med_hr > bed_hr_ceil:
-            return
         tot_steps = sum(int(x.get("steps") or 0) for x in full_win)
         zero_ratio = sum(1 for x in full_win if int(x.get("steps") or 0) == 0) / float(len(full_win))
         if zero_ratio < 0.85 or tot_steps > max(25, dur_m):
@@ -2590,6 +2649,23 @@ def build_day_activity_timeline(
         intens = [int(x.get("raw_intensity") or 0) for x in full_win]
         mean_int = sum(intens) / float(len(intens))
         if mean_int > 0.65:
+            return
+        scr_ratio_pre = (
+            (sum(1 for f in screen_flags if f) / float(max(1, len(screen_flags))))
+            if screen_flags is not None
+            else 0.0
+        )
+        a_loc = datetime.fromtimestamp(a_ms / 1000.0, tz=tz)
+        near_sleep_or_breath = any(
+            (a_ms - 30 * 60_000) <= bb and (b_ms + 30 * 60_000) >= ba
+            for ba, bb in sleep_and_breath_ranges
+        )
+        strong_still = dur_m >= 20 and zero_ratio >= 0.92 and tot_steps <= 10 and mean_int <= 0.35
+        corroborated = strong_still and (
+            scr_ratio_pre >= 0.35 or a_loc.hour >= 20 or a_loc.hour < 8 or near_sleep_or_breath
+        )
+        eff_hr_ceil = elevated_bed_hr_ceil if corroborated else bed_hr_ceil
+        if med_hr > eff_hr_ceil:
             return
         int_pos_ratio = sum(1 for v in intens if v > 0) / float(len(intens))
         avg_hr_i = int(round(sum(hrs) / float(len(hrs))))

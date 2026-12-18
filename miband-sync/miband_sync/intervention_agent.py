@@ -30,8 +30,14 @@ from .config import Config
 from .desk_coach import DeskCoach, load_pc_presence
 from .football_bridge import build_football_dashboard_data
 from .http_utils import post_json
-from .memory_bridge import MrMemClient, StatebarClient, writeback_intervention_episode
+from .memory_bridge import (
+    MrMemClient,
+    StatebarClient,
+    recall_recent_illness_context,
+    writeback_intervention_episode,
+)
 from .mobile_bridge import _is_phone_away_from_home, enqueue_mobile_outbox_command, load_mobile_host_state
+from .band_bridge import load_water_state
 from .raw_store import HealthRawStore
 
 logger = logging.getLogger("miband_sync.intervention_agent")
@@ -52,7 +58,9 @@ _ANOMALY_QUERY_TERMS: dict[str, str] = {
     "acute_load_mismatch": "运动负荷 足球 训练 减量 恢复 ACWR",
     "late_night_focus_cutoff": "熬夜 专注 通宵 作息 熔断 晚睡",
     "post_allnighter_noon_guard": "通宵 补觉 过午 起床 昼夜颠倒 午睡",
+    "excessive_afternoon_nap": "午睡 午后补觉 睡眠碎片 昼夜节律",
     "circadian_sri_drift": "作息漂移 睡眠规律 SRI 生物钟 中点",
+    "illness_recovery_watch": "感冒 发烧 生病 恢复 喝水 休息 HRV 血氧",
 }
 
 
@@ -411,11 +419,13 @@ def evaluate_circadian_guardrails(
     pc_presence: dict[str, Any] | None = None,
     seated_min: int = 0,
     sleep_regularity: dict[str, Any] | None = None,
+    illness_active: bool = False,
 ) -> dict[str, Any]:
     """Evaluate personalized circadian guardrails grounded in 5-year longitudinal patterns:
 
     1. Late-night focus circuit-breaker (default 02:30 cutoff, escalates at 03:30+ or >=2 consecutive late nights)
-    2. Post-all-nighter anti-post-noon lock-in & afternoon nap cap guard (prevents the 4.4x next-night rebound)
+    2. Post-all-nighter anti-post-noon lock-in (strictly scoped to overnight/morning `sleep_main`)
+       + separate `excessive_afternoon_nap` guard (modulated gently during active illness recovery)
     3. Rolling 14-day SRI & circadian drift monitoring (captures both sustained chaos and cold-start jumps)
     """
     tz = config.tzinfo
@@ -446,10 +456,12 @@ def evaluate_circadian_guardrails(
         idle_s = pc_presence.get("idleSec")
         pc_active = (idle_s is None) or (float(idle_s) <= 600.0)
 
-    # Inspect recent sleep episodes first so late-night cutoff never fires if user already woke from sleep!
+    # Separate primary overnight/morning sleeps (`start < 11:00` or previous night `>= 20:00`) from
+    # daytime afternoon naps (`11:00 <= start < 19:00`) so a long afternoon nap NEVER falsely triggers
+    # `post_allnighter_noon_guard` ("过午起床").
     episodes = store.list_merged_sleep_episodes(device_id=config.device_id, limit_rows=30, merge_gap_min=15)
     target_mains: list[dict[str, Any]] = []
-    afternoon_long_nap = False
+    afternoon_naps: list[dict[str, Any]] = []
     for ep in episodes:
         st_ms = int(ep["start_ts_ms"])
         wk_ms = int(ep["wakeup_ts_ms"])
@@ -459,18 +471,22 @@ def evaluate_circadian_guardrails(
         wk_day = wk_loc.strftime("%Y-%m-%d")
         if wk_day != target_day:
             continue
-        if dur_min >= 120:
-            target_mains.append(
-                {
-                    "startLoc": st_loc,
-                    "wakeLoc": wk_loc,
-                    "durMin": dur_min,
-                    "bedSignedMin": _signed_bedtime_minutes(st_loc),
-                    "wakeHour": wk_loc.hour + wk_loc.minute / 60.0,
-                }
-            )
-        if 12 <= st_loc.hour <= 18 and dur_min >= 90:
-            afternoon_long_nap = True
+        item = {
+            "startLoc": st_loc,
+            "wakeLoc": wk_loc,
+            "durMin": dur_min,
+            "bedSignedMin": _signed_bedtime_minutes(st_loc),
+            "wakeHour": wk_loc.hour + wk_loc.minute / 60.0,
+        }
+        is_afternoon_start = 11 <= st_loc.hour < 19
+        is_evening_same_day = st_loc.strftime("%Y-%m-%d") == target_day and st_loc.hour >= 19
+        if is_afternoon_start and dur_min >= 20:
+            afternoon_naps.append(item)
+        elif not is_evening_same_day and dur_min >= 120:
+            target_mains.append(item)
+
+    afternoon_long_nap = any(n["durMin"] >= 90 for n in afternoon_naps)
+    total_afternoon_nap_min = sum(n["durMin"] for n in afternoon_naps)
 
     already_slept_tonight = any(m["wakeLoc"] <= now_loc for m in target_mains)
     active_signals: list[dict[str, Any]] = []
@@ -510,65 +526,99 @@ def evaluate_circadian_guardrails(
                 }
             )
 
-    # 2. Post-all-nighter anti-post-noon lock-in & short-main afternoon nap cap guard
-    if target_mains:
-        # Primary morning/main sleep = earliest >=120m bout ending on target_day (or longest if multiple)
-        earliest_main = min(target_mains, key=lambda x: x["wakeLoc"])
-        latest_main = max(target_mains, key=lambda x: x["wakeLoc"])
-        bed_s = earliest_main["bedSignedMin"]
-        wk_h = latest_main["wakeHour"]
-        dur_h = round(earliest_main["durMin"] / 60.0, 2)
-        daytime_awake_ok = (not is_live_today) or ((8 * 60 <= now_min <= 22 * 60) and not is_sleeping_or_off)
+    # 2. Post-all-nighter anti-post-noon lock-in (primary overnight/morning sleep ONLY)
+    daytime_awake_ok = (not is_live_today) or ((8 * 60 <= now_min <= 22 * 60) and not is_sleeping_or_off)
+    if target_mains and daytime_awake_ok:
+        primary_main = max(target_mains, key=lambda x: x["durMin"])
+        bed_s = primary_main["bedSignedMin"]
+        wk_h = primary_main["wakeHour"]
+        dur_h = round(primary_main["durMin"] / 60.0, 2)
 
-        if daytime_awake_ok:
-            if late_wake_hour <= wk_h < 20.0 and latest_main["bedSignedMin"] >= 180:
-                active_signals.append(
-                    {
-                        "code": "post_allnighter_noon_guard",
-                        "severity": "high",
-                        "tier": "post_noon_wake",
-                        "metric": "wakeHour",
-                        "observed": latest_main["wakeLoc"].strftime("%H:%M"),
-                        "baseline": f"<{late_wake_hour:02d}:00",
-                        "deltaPct": round(100.0 * (wk_h - late_wake_hour) / max(1.0, float(late_wake_hour)), 1),
-                        "evidence": (
-                            f"{target_day} 醒于 {latest_main['wakeLoc'].strftime('%H:%M')}（过午 {late_wake_hour:02d}:00 锁死红线；"
-                            f"历史显示过午起次晚再熬到 04:00 概率飙升至 ~35%），下午严禁补觉，今晚 00:30-01:30 准时入睡"
-                        ),
-                    }
-                )
-            elif 240 <= bed_s < 720 and dur_h < 6.0:
-                active_signals.append(
-                    {
-                        "code": "post_allnighter_noon_guard",
-                        "severity": "high",
-                        "tier": "allnighter_short_sleep",
-                        "metric": "bedtime+sleepHours",
-                        "observed": f"{earliest_main['startLoc'].strftime('%H:%M')}/{dur_h:.1f}h",
-                        "baseline": f"<02:30/{target_sleep_h:.1f}h",
-                        "deltaPct": round(100.0 * (dur_h - target_sleep_h) / target_sleep_h, 1),
-                        "evidence": (
-                            f"{target_day} 极晚入睡（{earliest_main['startLoc'].strftime('%H:%M')}）且仅睡 {dur_h:.1f}h，"
-                            f"今日下午最多小憩 20-30 分钟、切忌长补觉，把睡压留给今晚 00:30-01:30 一次性补满"
-                        ),
-                    }
-                )
-            elif is_live_today and dur_h < 5.5 and (12 * 60 + 30 <= now_min <= 16 * 60 + 30) and not afternoon_long_nap:
-                active_signals.append(
-                    {
-                        "code": "post_allnighter_noon_guard",
-                        "severity": "medium",
-                        "tier": "short_main_afternoon_nap_guard",
-                        "metric": "mainSleepHours",
-                        "observed": dur_h,
-                        "baseline": target_sleep_h,
-                        "deltaPct": round(100.0 * (dur_h - target_sleep_h) / target_sleep_h, 1),
-                        "evidence": (
-                            f"{target_day} 主睡眠仅 {dur_h:.1f}h（目标 {target_sleep_h:.1f}h），"
-                            f"午后易昏睡：小憩请掐 25 分钟闹钟，避免睡满 2-3h 清空今晚睡压导致凌晨早醒"
-                        ),
-                    }
-                )
+        if late_wake_hour <= wk_h < 20.0 and bed_s >= 180:
+            active_signals.append(
+                {
+                    "code": "post_allnighter_noon_guard",
+                    "severity": "high",
+                    "tier": "post_noon_wake",
+                    "metric": "wakeHour",
+                    "observed": primary_main["wakeLoc"].strftime("%H:%M"),
+                    "baseline": f"<{late_wake_hour:02d}:00",
+                    "deltaPct": round(100.0 * (wk_h - late_wake_hour) / max(1.0, float(late_wake_hour)), 1),
+                    "evidence": (
+                        f"{target_day} 主睡醒于 {primary_main['wakeLoc'].strftime('%H:%M')}（过午 {late_wake_hour:02d}:00 锁死红线；"
+                        f"历史显示过午起次晚再熬到 04:00 概率飙升至 ~35%），下午严禁补觉，今晚 00:30-01:30 准时入睡"
+                    ),
+                }
+            )
+        elif 240 <= bed_s < 720 and dur_h < 6.0:
+            active_signals.append(
+                {
+                    "code": "post_allnighter_noon_guard",
+                    "severity": "high",
+                    "tier": "allnighter_short_sleep",
+                    "metric": "bedtime+sleepHours",
+                    "observed": f"{primary_main['startLoc'].strftime('%H:%M')}/{dur_h:.1f}h",
+                    "baseline": f"<02:30/{target_sleep_h:.1f}h",
+                    "deltaPct": round(100.0 * (dur_h - target_sleep_h) / target_sleep_h, 1),
+                    "evidence": (
+                        f"{target_day} 极晚入睡（{primary_main['startLoc'].strftime('%H:%M')}）且仅睡 {dur_h:.1f}h，"
+                        f"今日下午最多小憩 20-30 分钟、切忌长补觉，把睡压留给今晚 00:30-01:30 一次性补满"
+                    ),
+                }
+            )
+        elif is_live_today and dur_h < 5.5 and (12 * 60 + 30 <= now_min <= 16 * 60 + 30) and not afternoon_long_nap:
+            active_signals.append(
+                {
+                    "code": "post_allnighter_noon_guard",
+                    "severity": "low" if illness_active else "medium",
+                    "tier": "short_main_afternoon_nap_guard",
+                    "metric": "mainSleepHours",
+                    "observed": dur_h,
+                    "baseline": target_sleep_h,
+                    "deltaPct": round(100.0 * (dur_h - target_sleep_h) / target_sleep_h, 1),
+                    "evidence": (
+                        f"{target_day} 主睡眠仅 {dur_h:.1f}h（目标 {target_sleep_h:.1f}h）；"
+                        + (
+                            "当前处于病程恢复期，可适度午休 45-60 分钟补充体力，但仍建议避免超过 90 分钟"
+                            if illness_active
+                            else "午后易昏睡：小憩请掐 25 分钟闹钟，避免睡满 2-3h 清空今晚睡压导致凌晨早醒"
+                        )
+                    ),
+                }
+            )
+
+    # 2b. Dedicated Excessive Afternoon Nap Guard (distinct from overnight post-noon wake!)
+    if afternoon_naps and (afternoon_long_nap or total_afternoon_nap_min >= 110):
+        longest_nap = max(afternoon_naps, key=lambda x: x["durMin"])
+        nap_min = int(longest_nap["durMin"])
+        nap_span = f"{longest_nap['startLoc'].strftime('%H:%M')}-{longest_nap['wakeLoc'].strftime('%H:%M')}"
+        if illness_active:
+            nap_sev = "medium" if nap_min >= 135 else "low"
+            nap_tier = "illness_modulated_long_nap"
+            nap_ev = (
+                f"{target_day} 午后补觉 {nap_min}m（{nap_span}，超常规 90m 上限）；"
+                f"当前处于病程恢复期可适度放宽卧床补觉，但建议明日控制在 45-60m 内以防清空晚间睡压导致早醒"
+            )
+        else:
+            nap_sev = "high" if (nap_min >= 120 or (longest_nap["wakeHour"] >= 16.0 and nap_min >= 90)) else "medium"
+            nap_tier = "excessive_nap_gt120m" if nap_min >= 120 else "excessive_nap_gt90m"
+            nap_ev = (
+                f"{target_day} 午后补觉过长 {nap_min}m（{nap_span}，常规上限 30-45m / 警戒 90m），"
+                f"易大幅消耗腺苷睡压导致今晚入睡延迟或半夜早醒；建议把补觉收口在 30m 内"
+            )
+        active_signals.append(
+            {
+                "code": "excessive_afternoon_nap",
+                "severity": nap_sev,
+                "tier": nap_tier,
+                "metric": "afternoonNapMin",
+                "observed": nap_min,
+                "baseline": 45,
+                "deltaPct": round(100.0 * (nap_min - 45.0) / 45.0, 1),
+                "illnessModulated": bool(illness_active),
+                "evidence": nap_ev,
+            }
+        )
 
     # 3. Rolling 14-day SRI & circadian drift signal
     sri_val = sri.get("sriScore")
@@ -950,6 +1000,12 @@ def build_physiological_snapshot(
     seated_min = coach.current_seated_minutes(band_state=bstate, now_ts=cur_ts)
     away_now = _is_phone_away_from_home(config.data_dir, now_ms=int(cur_ts * 1000))
     mob = load_mobile_host_state(config.data_dir) or {}
+    illness_rec = evaluate_illness_recovery_tracker(
+        store,
+        config,
+        readiness=readiness,
+        as_of_date=readiness["date"],
+    )
     return {
         "ok": True,
         "date": readiness["date"],
@@ -959,6 +1015,7 @@ def build_physiological_snapshot(
         "ewmaBaseline": readiness["ewmaBaseline"],
         "hrvAutonomic": readiness.get("hrvAutonomic"),
         "sleepRegularity": readiness.get("sleepRegularity"),
+        "illnessRecovery": illness_rec,
         "circadianRisk": evaluate_circadian_guardrails(
             store,
             config,
@@ -968,6 +1025,7 @@ def build_physiological_snapshot(
             pc_presence=pc,
             seated_min=seated_min,
             sleep_regularity=readiness.get("sleepRegularity"),
+            illness_active=bool(illness_rec.get("active")),
         ),
         "readinessScore": readiness["readinessScore"],
         "readinessTier": readiness["readinessTier"],
@@ -984,6 +1042,249 @@ def build_physiological_snapshot(
     }
 
 
+def evaluate_illness_recovery_tracker(
+    store: HealthRawStore,
+    config: Config,
+    *,
+    readiness: dict[str, Any],
+    as_of_date: str | None = None,
+    illness_context: dict[str, Any] | None = None,
+    mrmem_context_client: MrMemClient | None = None,
+) -> dict[str, Any]:
+    """Cross-reference read-only MR-Mem illness mentions with wearable physiological recovery markers.
+
+    Tracks day-by-day HRV, latest sleep HR elevation (which catches acute illness faster than
+    lagging daily RHR), SpO2 floor, sleep fragmentation, and hydration gap, producing an objective
+    recovery stage (`acute_flare` / `recovering` / `near_baseline`) and return-to-load gate.
+    """
+    tz = config.tzinfo
+    target_day = (as_of_date or readiness.get("date") or "").strip() or datetime.now(tz).strftime("%Y-%m-%d")
+    ctx = (
+        dict(illness_context)
+        if illness_context is not None
+        else recall_recent_illness_context(
+            config,
+            as_of_date=target_day,
+            lookback_days=10,
+            client=mrmem_context_client,
+        )
+    )
+    if not ctx.get("active"):
+        return {
+            "active": False,
+            "status": str(ctx.get("status") or "none"),
+            "asOfDate": target_day,
+            "onsetDate": ctx.get("onsetDate"),
+            "daysSinceOnset": int(ctx.get("daysSinceOnset") or 0),
+            "symptoms": list(ctx.get("symptoms") or []),
+            "recoveryMentionedAt": ctx.get("recoveryMentionedAt"),
+            "recoveryStage": "resolved" if ctx.get("status") == "resolved" else "none",
+            "summary": "当前未检索到进行中的感冒/生病记录。",
+        }
+
+    base = readiness.get("ewmaBaseline") or {}
+    current = readiness.get("current") or {}
+    history = list(readiness.get("history") or [])
+    base_hrv = float(base["sleepHrvMs"]) if base.get("sleepHrvMs") else None
+    base_rhr = float(base["rhrBpm"]) if base.get("rhrBpm") else None
+
+    # Inspect recent sleep episodes (up to 36h back from target_day end) so crossing midnight
+    # at 00:xx does not blank out the evening's fresh sleep HRV / sleep HR markers!
+    try:
+        as_of_end_dt = datetime.strptime(target_day, "%Y-%m-%d").replace(tzinfo=tz) + timedelta(days=1)
+    except ValueError:
+        as_of_end_dt = datetime.now(tz) + timedelta(hours=1)
+    recent_cutoff_ms = int((as_of_end_dt - timedelta(hours=42)).timestamp() * 1000)
+    as_of_end_ms = int(as_of_end_dt.timestamp() * 1000)
+
+    episodes = store.list_merged_sleep_episodes(device_id=config.device_id, limit_rows=20, merge_gap_min=15)
+    today_eps = [
+        ep
+        for ep in episodes
+        if datetime.fromtimestamp(int(ep["wakeup_ts_ms"]) / 1000.0, tz=timezone.utc).astimezone(tz).strftime("%Y-%m-%d")
+        == target_day
+    ]
+    recent_eps = [
+        ep
+        for ep in episodes
+        if recent_cutoff_ms <= int(ep["wakeup_ts_ms"]) <= as_of_end_ms
+    ]
+    latest_ep = max(today_eps or recent_eps, key=lambda ep: int(ep["wakeup_ts_ms"])) if (today_eps or recent_eps) else None
+    latest_sleep_hr: float | None = None
+    latest_sleep_hrv: int | None = None
+    if latest_ep is not None:
+        ep_rows, _ = store.get_activity_window(
+            config.device_id, int(latest_ep["start_ts_ms"]), int(latest_ep["wakeup_ts_ms"])
+        )
+        ep_hrs = [int(r["heart_rate"]) for r in ep_rows if r.get("heart_rate") and 35 <= int(r["heart_rate"]) <= 130]
+        if ep_hrs:
+            latest_sleep_hr = round(float(statistics.median(ep_hrs)), 1)
+        if latest_ep.get("hrv_avg") is not None:
+            latest_sleep_hrv = int(latest_ep["hrv_avg"])
+        else:
+            ep_hrvs = [
+                int(h["hrv_ms"])
+                for h in store.list_hrv_samples(config.device_id, since_ms=int(latest_ep["start_ts_ms"]) - 1, limit=200)
+                if int(latest_ep["start_ts_ms"]) <= int(h.get("ts_ms") or 0) <= int(latest_ep["wakeup_ts_ms"])
+                and int(h.get("hrv_ms") or 0) > 0
+            ]
+            if ep_hrvs:
+                latest_sleep_hrv = int(round(sum(ep_hrvs) / len(ep_hrvs)))
+
+    eff_hrv = latest_sleep_hrv if latest_sleep_hrv is not None else current.get("sleepHrvMs")
+    hrv_delta_pct = (
+        round(100.0 * (float(eff_hrv) - base_hrv) / base_hrv, 1)
+        if (eff_hrv is not None and base_hrv and base_hrv > 0)
+        else None
+    )
+    # Use apples-to-apples baseline sleep HR median from prior pre-illness sleep episodes when available
+    # (avoids Xiaomi daily_summaries.hr_resting spikes distorting the reference), falling back to RHR+4.
+    onset_date = str(ctx.get("onsetDate") or target_day)
+    prior_sleep_meds: list[float] = []
+    for ep in episodes:
+        ep_day = datetime.fromtimestamp(int(ep["wakeup_ts_ms"]) / 1000.0, tz=timezone.utc).astimezone(tz).strftime("%Y-%m-%d")
+        if ep_day < onset_date and int(ep.get("total_min") or 0) >= 120:
+            p_rows, _ = store.get_activity_window(config.device_id, int(ep["start_ts_ms"]), int(ep["wakeup_ts_ms"]))
+            p_hrs = [int(r["heart_rate"]) for r in p_rows if r.get("heart_rate") and 35 <= int(r["heart_rate"]) <= 130]
+            if len(p_hrs) >= 15:
+                prior_sleep_meds.append(float(statistics.median(p_hrs)))
+    if prior_sleep_meds:
+        ref_sleep_hr = float(statistics.median(prior_sleep_meds))
+    else:
+        pre_ill_rhrs = [
+            float(h["rhrBpm"])
+            for h in history
+            if h.get("rhrBpm") is not None and str(h.get("date") or "") < onset_date
+        ]
+        all_prior_rhrs = [
+            float(h["rhrBpm"])
+            for h in history
+            if h.get("rhrBpm") is not None and str(h.get("date") or "") < target_day
+        ]
+        rhr_ref_src = pre_ill_rhrs or all_prior_rhrs
+        if rhr_ref_src:
+            ref_rhr = float(statistics.median(rhr_ref_src))
+        elif base_rhr is not None:
+            ref_rhr = base_rhr
+        else:
+            ref_rhr = 58.0
+        ref_sleep_hr = ref_rhr + 4.0
+    sleep_hr_elev = round(latest_sleep_hr - ref_sleep_hr, 1) if latest_sleep_hr is not None else None
+    spo2_min = current.get("spo2Min")
+    if spo2_min is None:
+        recent_spo2 = [h.get("spo2Min") for h in reversed(history) if h.get("spo2Min") is not None]
+        spo2_min = recent_spo2[0] if recent_spo2 else None
+    spo2_avg = current.get("spo2Avg")
+
+    water_st = load_water_state(config.data_dir, "")
+    water_cnt = int(water_st.get("count") or 0) if isinstance(water_st, dict) else 0
+    water_tgt = max(1, int(water_st.get("target") or 8)) if isinstance(water_st, dict) else 8
+
+    # Build multi-day physiological trajectory starting 1 day before onset
+    try:
+        traj_start = (datetime.strptime(onset_date, "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
+    except ValueError:
+        traj_start = onset_date
+    trajectory = [
+        {
+            "date": h["date"],
+            "sleepHrvMs": h.get("sleepHrvMs"),
+            "rhrBpm": h.get("rhrBpm"),
+            "spo2Min": h.get("spo2Min"),
+            "sleepHours": h.get("sleepHours"),
+        }
+        for h in history
+        if str(h.get("date") or "") >= traj_start
+    ]
+
+    # Classify objective physiological recovery stage
+    days_on = int(ctx.get("daysSinceOnset") or 1)
+    acute_flags = 0
+    if hrv_delta_pct is not None and hrv_delta_pct <= -15.0:
+        acute_flags += 1
+    if sleep_hr_elev is not None and sleep_hr_elev >= 5.0:
+        acute_flags += 1
+    if spo2_min is not None and int(spo2_min) <= 94:
+        acute_flags += 1
+
+    has_objective_vitals = (eff_hrv is not None) or (latest_sleep_hr is not None)
+    near_base_ok = (
+        has_objective_vitals
+        and (hrv_delta_pct is None or hrv_delta_pct >= -8.0)
+        and (sleep_hr_elev is None or sleep_hr_elev <= 3.0)
+        and (spo2_min is None or int(spo2_min) >= 96)
+    )
+    if acute_flags >= 1 or days_on <= 2:
+        stage = "acute_flare"
+        stage_label = "急性反应期（体征受压）" if acute_flags >= 1 else "病程初期（重点观察）"
+    elif near_base_ok and days_on >= 3:
+        stage = "near_baseline"
+        stage_label = "接近基线（准备收尾）"
+    else:
+        stage = "recovering"
+        stage_label = "稳步恢复期"
+
+    syms_txt = " / ".join(ctx.get("symptoms") or ["不适"])
+    vitals_bits: list[str] = []
+    if eff_hrv is not None:
+        d_s = f" ({hrv_delta_pct:+.1f}% vs 基线 {base_hrv:.0f}ms)" if (hrv_delta_pct is not None and base_hrv) else ""
+        vitals_bits.append(f"最近睡眠 HRV {eff_hrv}ms{d_s}")
+    if latest_sleep_hr is not None:
+        e_s = f" ({sleep_hr_elev:+.1f} bpm vs 常态)" if sleep_hr_elev is not None else ""
+        vitals_bits.append(f"睡眠心率中位 {latest_sleep_hr:.0f} bpm{e_s}")
+    if spo2_min is not None:
+        vitals_bits.append(f"血氧最低 {spo2_min}%")
+    vitals_bits.append(f"饮水 {water_cnt}/{water_tgt} 杯")
+
+    checklist = [
+        f"补水优先：当前仅 {water_cnt}/{water_tgt} 杯，感冒期建议温水补足至 {water_tgt} 杯以上"
+        if water_cnt < max(4, water_tgt // 2)
+        else f"饮水达标（{water_cnt}/{water_tgt} 杯），继续保持温水补液",
+        "体能红线：连续 2 晚 HRV 回升至基线 -10% 内且睡眠心率回落至基线 +3 bpm 内，再恢复高强度踢球/壶铃",
+        "血氧与呼吸监测：若夜间最低 SpO2 连续 <=94% 或出现高热/胸闷，请及时线下就医",
+    ]
+    summary = (
+        f"病程第 {days_on} 天（起始 {onset_date}，症状：{syms_txt}，阶段：{stage_label}）；"
+        + "；".join(vitals_bits)
+        + "。"
+    )
+
+    return {
+        "active": True,
+        "status": "active",
+        "asOfDate": target_day,
+        "onsetDate": onset_date,
+        "lastMentionDate": ctx.get("lastMentionDate"),
+        "daysSinceOnset": days_on,
+        "symptoms": list(ctx.get("symptoms") or []),
+        "medicationMentioned": bool(ctx.get("medicationMentioned")),
+        "recoveryStage": stage,
+        "recoveryStageLabel": stage_label,
+        "vitals": {
+            "latestSleepHrvMs": latest_sleep_hrv,
+            "dailySleepHrvMs": current.get("sleepHrvMs"),
+            "baselineHrvMs": base_hrv,
+            "hrvDeltaPct": hrv_delta_pct,
+            "latestSleepHrBpm": latest_sleep_hr,
+            "baselineSleepHrRef": round(ref_sleep_hr, 1),
+            "sleepHrElevationBpm": sleep_hr_elev,
+            "rhrBpm": current.get("rhrBpm"),
+            "spo2Min": spo2_min,
+            "spo2Avg": spo2_avg,
+            "sleepEpisodeCountToday": len(today_eps),
+            "waterCount": water_cnt,
+            "waterTarget": water_tgt,
+        },
+        "trajectory": trajectory,
+        "mentions": [
+            {"date": m.get("date"), "localTime": m.get("localTime"), "symptoms": m.get("symptoms") or []}
+            for m in list(ctx.get("mentions") or [])[:4]
+        ],
+        "checklist": checklist,
+        "summary": summary,
+    }
+
+
 def detect_physiological_anomalies(
     store: HealthRawStore,
     config: Config,
@@ -994,6 +1295,7 @@ def detect_physiological_anomalies(
     pc_presence_override: dict[str, Any] | None = None,
     stress_override: dict[str, Any] | None = None,
     seated_min_override: int | None = None,
+    illness_context_override: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Detect structured multi-signal physiological anomalies against personal EWMA baselines."""
     cur_ts = float(time.time() if now_ts is None else now_ts)
@@ -1159,7 +1461,31 @@ def detect_physiological_anomalies(
             }
         )
 
-    # 7. Circadian guardrails (02:30 focus cutoff, post-all-nighter anti-noon lock-in, 14-day SRI drift)
+    # 7. Cross-scope read-only MR-Mem illness recovery tracker (modulates circadian/nap guardrails)
+    illness_recovery = evaluate_illness_recovery_tracker(
+        store,
+        config,
+        readiness=readiness,
+        as_of_date=readiness["date"],
+        illness_context=illness_context_override,
+    )
+    if illness_recovery.get("active"):
+        stage = str(illness_recovery.get("recoveryStage") or "recovering")
+        iv = illness_recovery.get("vitals") or {}
+        anomalies.append(
+            {
+                "code": "illness_recovery_watch",
+                "severity": "medium" if stage == "acute_flare" else "low",
+                "tier": stage,
+                "metric": "illnessDays",
+                "observed": int(illness_recovery.get("daysSinceOnset") or 1),
+                "baseline": 0,
+                "deltaPct": float(iv.get("hrvDeltaPct") or 0.0),
+                "evidence": str(illness_recovery.get("summary") or ""),
+            }
+        )
+
+    # 8. Circadian guardrails (02:30 focus cutoff, post-all-nighter anti-noon lock-in, afternoon nap cap, 14d SRI)
     pc_live = (
         pc_presence_override
         if pc_presence_override is not None
@@ -1174,6 +1500,7 @@ def detect_physiological_anomalies(
         pc_presence=pc_live,
         seated_min=seated_min,
         sleep_regularity=readiness.get("sleepRegularity"),
+        illness_active=bool(illness_recovery.get("active")),
     )
     anomalies.extend(circadian_risk.get("activeSignals") or [])
 
@@ -1188,6 +1515,7 @@ def detect_physiological_anomalies(
         "hrvAutonomic": readiness.get("hrvAutonomic"),
         "sleepRegularity": readiness.get("sleepRegularity"),
         "circadianRisk": circadian_risk,
+        "illnessRecovery": illness_recovery,
         "current": current,
         "bandState": bstate,
         "seatedMinutes": seated_min,
@@ -1412,6 +1740,22 @@ def _deterministic_policy_decision(
         else:
             title = "午后控睡提醒"
             body = "昨晚主睡偏短，午睡请掐25分钟闹钟，避免清空今晚睡压。"
+        launch_rpk = ""
+    elif "excessive_afternoon_nap" in codes:
+        en = next(a for a in anomalies if a["code"] == "excessive_afternoon_nap")
+        action = "cap_afternoon_nap"
+        if en.get("illnessModulated"):
+            title = "病程恢复·控午睡"
+            body = f"今天午休{en['observed']}分，生病期可多休但明日建议收在60分内防早醒。"
+        else:
+            title = "午后补觉过长"
+            body = f"今日午睡{en['observed']}分易耗尽晚间睡压，明日建议闹钟掐30分钟内。"
+        launch_rpk = ""
+    elif "illness_recovery_watch" in codes and len(codes) == 1:
+        ir = next(a for a in anomalies if a["code"] == "illness_recovery_watch")
+        action = "rest_and_hydrate"
+        title = "感冒恢复追踪"
+        body = f"{ir['evidence'][:72]}"
         launch_rpk = ""
     elif "acute_load_mismatch" in codes or ("hrv_drop" in codes and "rhr_spike" in codes):
         action = "reduce_training_load"
