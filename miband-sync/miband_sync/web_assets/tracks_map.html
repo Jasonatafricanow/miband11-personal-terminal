@@ -323,11 +323,13 @@ function renderList() {
     STATE.tracks.forEach(t => {
       const div = document.createElement("div");
       div.className = "item" + (STATE.activeTrackId === t.trackId ? " active" : "");
-      const mBadges = (t.matchedMineSites || []).map(ms => `<span class="badge badge-mine">⛏️ ${ms.name}</span>`).join(" ");
+      const mBadges = (t.matchedMineSites || []).map(ms => `<span class="badge badge-mine">⛏️ ${esc(ms.name)}</span>`).join(" ");
       const oBadge = t.osrmStats ? `<span class="badge badge-osrm">贴路 ${t.osrmStats.matchedPct}% / 越野 ${t.osrmStats.offRoadPct}%</span>` : "";
+      const routeDiv = t.routeLabel ? `<div style="font-size:11px;color:#374151;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(t.routeLabel)}</div>` : "";
       div.innerHTML =
-        `<div class="item-title"><span>${(t.startUtc || "").slice(0,10)} · ${t.sport}</span><span>${t.distanceKm} km</span></div>` +
-        `<div class="item-meta"><span>${t.durationMin}m</span><span>HR ${t.avgHr || "--"}/${t.maxHr || "--"}</span><span>${t.region}</span>${oBadge}${mBadges}</div>`;
+        `<div class="item-title"><span>${(t.startUtc || "").slice(0,10)} · ${esc(t.sport)}</span><span>${t.distanceKm} km</span></div>` +
+        routeDiv +
+        `<div class="item-meta"><span>${t.durationMin ?? "--"}m</span><span>HR ${t.avgHr || "--"}/${t.maxHr || "--"}</span><span>${esc(t.source || t.region)}</span>${oBadge}${mBadges}</div>`;
       div.onclick = () => selectTrack(t);
       el.appendChild(div);
     });
@@ -397,8 +399,9 @@ function selectTrack(t) {
     : "尚未做 OSRM 几何贴路";
   const mineTxt = (t.matchedMineSites || []).map(m => `${m.name}(${m.minDistM}m)`).join("、") || "无";
   card.innerHTML =
-    `<h4><span>${(t.startUtc || "").slice(0,16).replace("T"," ")} · ${t.sport}</span><button onclick="document.getElementById('detailCard').style.display='none'">×</button></h4>` +
-    `<div>里程 <strong>${t.distanceKm} km</strong> · 时长 <strong>${t.durationMin}m</strong> · 爬升 ${t.ascentM ?? "--"}m</div>` +
+    `<h4><span>${(t.startUtc || "").slice(0,16).replace("T"," ")} · ${esc(t.sport)}</span><button onclick="document.getElementById('detailCard').style.display='none'">×</button></h4>` +
+    `${t.routeLabel ? `<div style="font-weight:600;color:#0f766e;margin-bottom:4px">${esc(t.routeLabel)}</div>` : ""}` +
+    `<div>里程 <strong>${t.distanceKm} km</strong> · 时长 <strong>${t.durationMin ?? "--"}m</strong> · 爬升 ${t.ascentM ?? "--"}m</div>` +
     `<div>心率 均 <strong>${t.avgHr ?? "--"}</strong> / 峰 <strong>${t.maxHr ?? "--"}</strong> · 关联矿点: ${mineTxt}</div>` +
     `<div style="margin-top:4px;color:#374151" id="osrmLine">${osrmTxt}</div>` +
     `<div class="row" style="margin-top:8px">` +

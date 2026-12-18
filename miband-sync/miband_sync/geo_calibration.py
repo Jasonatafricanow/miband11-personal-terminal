@@ -1233,7 +1233,7 @@ def build_tracks_overview(
     region: str = "",
     year: int | None = None,
     category: str = "",
-    limit: int = 400,
+    limit: int = 1000,
 ) -> dict[str, Any]:
     """Build lightweight JSON overview for the interactive NAS map dashboard (`/tracks`)."""
     db_path = ensure_vault_schema(vault_dir)
@@ -1257,7 +1257,8 @@ def build_tracks_overview(
             SELECT track_id, source, orig_filename, start_utc, end_utc, year, sport, category,
                    duration_min, distance_km, ascent_m, avg_hr, max_hr, point_count,
                    start_lat, start_lon, end_lat, end_lon, region, needs_gcj02,
-                   simplified_polyline_json, osrm_stats_json, matched_mine_sites_json
+                   simplified_polyline_json, osrm_stats_json, matched_mine_sites_json,
+                   place_calibration_json
             FROM tracks {where_sql}
             ORDER BY start_utc DESC
             LIMIT ?
@@ -1267,6 +1268,14 @@ def build_tracks_overview(
 
         tracks_out = []
         for r in t_rows:
+            pcal = json.loads(r["place_calibration_json"]) if r["place_calibration_json"] else None
+            route_lbl = ""
+            if isinstance(pcal, dict):
+                sp, ep = str(pcal.get("startPoi") or "").strip(), str(pcal.get("endPoi") or "").strip()
+                if sp and ep:
+                    route_lbl = f"{sp} → {ep}" if sp != ep else sp
+                elif sp or ep:
+                    route_lbl = sp or ep
             tracks_out.append(
                 {
                     "trackId": r["track_id"],
@@ -1285,6 +1294,7 @@ def build_tracks_overview(
                     "startLon": r["start_lon"],
                     "region": r["region"],
                     "needsGcj02": bool(r["needs_gcj02"]),
+                    "routeLabel": route_lbl,
                     "polyline": json.loads(r["simplified_polyline_json"] or "[]"),
                     "osrmStats": json.loads(r["osrm_stats_json"]) if r["osrm_stats_json"] else None,
                     "matchedMineSites": json.loads(r["matched_mine_sites_json"]) if r["matched_mine_sites_json"] else [],
@@ -1312,7 +1322,7 @@ def build_tracks_overview(
                 "provider": r["calibration_provider"] or "",
             }
             for r in conn.execute(
-                f"SELECT * FROM stay_point_clusters {c_where} ORDER BY visit_count DESC LIMIT 120",
+                f"SELECT * FROM stay_point_clusters {c_where} ORDER BY visit_count DESC LIMIT 200",
                 c_args,
             ).fetchall()
         ]
