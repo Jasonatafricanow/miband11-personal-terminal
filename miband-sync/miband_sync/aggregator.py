@@ -342,8 +342,9 @@ def aggregate_day(
     # Prefer DailySummary for resting HR / steps / calories, but cross-check against minute PPG
     # so early-morning partial snapshots or awake-window delta summaries cannot truncate steps or inflate RHR.
     sample_count = int(act.get("sample_count") or 0)
-    act_hr_min = int(act["hr_min"]) if act.get("hr_min") is not None else None
-    act_hr_max = int(act["hr_max"]) if act.get("hr_max") is not None else None
+    act_hr_min = int(act["hr_min"]) if (act.get("hr_min") is not None and 30 <= int(act["hr_min"]) <= 230) else None
+    act_hr_max = int(act["hr_max"]) if (act.get("hr_max") is not None and 30 <= int(act["hr_max"]) <= 230) else None
+    act_hr_floor = int(act["hr_floor_35"]) if act.get("hr_floor_35") is not None else None
     act_hr_p05 = int(act["hr_p05"]) if act.get("hr_p05") is not None else None
     act_hr_samples = int(act.get("hr_sample_count") or 0)
 
@@ -352,11 +353,11 @@ def aggregate_day(
         cand_rhr = int(summary["hr_resting"])
         if 35 <= cand_rhr <= 140:
             rhr_bpm = cand_rhr
-    if rhr_bpm is not None and act_hr_p05 is not None and act_hr_min is not None:
-        # Mi Band 11 incremental DailySummary resets HR stats across syncs; if summary RHR sits far above
-        # actual minute-level resting HR floor (e.g. awake-only delta window 74 bpm vs 55 min / 60 p05),
-        # fall back to the 5th-percentile minute HR.
-        if (rhr_bpm - act_hr_min) >= 10 and rhr_bpm > (act_hr_p05 + 4):
+    if rhr_bpm is not None and act_hr_samples >= 180 and act_hr_p05 is not None and act_hr_floor is not None:
+        # Mi Band 11 incremental DailySummary resets HR stats across syncs; only override when we have
+        # >=3h of minute PPG AND summary RHR sits unmistakably above both the 35..220 floor (+12 bpm)
+        # and the 5th-percentile resting band (+8 bpm), avoiding false overrides on normal healthy days.
+        if (rhr_bpm - act_hr_floor) >= 12 and (rhr_bpm - act_hr_p05) >= 8:
             rhr_bpm = act_hr_p05
     elif rhr_bpm is None and act_hr_p05 is not None and act_hr_samples >= 180:
         rhr_bpm = act_hr_p05
@@ -377,11 +378,11 @@ def aggregate_day(
     elif sample_count > 0 and act.get("active_kcal_sum") is not None and int(act["active_kcal_sum"]) > 0:
         active_kcal = int(act["active_kcal_sum"])
 
-    hr_avg = float(summary["hr_avg"]) if (summary and summary.get("hr_avg") is not None) else (
+    hr_avg = float(summary["hr_avg"]) if (summary and summary.get("hr_avg") is not None and 30 <= float(summary["hr_avg"]) <= 230) else (
         float(act["hr_avg"]) if act.get("hr_avg") is not None else None
     )
-    ds_hr_min = int(summary["hr_min"]) if (summary and summary.get("hr_min") is not None and int(summary["hr_min"]) >= 30) else None
-    ds_hr_max = int(summary["hr_max"]) if (summary and summary.get("hr_max") is not None and int(summary["hr_max"]) <= 230) else None
+    ds_hr_min = int(summary["hr_min"]) if (summary and summary.get("hr_min") is not None and 30 <= int(summary["hr_min"]) <= 230) else None
+    ds_hr_max = int(summary["hr_max"]) if (summary and summary.get("hr_max") is not None and 30 <= int(summary["hr_max"]) <= 230) else None
     if ds_hr_min is not None and act_hr_min is not None:
         hr_min = min(ds_hr_min, act_hr_min)
     else:
@@ -391,10 +392,12 @@ def aggregate_day(
     else:
         hr_max = ds_hr_max if ds_hr_max is not None else act_hr_max
 
-    spo2_avg = float(summary["spo2_avg"]) if (summary and summary.get("spo2_avg") is not None) else (
+    spo2_avg = float(summary["spo2_avg"]) if (summary and summary.get("spo2_avg") is not None and 50 <= float(summary["spo2_avg"]) <= 100) else (
         float(act["spo2_avg"]) if act.get("spo2_avg") is not None else None
     )
-    spo2_min = int(summary["spo2_min"]) if (summary and summary.get("spo2_min") is not None) else act.get("spo2_min")
+    ds_spo2_min = int(summary["spo2_min"]) if (summary and summary.get("spo2_min") is not None and 50 <= int(summary["spo2_min"]) <= 100) else None
+    act_spo2_min = int(act["spo2_min"]) if (act.get("spo2_min") is not None and 50 <= int(act["spo2_min"]) <= 100) else None
+    spo2_min = ds_spo2_min if ds_spo2_min is not None else act_spo2_min
     stress_avg = float(summary["stress_avg"]) if (summary and summary.get("stress_avg") is not None) else (
         float(act["stress_avg"]) if act.get("stress_avg") is not None else None
     )

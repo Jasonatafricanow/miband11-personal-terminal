@@ -1219,21 +1219,16 @@ def save_raw_activity_bin(raw_dir: Path, fid: ActivityFileId, data: bytes) -> Pa
             return target
         if old_has_hdr and new_has_hdr:
             try:
-                utc_tz = ZoneInfo("UTC")
-                old_row = parse_daily_summary(fid, existing, device_id="_chk", tz=utc_tz, source="chk")
-                new_row = parse_daily_summary(fid, data, device_id="_chk", tz=utc_tz, source="chk")
-                if old_row is not None and new_row is None:
-                    return target
-                if (
-                    old_row is not None
-                    and new_row is not None
-                    and old_row.steps is not None
-                    and new_row.steps is not None
-                    and new_row.steps < old_row.steps
-                ):
-                    return target
+                old_row = parse_daily_summary(fid, existing, device_id="_chk", tz=timezone.utc, source="chk")
+                new_row = parse_daily_summary(fid, data, device_id="_chk", tz=timezone.utc, source="chk")
             except Exception:
-                pass
+                # Fail closed: preserve existing valid archive if incoming bytes cannot be parsed safely
+                return target
+            if old_row is not None:
+                if new_row is None:
+                    return target
+                if old_row.steps is not None and (new_row.steps is None or new_row.steps < old_row.steps):
+                    return target
 
     if fid.file_type == TYPE_ACTIVITY and fid.subtype == SUBTYPE_ACTIVITY_DAILY and fid.detail_type == DETAIL_DETAILS:
         if len(data) < len(existing):

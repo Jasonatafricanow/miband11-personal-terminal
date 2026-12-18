@@ -510,6 +510,11 @@ def test_save_raw_activity_bin_guards_zero_rollover_and_lower_step_daily_summary
     save_raw_activity_bin(tmp_path, fid, lower_bin)
     assert (tmp_path / fid.filename).read_bytes() == full_bin
 
+    # 3b. Partial snapshot omitting steps bit (steps=None) MUST NOT clobber valid archive
+    hr_only_bin = _wrap_crc(fid_bytes + b"\x00" + bytes([0x10, 0x00, 0x00, 0x00]) + bytes(53))
+    save_raw_activity_bin(tmp_path, fid, hr_only_bin)
+    assert (tmp_path / fid.filename).read_bytes() == full_bin
+
     # 4. Higher-step valid snapshot DOES upgrade archive
     save_raw_activity_bin(tmp_path, fid, higher_bin)
     assert (tmp_path / fid.filename).read_bytes() == higher_bin

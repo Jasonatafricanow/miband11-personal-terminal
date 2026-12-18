@@ -1558,24 +1558,35 @@ def forward_band_dose_action(
     amount: str = "1份",
     note: str = "小米手环快捷打卡",
     nutrition_base_url: str | None = None,
-    event_id: str | None = None,
+    event_id: str | int | None = None,
     taken_at_ms: int | None = None,
     dedup_window_sec: int = 300,
 ) -> tuple[int, Any]:
     """Forward a one-tap supplement/medication check-in from the band to /api/dose-webhook."""
     base = (nutrition_base_url or _nutrition_base_url(config)).rstrip("/")
-    if taken_at_ms is not None and int(taken_at_ms) > 0:
-        taken_dt = datetime.fromtimestamp(int(taken_at_ms) / 1000.0, tz=timezone.utc).replace(microsecond=0)
+    valid_taken_ms: int | None = None
+    if taken_at_ms is not None and not isinstance(taken_at_ms, bool):
+        try:
+            cand_ms = int(taken_at_ms)
+            # Accept realistic Unix epoch ms between 2020-01-01 and 2100-01-01
+            if 1_577_836_800_000 <= cand_ms <= 4_102_444_800_000:
+                valid_taken_ms = cand_ms
+        except (TypeError, ValueError):
+            pass
+    if valid_taken_ms is not None:
+        taken_dt = datetime.fromtimestamp(valid_taken_ms / 1000.0, tz=timezone.utc).replace(microsecond=0)
     else:
         taken_dt = datetime.now(timezone.utc).replace(microsecond=0)
     taken_iso = taken_dt.isoformat().replace("+00:00", "Z")
+    win = max(60, int(dedup_window_sec))
+    ev_str = "" if (event_id is None or isinstance(event_id, bool)) else str(event_id).strip()
     # Prefer client-supplied event_id or tap timestamp so replayed offline queues never duplicate doses across minutes.
-    if event_id and str(event_id).strip():
-        dedup_seed = f"{config.nutrition_member_id}:{medication}:ev:{str(event_id).strip()}"
-    elif taken_at_ms is not None and int(taken_at_ms) > 0:
-        dedup_seed = f"{config.nutrition_member_id}:{medication}:ts:{int(taken_at_ms) // 60_000}"
+    if ev_str != "":
+        dedup_seed = f"{config.nutrition_member_id}:{medication}:ev:{ev_str}"
+    elif valid_taken_ms is not None:
+        bucket = (valid_taken_ms // 1000) // win
+        dedup_seed = f"{config.nutrition_member_id}:{medication}:ts{win}:{bucket}"
     else:
-        win = max(60, int(dedup_window_sec))
         bucket = int(taken_dt.timestamp()) // win
         dedup_seed = f"{config.nutrition_member_id}:{medication}:win{win}:{bucket}"
     digest = hashlib.sha256(dedup_seed.encode("utf-8")).hexdigest()[:12]
