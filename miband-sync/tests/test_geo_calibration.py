@@ -218,21 +218,28 @@ def test_mine_site_import_cross_match_and_live_timeline_lookup(tmp_path: Path) -
     assert imp["imported"] == 1
     assert imp["crossMatch"]["linkedTrackPairs"] == 1
 
-    # Import KML placemark
+    # Import KML placemark (Point + Polygon boundary)
     kml_data = b"""<?xml version="1.0" encoding="UTF-8"?>
     <kml xmlns="http://www.opengis.net/kml/2.2"><Document>
       <Placemark><name>KML Sample Point</name><description>Synthetic demo point</description>
       <Point><coordinates>32.5930,-25.9730,0</coordinates></Point></Placemark>
+      <Placemark><name>KML Sample Polygon</name><description>Synthetic boundary</description>
+      <Polygon><outerBoundaryIs><LinearRing><coordinates>
+        32.588,-25.968,0 32.588,-25.972,0 32.594,-25.972,0 32.594,-25.968,0 32.588,-25.968,0
+      </coordinates></LinearRing></outerBoundaryIs></Polygon></Placemark>
     </Document></kml>"""
     imp2 = import_mine_sites_bytes(vault, "pits.kml", kml_data)
     assert imp2["ok"] is True
-    assert imp2["crossMatch"]["linkedTrackPairs"] == 2
+    assert imp2["imported"] == 2
+    assert imp2["crossMatch"]["linkedTrackPairs"] == 3
 
-    # Verify overview includes both sites linked onto trk001
+    # Verify overview includes point + polygon sites linked onto trk001
     ov = build_tracks_overview(vault, region="mozambique")
     assert ov["ok"] is True
-    assert len(ov["mineSites"]) == 2
-    assert len(ov["tracks"][0]["matchedMineSites"]) == 2
+    assert len(ov["mineSites"]) == 3
+    poly_site = next(s for s in ov["mineSites"] if s["name"] == "KML Sample Polygon")
+    assert poly_site["polygon"] is not None and len(poly_site["polygon"]) == 5
+    assert len(ov["tracks"][0]["matchedMineSites"]) == 3
 
     # Verify live outing event auto-resolves place name from calibrated mine_sites!
     hit = lookup_calibrated_place(cfg.archive_dir, -25.9691, 32.5891)

@@ -308,6 +308,12 @@ function renderMap(fitView) {
       `</div></div>`
     );
     m.addTo(mineGroup);
+    if (s.polygon && s.polygon.length >= 3) {
+      const poly = L.polygon(s.polygon, { color: "#dc2626", weight: 2.5, fillColor: "#ef4444", fillOpacity: 0.22 });
+      poly.bindPopup(`<strong>📐 ${esc(s.name)}</strong><br/>${esc(s.gradeNotes || "自定义多边形矿权/探查边界")}`);
+      poly.addTo(mineGroup);
+      s.polygon.forEach(pt => bounds.push(pt));
+    }
     if (isHit || !isPub) bounds.push([s.lat, s.lon]);
   });
 
