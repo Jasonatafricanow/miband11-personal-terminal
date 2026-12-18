@@ -782,3 +782,126 @@ def test_meeting_away_budget_guards_and_llm_fallback(tmp_path: Path) -> None:
     assert "daily_budget_guard" in fourth["guardrail"]["suppressedBy"]
     assert fourth["dispatch"]["wristQueued"] is False
 
+
+def test_ewma_readiness_penalizes_fragmented_sleep_circadian_risk_and_surfaces_min_hrv(tmp_path: Path) -> None:
+    cfg = _make_config(tmp_path)
+    store = HealthRawStore(cfg.raw_db_path)
+    base_day = datetime(2026, 12, 13, 0, 0, 0, tzinfo=TZ)
+    # Seed 5 irregular prior days with clean RHR ~58 and HRV ~55
+    for idx, (bed_h, dur_m, rhr, hrv) in enumerate([
+        (8, 280, 58, 59),
+        (7, 270, 55, 60),
+        (6, 360, 58, 53),
+        (11, 330, 58, 55),
+        (2, 415, 60, 46),
+    ]):
+        dt = base_day + timedelta(days=idx)
+        day_str = dt.strftime("%Y-%m-%d")
+        st = int((dt + timedelta(hours=bed_h)).timestamp() * 1000)
+        wk = st + dur_m * 60_000
+        store.upsert_sleep_sessions([
+            SleepSessionRow(
+                device_id=cfg.device_id,
+                start_ts_ms=st,
+                wakeup_ts_ms=wk,
+                into_bed_ts_ms=st,
+                wake_date=day_str,
+                is_awake=1,
+                total_min=dur_m,
+                deep_min=55,
+                light_min=max(60, dur_m - 105),
+                rem_min=50,
+                awake_min=10,
+                hrv_avg=hrv,
+                source="mobile_spp",
+            )
+        ])
+        store.upsert_daily_summaries([
+            DailySummaryRow(
+                device_id=cfg.device_id,
+                day_date=day_str,
+                ts_ms=int((dt + timedelta(hours=22)).timestamp() * 1000),
+                steps=1500,
+                hr_resting=rhr,
+                hr_avg=76,
+                hr_min=54,
+                hr_max=115,
+                spo2_avg=96,
+                spo2_min=95,
+                spo2_max=98,
+                stress_avg=32,
+                stress_min=15,
+                stress_max=45,
+                calories=250,
+                active_calories=240,
+                standing=8,
+                recovery_hours=None,
+                vitality_current=20,
+                source="mobile_spp",
+            )
+        ])
+
+    # Target day: 2026-12-18 has 3 fragmented sleep chunks totaling 7.38h (195m + 121m afternoon nap + 127m evening)
+    # with morning HRV 46 and evening HRV plunging to 37, and RHR 54.
+    d18 = datetime(2026, 12, 18, 0, 0, 0, tzinfo=TZ)
+    chunks = [
+        (2, 3, 195, 46),
+        (13, 36, 121, 57),
+        (21, 35, 127, 37),
+    ]
+    store.upsert_sleep_sessions([
+        SleepSessionRow(
+            device_id=cfg.device_id,
+            start_ts_ms=int((d18 + timedelta(hours=h, minutes=m)).timestamp() * 1000),
+            wakeup_ts_ms=int((d18 + timedelta(hours=h, minutes=m + dur)).timestamp() * 1000),
+            into_bed_ts_ms=int((d18 + timedelta(hours=h, minutes=m)).timestamp() * 1000),
+            wake_date="2026-12-18",
+            is_awake=1,
+            total_min=dur,
+            deep_min=40,
+            light_min=max(30, dur - 75),
+            rem_min=35,
+            awake_min=3,
+            hrv_avg=hrv,
+            source="algo_calibrated",
+        )
+        for h, m, dur, hrv in chunks
+    ])
+    store.upsert_daily_summaries([
+        DailySummaryRow(
+            device_id=cfg.device_id,
+            day_date="2026-12-18",
+            ts_ms=int((d18 + timedelta(hours=23, minutes=42)).timestamp() * 1000),
+            steps=590,
+            hr_resting=54,
+            hr_avg=75,
+            hr_min=53,
+            hr_max=109,
+            spo2_avg=95,
+            spo2_min=95,
+            spo2_max=97,
+            stress_avg=28,
+            stress_min=6,
+            stress_max=46,
+            calories=246,
+            active_calories=246,
+            standing=6,
+            recovery_hours=None,
+            vitality_current=28,
+            source="mobile_spp",
+        )
+    ])
+
+    rd = compute_ewma_readiness(store, cfg, as_of_date="2026-12-18")
+    assert rd["current"]["sleepHours"] == 7.38
+    assert rd["current"]["sleepEpisodesCount"] == 3
+    assert rd["current"]["sleepHrvMs"] == 46
+    assert rd["current"]["minSessionHrvMs"] == 37
+    # Must NOT receive optimal (>=80) or +5 sleep bonus when fragmented across 3 chunks under high circadian risk
+    assert rd["readinessTier"] != "optimal"
+    assert rd["readinessScore"] < 70
+    factors = {b["factor"]: b["delta"] for b in rd["scoreBreakdown"]}
+    assert factors.get("sleep_fragmentation", 0) < 0
+    assert factors.get("circadian", 0) < 0
+
+

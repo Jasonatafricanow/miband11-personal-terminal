@@ -1450,6 +1450,21 @@ class HealthRawStore:
                 return int(round(float(srow["avg_ms"])))
         return None
 
+    def get_day_sleep_hrv_min(self, device_id: str, day_date: str) -> int | None:
+        """Return lowest per-session Sleep HRV (RMSSD, ms) on `day_date` so multi-episode evening dips remain visible."""
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT MIN(hrv_avg) AS min_hrv
+                FROM sleep_sessions
+                WHERE device_id = ? AND wake_date = ? AND hrv_avg IS NOT NULL AND hrv_avg BETWEEN 1 AND 250
+                """,
+                (device_id, day_date),
+            ).fetchone()
+            if row and row["min_hrv"] is not None:
+                return int(row["min_hrv"])
+        return None
+
     def list_mindfulness_sessions(
         self,
         device_id: str,
