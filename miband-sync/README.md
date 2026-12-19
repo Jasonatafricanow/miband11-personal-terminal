@@ -1,6 +1,6 @@
 # miband-sync (`v2.5.0`)
 
-小米手环 11（`miwear.watch.q66cn`，固件 `4.100.161`）的**去云端边缘健康遥测、睡眠分期 v2.1、双档自适应血氧与专业运动科学后端底座**（`184 passed` pytest 单元测试）：
+小米手环 11（`miwear.watch.q66cn`，固件 `4.100.161`）的**去云端边缘健康遥测、睡眠分期 v2.1、双档自适应血氧与专业运动科学后端底座**（`185 passed` pytest 单元测试）：
 
 - **主力通道（手机 SPPv2 无头直连，`HomeHub-Android v1.5.16`）**：手机经 BT Classic SPP RFCOMM Ch5 直连手环，向 NAS `miband-sync web-console (:8788)` 上报 `raw-bin`、RPK 代理、心跳与 `.FIT`/`.GPX`，所有算法与持久化 100% 留在 NAS，手机侧同步双写 Google Health Connect (`schemaVersion: 2`)；
 - **自动热备通道（NAS `miband-ble-daemon`）**：默认启用 20 分钟 Phone ⇄ NAS 主站租约仲裁，手机在线期间静默 `STANDBY` 零抢链，断连超时自动接管；
