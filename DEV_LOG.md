@@ -1,10 +1,10 @@
 # 小米手环 11 去云端个人终端 — 完整开发与踩坑日志
 
-> 本文档完整记录从零接管 **Xiaomi Smart Band 11（`miwear.watch.q66cn` / 固件 `4.100.161`）** 到演进至 **项目主版本 `v2.4.0`（2026-12-19，全 21 个开发阶段，单测 `162 passed`）** 的全周期迭代、硬核踩坑全景复盘与后续路线（所有个人隐私标识已脱敏）。
+> 本文档完整记录从零接管 **Xiaomi Smart Band 11（`miwear.watch.q66cn` / 固件 `4.100.161`）** 到演进至 **项目主版本 `v2.5.0`（2026-12-20，全 22 个开发阶段，当前 `main` 全量单测 `185 passed`）** 的全周期迭代、硬核踩坑全景复盘与后续路线（所有个人隐私标识已脱敏；各历史阶段标注的单测数为对应历史节点快照）。
 >
 > **版本口径说明**：
-> - **项目与后端主版本**：`v1.0.0 → v1.6.x`（NAS 蓝牙与腕端闭环）→ `v2.0.0`（手机无头 SPPv2 接管与 7 源时间轴）→ `v2.1.0`（AI Agent / MR-Mem 准入回滚治理闭环与工程清债）→ `v2.2.0`（Health Connect 全链路加固、MCP 3 工具收束、高频生理校准引擎、双基准临床 PSG 验证与 Phone ⇄ NAS 自动接力）→ `v2.3.0`（8 年跨端纵向档案、家庭只读隔离看板、地理标定与健康同步生产级加固）→ **`v2.4.0`**（三端 8 年主库无损去重合并、Garmin `.FIT`/25 Hz IMU 融合与摆臂去噪基准、全场景专业运动科学算法栈 `pro_sports.py` 与 `中枢 v1.5.15` 双推闭环）
-> - **子组件版本**：MCP 协议服务端 **`miband-mcp v2.2.0`**；Android 宿主端 **`中枢 v1.5.15`**；腕端表盘 **`个人中枢 v4.16`**；快应用 **`个人健康 v0.5.13` / `WorkBench v0.1.10` / `专注起身 v0.2.13` / `足球状态 v0.2.1`**。
+> - **项目与后端主版本**：`v1.0.0 → v1.6.x`（NAS 蓝牙与腕端闭环）→ `v2.0.0`（手机无头 SPPv2 接管与 7 源时间轴）→ `v2.1.0`（AI Agent / MR-Mem 准入回滚治理闭环与工程清债）→ `v2.2.0`（Health Connect 全链路加固、MCP 3 工具收束、高频生理校准引擎、双基准临床 PSG 验证与 Phone ⇄ NAS 自动接力）→ `v2.3.0`（8 年跨端纵向档案、家庭只读隔离看板、地理标定与健康同步生产级加固）→ `v2.4.0`（三端 8 年主库无损去重合并、Garmin `.FIT`/25 Hz IMU 融合与摆臂去噪基准、全场景专业运动科学算法栈 `pro_sports.py` 与 `中枢 v1.5.15` 双推闭环）→ **`v2.5.0`**（睡眠分期算法 v2.1、运动 v3 双表合拢加固、双档自适应血氧调度与零耗电 4 信号生病预警、`中枢 v1.5.16` 单调时钟本地血氧防泄漏与有序拆链）
+> - **子组件版本**：MCP 协议服务端 **`miband-mcp v2.2.0`**；Android 宿主端 **`中枢 v1.5.16`**；腕端表盘 **`个人中枢 v4.16`**；快应用 **`个人健康 v0.5.13` / `WorkBench v0.1.10` / `专注起身 v0.2.13` / `足球状态 v0.2.1`**。
 
 ---
 
@@ -20,7 +20,7 @@
 
 ## 二、全周期开发与迭代时间线
 
-### 版本与 21 阶段快速索引
+### 版本与 22 阶段快速索引（单测基线为各历史节点快照）
 
 | 阶段 | 项目版本 | 日期 | 核心里程碑 | 单测基线 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -33,7 +33,8 @@
 | **阶段十八** | `v2.1.0` | 2026-12-16 | AI Agent 主动干预闭环、MR-Mem 准入/物理 `/v1/memory/purge` 回滚治理、全仓工程清债（`http_utils`/`web_console`/`rpk-shared`）、久坐防静默与 `desk_break` 微活动切分 | `93 passed` |
 | **阶段十九** | `v2.2.0` | 2026-12-17 | 睡眠分期防覆写 & 手机 `中枢 v1.4.15–v1.5.11`、**`miband-mcp v2.2.0` 3 正交工具**、**双基准临床 PSG（Walch N=31 + SLPDB N=18）离线 LOSO 验证**、`TYPE_SPORTS` 1 Hz `Details v9` + ZUPT GPS 去噪、Phone ⇄ NAS 自动接力、昼夜节律三层护栏与本地卫星轨迹标定引擎 | `125 passed` |
 | **阶段二十** | `v2.3.0` | 2026-12-18 | 混合地理语义标定 + KML/GeoJSON 多边形边界、家庭成员只读隔离看板 (`/family`)、Google 时间轴 & Apple Health（自动 `HKTimeZone` 还原）流式导入、8 年纵向生理实证案例报告、球场几何自动识别、多维遥测精修与只读病后恢复追踪、非环回鉴权 fail-closed 安全加固、SQLite 句柄/补剂幂等/DailySummary 零翻滚与哨兵边界/`readinessScore` 碎片化与节律扣分加固 | `145 passed` |
-| **阶段二十一** | **`v2.4.0`** | **2026-12-19** | `TYPE_SPORTS` v9 全面升级（步行模式慢跑 GPS 保真、`中枢 v1.5.14` Scoped WakeLock 与增量跳过、12 项审计 Bug 清零 + 默认 10 Hz Kalman-RTS / 1 Hz 心率融 GPX / 84d EWMA ACWR / 3 档 Brage 残差）、**三端 8 年历史库无损去重合并（`vault_merger.py`）与实盘上线**、**Garmin `.FIT` / 25 Hz CIQ IMU 解码（`garmin_fit.py`）与多部位摆臂去噪下限实测 / 上臂刚体杠杆臂补偿突破（`imu_denoiser.py`）**、**全场景专业运动科学算法栈（`pro_sports.py`：GAP/NGP/VAM、`Pa:Hr` 解耦、亚极量 $\text{VO}_2\max$、VDOT、CS/$D'$、骑行功率/NP、Coggan PMC + Foster 单调性/应变、Seiler TID/PI）**与 **`中枢 v1.5.15` `.FIT`/`.GPX` 自动目录/分享合拢双推 NAS & Health Connect** | **`162 passed`** |
+| **阶段二十一** | `v2.4.0` | 2026-12-19 | `TYPE_SPORTS` v9 全面升级（步行模式慢跑 GPS 保真、`中枢 v1.5.14` Scoped WakeLock 与增量跳过、12 项审计 Bug 清零 + 默认 10 Hz Kalman-RTS / 1 Hz 心率融 GPX / 84d EWMA ACWR / 3 档 Brage 残差）、**三端 8 年历史库无损去重合并（`vault_merger.py`）与实盘上线**、**Garmin `.FIT` / 25 Hz CIQ IMU 解码（`garmin_fit.py`）与多部位摆臂去噪下限实测 / 上臂刚体杠杆臂补偿突破（`imu_denoiser.py`）**、**全场景专业运动科学算法栈（`pro_sports.py`：GAP/NGP/VAM、`Pa:Hr` 解耦、亚极量 $\text{VO}_2\max$、VDOT、CS/$D'$、骑行功率/NP、Coggan PMC + Foster 单调性/应变、Seiler TID/PI）**与 **`中枢 v1.5.15` `.FIT`/`.GPX` 自动目录/分享合拢双推 NAS & Health Connect** | `162 passed` |
+| **阶段二十二** | **`v2.5.0`** | **2026-12-19 ~ 20** | **睡眠分期算法 v2.1**（`b113a57`：40ms 光学滑移 SQI 清洗 / 跨文件 `±2s` 块去重与时钟对齐 / 限斜率去趋势心率 / 迷走与静止硬门控 / 12 场真实夜间睡眠无损重算）、**运动 v3 双表合拢与后置打磨**（`e253e8e` / `ee8d74b`）、**双档自适应 `SmartSpo2Scheduler` + 零耗电 4 信号生病预警**（`smart_spo2.py` / `2a6ebca`：日常 3h/2.5h、预警/生病 60m/45m、单次低血氧 15m 防死循环复测、手动开关 API 与重入 POSIX `flock` 原子锁）及 **`中枢 v1.5.16` 单调时钟本地血氧自关 + 重连强关 + 有序拆链防泄漏**（`fc6d495` / `b00e03c`） | **`185 passed`** |
 
 ---
 
@@ -499,21 +500,21 @@
 
 ## 阶段二十二：v2.5.0 睡眠分期算法 v2.1、双档自适应血氧与零耗电生病预警、`中枢 v1.5.16` 防泄漏闭环（2026-12-19 → 12-20）
 
-围绕实机使用中暴露的两个核心痛点——“单场睡眠深度占比虚高至 `40.8%`”与“日常血氧省电 vs 生病期密集监测的权衡及 `mode=2` 边界泄漏风险”，完成两轮架构级升级并通过多轮独立对抗复审全链路落盘上线：
+围绕实机使用中暴露的两个核心痛点——“单场睡眠深度占比虚高至 `40.8%`”与“日常血氧省电 vs 生病期密集监测的权衡及 `mode=2` 边界泄漏风险”，完成两轮架构级升级，并通过作者自组织的多轮隔离上下文 AI 内部自审（非第三方独立机构背书）与全量单测回归落盘上线：
 
-1. **睡眠分期算法 v2.1（`b113a57` · 4 轮对抗复审 `PASS` · 305.4h 双 PSG 盲测）**：
+1. **睡眠分期算法 v2.1（`b113a57` · 4 轮内部隔离上下文自审 + 305.4h 双 PSG 离线盲测）**：
    - **Signal A（3 阶段留一法光学滑移清洗 + 逐分钟 `sqi`）**：针对手环 11 实测 40 ms 粗量化与腕部滑动丢拍/双拍伪差，以硬件滤波分钟心率（`60000 / act_HR`）为参考锚点，避免漏拍段局部中位数反转反杀真拍，同时不误杀平静深睡期的 40ms 量化平直串。
    - **Signal B（跨文件 `±2s` 长包优先块去重 + 连续块时钟对齐）**：先按更长载荷跨文件合并去重再解码心跳，按连续块跨度比例对齐时钟（末块按前序中位比率 `~595.4/600` 兜底）。
    - **Model C/D/E（去趋势心率、迷走/静止硬门控与前向唤醒护栏）**：当晚前 25% 呼吸规律度严格绑定静止 + 迷走（`mot`/`LF/HF`）硬门控；短睡采用限斜率（`±2.5 bpm/h`）Theil-Sen 鲁棒回归、长睡采用 `±120m` 双向限速去趋势；引入 SQI 折权 `SD1/SD2`、锁定真入睡点的 10–45m 渐进 REM 放开、>3.5h 后程 Process-S 衰减与摘表/亮屏/1Hz 前向唤醒护栏。
-   - **实盘重算验收**：在 `4ms / 40ms / 40ms+slippage` 305.4h 双临床 PSG 盲测达标后，对 NAS 近 12 场真实小米手环 11 睡眠执行无损重算（`calId=10..21`，保留全库备份），虚高场次深度睡眠由 **`127m (40.8%)` 收敛至 `61m (19.2%)`**（浅睡 `219m` / REM `37m` / 清醒 `7m`），同时提取出高稳定度的夜间呼吸率基线（`~11.7 次/分`）。
-2. **运动 v3 双表合拢与策略加固（`e253e8e`）**：
-   - 新增 `sport_workouts.gps_valid_sec` 覆盖护栏与迁移回填、GPX 原始轨迹归档镜像（`archive_raw_track_file`）、FR935 `.fit` 先传后补手环心率回填（`backfill_pending_match_hr`）、Brage 残差排除 `football.db` 与 `focus_state.json` 壶铃恢复窗，以及夜间睡眠心率异常抬高（`sleep_hr_elevation`）策略决策。
-3. **双档自适应 `SmartSpo2Scheduler` 与零耗电早期生病预警（`de73998` / `2a6ebca` · 4 轮对抗复审 `PASS` · `184 passed`）**：
+   - **实盘重算验收**：在 `4ms / 40ms / 40ms+slippage` 305.4h 双临床 PSG 盲测达标后，对 NAS 近 12 场真实小米手环 11 睡眠执行无损重算（保留全库备份），虚高场次深度睡眠由 **`127m (40.8%)` 收敛至 `61m (19.2%)`**（浅睡 `219m` / REM `37m` / 清醒 `7m`），同时提取出高稳定度的夜间呼吸率基线（`~11.7 次/分`）。
+2. **运动 v3 双表合拢与策略加固（`e253e8e` / `ee8d74b`）**：
+   - 新增 `sport_workouts.gps_valid_sec` 覆盖护栏与迁移回填、GPX 原始轨迹归档镜像（`archive_raw_track_file`）、FR935 `.fit` 先传后补手环心率回填（`backfill_pending_match_hr`）、非足球双表去重与收件箱影子缓存、Web 手动上传个人 HRR 基线、Brage 残差排除 `football.db` 与 `focus_state.json` 壶铃恢复窗，以及夜间睡眠心率异常抬高（`sleep_hr_elevation`）策略决策。
+3. **双档自适应 `SmartSpo2Scheduler` 与零耗电早期生病预警（`de73998` / `2a6ebca` · 4 轮内部隔离上下文自审 · 当前全量 `185 passed`）**：
    - 先增设 `MIBAND_MOBILE_SMART_SPO2` 开关验证 2h52m 零血氧采样对照（`72%→70%`），随后在 `smart_spo2.py` + `daemon.py` 上线双档自适应调度：
      - **日常省电档（`normal`）**：清醒静坐每 **3h (`10800s`)** / 睡眠每 **2.5h (`9000s`)**，日耗 `<1%`；
      - **零额外耗电 4 信号早期生病预警（`elevated_auto`：睡眠 `45m / 2700s`、清醒 `60m / 3600s`）**：每 15 分钟联合检查夜间睡眠中位心率（`≥+5.5 bpm`）、夜间 HRV（`LnRMSSD < SWC_low` 且 `z≤-0.8`）、严格睡眠窗内 v6 夜间呼吸率（`≥+2.0 次/分`，`spo2_rr_cache.json` 按场次缓存）、近 18h Brage 非运动静息/睡眠心率残差；`≥2` 项触发证据锚定 36h 升档（次日出现完整 `≥4h` 健康睡眠则自动提前恢复省电档）；
      - **单次低血氧 15 分钟确认复测**：静息 `≤94%`（含单次 `≤91%`，过滤运动伪影）触发唯一一次 15 分钟确认复测（`retestedSpo2TsMs` + 90m 冷却防死循环，中间正常读数打断连续确认）；`windowHistory` 封顶 `opened_at + window_sec + 30s` 使 `stuck_all_day_guard` 既不误杀合法 15m 复测也不因离线延迟关窗致盲；
-     - **并发安全与手动接口**：`AutoPushStateStore` 与 `spo2_rr_cache.json` 升级可重入每路径 `RLock` + POSIX `flock(2)` 深度计数锁（对抗审查二轮检出并根治了 Linux 同线程双 fd `flock` 自死锁，并补齐 Windows CI 模拟 POSIX `flock` 回归测试）+ `mkstemp` 唯一临时文件 + 字段级原子合并；上线鉴权接口 `GET /api/mobile/spo2/status`（`?refresh=1` 30s 节流）与 `POST /api/mobile/spo2/mode`（`sick`/`normal`/`auto` + 12h 静默且允许更新低血氧突破）以及只读 `/api/desk-status` 最小摘要；NAS 实盘联调已开启 `MIBAND_MOBILE_SMART_SPO2=1` 运行验证通过。
+     - **并发安全与手动接口**：`AutoPushStateStore` 与 `spo2_rr_cache.json` 升级可重入每路径 `RLock` + POSIX `flock(2)` 深度计数锁（内部第二轮自审检出并根治了 Linux 同线程双 fd `flock` 自死锁，并补齐 Windows CI 模拟 POSIX `flock` 回归测试）+ `mkstemp` 唯一临时文件 + 字段级原子合并；上线鉴权接口 `GET /api/mobile/spo2/status`（`?refresh=1` 30s 节流）与 `POST /api/mobile/spo2/mode`（`sick`/`normal`/`auto` + 12h 静默且允许更新低血氧突破）以及只读 `/api/desk-status` 最小摘要；NAS 实盘联调已开启 `MIBAND_MOBILE_SMART_SPO2=1` 运行验证通过。
 4. **Android `中枢 v1.5.16` 血氧防泄漏加固与无线 ADB 实机安装（`fc6d495`）**：
    - 修复 `BandBridgeService.kt` 四类潜在 `mode=2` 粘滞边界：改用单调时钟 `SystemClock.elapsedRealtime()` + `spo2Lock` 同步；仅在 `setSpo2Mode(0)` 成功后清零 deadline；断连重连 `GET_SPO2` 巡检见 `mode=2` 一律强关 `mode=0`；`stopBridgeCleanly()`/`onDestroy()` 通过 `!loopJob.isCompleted` 将拆链关窗所有权留给 `runConnectionLoop` 的 `finally` 块，严格在关 socket 前发送 `setSpo2Mode(0)` + 150ms RFCOMM 刷新；`ACTION_CLOSE_SPO2_WINDOW` 持有 10s `PARTIAL_WAKE_LOCK`（带 `invokeOnCompletion` 兜底释放）；同步 `MiWearProto.kt` proto3 默认 `0` 解码至双仓，构建 `Zhongshu-v1.5.16.apk`（`versionCode=43`）并经 Wi-Fi ADB 实机覆盖升级验通。
 

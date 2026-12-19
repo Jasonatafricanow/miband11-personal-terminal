@@ -6,7 +6,7 @@
 [![Version](https://img.shields.io/badge/main-v2.5.0-0284c7.svg)](DEV_LOG.md)
 [![Android Host](https://img.shields.io/badge/HomeHub--Android-v1.5.16-0f766e.svg)](docs/ANDROID_BRIDGE_SPEC.md)
 [![Device](https://img.shields.io/badge/Mi%20Band%2011-4.100.161-334155.svg)](#verification-matrix)
-[![Tests](https://img.shields.io/badge/pytest-184%20passed-059669.svg)](#verification-matrix)
+[![Tests](https://img.shields.io/badge/pytest-185%20passed-059669.svg)](#verification-matrix)
 
 > **Versioning & Two-Repo Boundary (to avoid version confusion):**
 > - **This repo (`miband11-personal-terminal` / `miband-sync`)**: **`v2.5.0`** on `main` (latest tagged GitHub Release: `v2.2.0`; MCP protocol stays **`miband-mcp v2.2.0`**).
@@ -43,7 +43,7 @@ python scripts/demo_agent_closed_loop.py
 
 The script synthesizes a 14-day baseline + HRV-drop stress day, boots local protocol stubs for MR-Mem TrueSpan v4.1.1 and Statebar-MCP, and runs real **MCP JSON-RPC 2.0** calls proving: **sleep guardrail block → awake desk-stress intervention using recalled memory → cooldown suppression → receipt writeback & recall**.
 
-To run the full offline Python unit test suite (`184 passed`, plus Kotlin/ESM protocol tests):
+To run the full offline Python unit test suite (`185 passed`, plus Kotlin/ESM protocol tests):
 
 ```bash
 cd miband-sync
@@ -114,16 +114,17 @@ This project is calibrated specifically for **Xiaomi Smart Band 11 (`miwear.watc
 
 ## Verification Matrix
 
-- **Automated tests (`184 pytest` + Android/ESM suites)**: `miband-sync/tests/` (`pytest -q`, `184 passed`) + `android-bridge/` cross-language SPPv2/HKDF/AES-CCM/GET_SPO2 golden vectors + `rpk-shared/` ESM assertions covering protocol framing, `SleepDetails v6` v2.1 40ms optical slippage SQI / clock alignment / 1Hz decoding, `TYPE_SPORTS` 1Hz + 10 Hz-ready Kalman-RTS/ZUPT GPS denoising & 1 Hz band-HR GPX fusion, HMM sleep calibration v2.1 & rollback, dual-tier adaptive `SmartSpo2Scheduler` / zero-drain physiological vigilance / 15m retest / POSIX `flock` reentrancy, 3-tier context-separated Brage HR-motion residuals, `LnRMSSD`/SRI, 84-day zero-init EWMA ACWR (internal vs mechanical), Phone ⇄ NAS master lease failover, `battery_history.jsonl`, Health Connect v2 export, 8-source timeline, WatchFace V2 compiler, `miband-mcp v2.2.0` 3-tool governance & 6-layer guardrails, Google Timeline & Apple Health streaming importers, read-only family vault isolation, 3-device lossless vault merger, Garmin `.FIT` / 25 Hz IMU denoising & upper-arm rigid-body lever-arm compensation, and the full `pro_sports.py` sports science stack (Minetti GAP/NGP/VAM, `Pa:Hr`, submax $\text{VO}_2\max$, VDOT, Critical Speed, Cycling Power/NP, Coggan PMC + Foster Monotony/Strain, Seiler TID/PI).
+- **Automated tests (`185 pytest` + Android/ESM suites)**: `miband-sync/tests/` (`pytest -q`, `185 passed`) + `android-bridge/` cross-language SPPv2/HKDF/AES-CCM/GET_SPO2 golden vectors + `rpk-shared/` ESM assertions covering protocol framing, `SleepDetails v6` v2.1 40ms optical slippage SQI / clock alignment / 1Hz decoding, `TYPE_SPORTS` 1Hz + 10 Hz-ready Kalman-RTS/ZUPT GPS denoising & 1 Hz band-HR GPX fusion, HMM sleep calibration v2.1 & rollback, dual-tier adaptive `SmartSpo2Scheduler` / zero-drain physiological vigilance / 15m retest / POSIX `flock` reentrancy, 3-tier context-separated Brage HR-motion residuals, `LnRMSSD`/SRI, 84-day zero-init EWMA ACWR (internal vs mechanical), Phone ⇄ NAS master lease failover, `battery_history.jsonl`, Health Connect v2 export, 8-source timeline, WatchFace V2 compiler, `miband-mcp v2.2.0` 3-tool governance & 6-layer guardrails, Google Timeline & Apple Health streaming importers, read-only family vault isolation, 3-device lossless vault merger, Garmin `.FIT` / 25 Hz IMU denoising & upper-arm rigid-body lever-arm compensation, and the full `pro_sports.py` sports science stack (Minetti GAP/NGP/VAM, `Pa:Hr`, submax $\text{VO}_2\max$, VDOT, Critical Speed, Cycling Power/NP, Coggan PMC + Foster Monotony/Strain, Seiler TID/PI).
 - **Clinical PSG benchmarks (`49 recordings / 305.4 h`)**: Offline strict LOSO cross-validation on **PhysioNet Walch 2019 (N=31 / 220.4 h)** + **PhysioNet SLPDB sleep-apnea PSG (18 recordings / 16 patients / 85.0 h / 368k beats)**, including Sleep v2.1 blind verification under `4ms / 40ms / 40ms+slippage` ([docs/PSG_VALIDATION_REPORT.md](docs/PSG_VALIDATION_REPORT.md)).
 - **On-device verification**: Physical Mi Band 11 (`4.100.161`) + Android 15 phone (`HomeHub-Android v1.5.16`) + home NAS running continuous `raw-bin` sync, wireless OTA, native breathing capture, Sleep v2.1 lossless recalibration of 12 real nights (`DEEP 40.8% → 19.2%`) synced cleanly to Google Health Connect, live NAS adaptive SmartSpO2 vigilance & `sick`/`auto` toggle verification, outdoor 1 Hz Connected-GPS walk validation (`40 KB` `01_16_00_v9.bin`), live NAS `STANDBY` automatic failover lease, and live `miband-mcp v2.2.0` NAS integration.
 - **In progress**: 48–72 h clean OTA-free phone-master battery baseline under `v2.5.0 / v1.5.16` (`target <= 0.25%/h`) and multi-sport outdoor Connected-GPS verification.
+- **Audit boundary**: All unit tests (`185 passed`), internal fresh-context review cycles, and PhysioNet offline benchmarks are author-run and reproducible directly from this repository; they are **internal engineering checks, not external third-party clinical or institutional audits**.
 
 ---
 
 ## Repository Map & Further Reading
 
-- `miband-sync/` — Python backend (SPPv2 protocol, binary parsers, Sleep v2.1 HMM/IBI calibrator, dual-tier adaptive `smart_spo2.py` + zero-drain illness vigilance, 8-source timeline, WatchFace V2 compiler, Phone ⇄ NAS failover lease, `miband-mcp v2.2.0`, 3-device vault merger, Garmin `.FIT` + 25 Hz IMU denoiser, `pro_sports.py` sports science stack, 10 Hz Kalman-RTS / 84d ACWR / 3-tier Brage residuals, geo/pitch calibration, read-only family vault, NAS console `:8788`, `184` pytest tests)
+- `miband-sync/` — Python backend (SPPv2 protocol, binary parsers, Sleep v2.1 HMM/IBI calibrator, dual-tier adaptive `smart_spo2.py` + zero-drain illness vigilance, 8-source timeline, WatchFace V2 compiler, Phone ⇄ NAS failover lease, `miband-mcp v2.2.0`, 3-device vault merger, Garmin `.FIT` + 25 Hz IMU denoiser, `pro_sports.py` sports science stack, 10 Hz Kalman-RTS / 84d ACWR / 3-tier Brage residuals, geo/pitch calibration, read-only family vault, NAS console `:8788`, `185` pytest tests)
 - `android-bridge/` — Zero-dependency Kotlin SPPv2 headless phone bridge (`GET_SPO2` patrol, proto3 default-0 decode + protocol tests)
 - `band-{health,workbench,focus,football}-rpk/` & `rpk-shared/` — 4 Vela QuickApps + shared interconnect library
 - `scripts/` — `demo_agent_closed_loop.py` · `eval_walch_psg.py` (Walch N=31 LOSO) · `eval_slpdb_psg.py` (SLPDB 16-patient apnea & 10ms IBI LOSO) · `render_showcase.py` · `miband-sync/scripts/import_apple_health.py`

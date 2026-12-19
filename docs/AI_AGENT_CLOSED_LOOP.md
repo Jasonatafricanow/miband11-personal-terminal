@@ -2,7 +2,7 @@
 
 > 将穿戴式体征遥测从「本地采集与看板前端」升维为可审计、可治理、可物理回滚且一键可复现的 **Wearable Telemetry → Evidence-Based Calibration → 3-Tool MCP Server → Governed MR-Mem Long-Term Memory → 6-Layer Safety Guardrails → Proactive Wrist Intervention → Episodic Writeback** 全链路 AI Agent 闭环。
 >
-> **版本对应关系**：项目发布主版本 **`v2.2.0`** · MCP 协议服务端 **`miband-mcp v2.2.0`**（遵循 MCP `2024-11-05`）· 长期记忆后端 **MR-Mem TrueSpan v4.1.1** + **Statebar-MCP** · 全套自动化测试 **`111 passed`**。
+> **版本对应关系**：该架构引入于项目主版本 **`v2.2.0`** · MCP 协议服务端 **`miband-mcp v2.2.0`**（遵循 MCP `2024-11-05`）· 长期记忆后端 **MR-Mem TrueSpan v4.1.1** + **Statebar-MCP** · 引入节点自动化测试快照 `111 passed`（当前 `main v2.5.0` 全量已扩充至 **`185 passed`**）。
 
 ---
 
@@ -230,7 +230,7 @@ miband-sync --data-dir /data run-health-agent --live
 
 ---
 
-## 7. 回归测试覆盖与故障降级矩阵（`111 passed`）
+## 7. 回归测试覆盖与故障降级矩阵（`v2.2.0` 引入快照 `111 passed`；当前 `main` 全量 `185 passed`）
 
 | 能力域 | 对应测试集 | 故障降级 / 安全保证 |
 | :--- | :--- | :--- |
