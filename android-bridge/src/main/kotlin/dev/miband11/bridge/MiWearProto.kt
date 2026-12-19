@@ -309,7 +309,7 @@ object MiWearProto {
 
     fun decodeHealthSpo2Mode(healthBytes: ByteArray): Int? {
         val rawSpo2 = parseFields(healthBytes).firstBytes(7) ?: return null
-        return parseFields(rawSpo2).firstVarint(2)?.toInt()
+        return parseFields(rawSpo2).firstVarint(2)?.toInt() ?: 0
     }
 
     fun encodeHealthSetSpo2(

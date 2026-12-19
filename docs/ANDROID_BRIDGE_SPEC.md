@@ -194,12 +194,19 @@ NAS 100% 复用 `daemon.handle_rpk_command`，返回 `{ ok, reply, wireBytes }`�
 ### 4. `POST /api/mobile/band/heartbeat`（Stage 2B 手机主站心跳 & 拉取 NAS 下发指令）
 请求体：
 ```json
-{ "host": "vivo-X-Fold5", "appVersion": "1.3.0", "connected": true, "battery": 98, "mac": "XX:XX:XX:XX:XX:XX" }
+{ "host": "vivo-X-Fold5", "appVersion": "1.5.16", "connected": true, "battery": 98, "mac": "XX:XX:XX:XX:XX:XX" }
 ```
-响应返回 `commands` 数组，手机按类型执行对应蓝牙包：
+响应返回 `commands` 数组与 `spo2Scheduler` 实时状态摘要，手机按类型执行对应蓝牙包：
 - `{"type": "desk_alert", "title": "...", "body": "...", "launchRpk": "com.jason.focus"}`
-- `{"type": "set_spo2_mode", "mode": 2, "durationSec": 240}` / `{"type": "set_spo2_mode", "mode": 0}`
-- `{"type": "push_rpk", "packageId": "com.jason.healthband", "payload": {...}}`
+- `{"type": "set_spo2_mode", "mode": 2, "durationSec": 240, "reason": "sleep_rest|low_spo2_retest(93%)|..."}` / `{"type": "set_spo2_mode", "mode": 0, "reason": "window_elapsed|stuck_all_day_guard"}`
+- `{"type": "launch_rpk", "packageId": "com.jason.healthband", "reason": "changed"}`
+
+### 4.5 `GET /api/mobile/spo2/status` & `POST /api/mobile/spo2/mode`（双档自适应血氧与手动生病开关，`v2.5.0` 新增）
+- `GET /api/mobile/spo2/status`（可选 `?refresh=1`，30 秒节流防滥用）：返回当前血氧调度档位（`tier: "normal"|"elevated"`、`mode: "normal"|"elevated_auto"|"sick_manual"`）、有效间隔（`effectiveAwakeIntervalSec` / `effectiveSleepIntervalSec`）、确认低血氧标志与 4 项零耗电生理预警信号明细（夜间睡眠心率、HRV `LnRMSSD`、v6 夜间呼吸率 `respRateBpm`、Brage 残差与近期静息 SpO2）。
+- `POST /api/mobile/spo2/mode`：
+  - 请求体：`{"mode": "sick"|"elevated"|"normal"|"auto", "hours": 48, "note": "发烧观察", "clearAuto": true}`（严格校验有限正数 `hours` 并拒绝布尔/非对象入参）；
+  - `sick`/`elevated` 立即切入高警戒档（睡眠 45m / 清醒 60m）；`normal` 切回省电档（清醒 3h / 睡眠 2.5h）并开启 12h 自动静默（仅在静默后新出现连续/严重低血氧时突破）；`auto` 清除手动覆盖与静默并立即重评生理基线。
+  - 注：无鉴权的 `GET /api/desk-status` 仅返回只读最小档位摘要，不写盘、不暴露隐私体征与备注。
 
 ### 5. `POST /api/mobile/timeline/events` & `GET /api/mobile/timeline/day?date=YYYY-MM-DD`（全天行为时间轴）
 - 手机上传低功耗上下文事件：`wifi_home_exit` / `wifi_home_enter` / `geofence_enter` / `activity`（`WALKING` / `RUNNING` / `IN_VEHICLE` / `ON_BICYCLE`）/ `place_note`。
@@ -282,7 +289,7 @@ implementation("androidx.health.connect:connect-client:1.1.0-alpha11")
 
 ---
 
-## 五、近期演进补充（`中枢 v1.5.11 → v1.5.15`）
+## 五、近期演进补充（`中枢 v1.5.11 → v1.5.16`）
 
 1. **Android Doze 夜间假外出防护（`v1.5.11`）**：`HomeContextMonitor` 新增 `LanProbeOutcome.INCONCLUSIVE_DOZE`，当手机息屏进入 Doze 且仍连 Wi-Fi 未切蜂窝网时保持原在家状态，杜绝夜间睡梦中被误判外出。
 2. **健走模式慢跑 GPS 保真、Scoped WakeLock 与增量跳过（`v1.5.14`）**：
@@ -292,3 +299,7 @@ implementation("androidx.health.connect:connect-client:1.1.0-alpha11")
    - 新增 `SportsTrackSyncManager.kt` 与 **「进阶运动合拢（.FIT / .GPX）」** 卡片（`SportsTrackCard.kt`），支持三种无云入口：**SAF 自动目录绑定**（如 Gadgetbridge / 佳明导出文件夹）、**手动多文件选择**、以及系统 **分享直入（`ACTION_SEND` / `ACTION_SEND_MULTIPLE`）**；
    - 采用本地 **SHA-256 去重**（上限 500 条滚动记录），上传至 NAS `POST /_miband/api/mobile/sports/upload-track` 与 ±10 分钟手环 11 运动自动合拢并计算进阶指标；
    - 每次上传成功立即触发 `HealthConnectSyncManager.syncIncremental()`，且 `HealthConnectSyncWorker` 每 30 分钟后台先静默扫目录再推 Health Connect；`HealthConnectMapper` 自动将佳明/融合记录标注为 `Garmin Forerunner 935` 设备元信息并复用同一 `clientRecordId` 原地更新，确保 NAS 与 Google Health Connect 零重复记账。
+4. **本地血氧单调时钟自关与有序拆链防泄漏加固（`v1.5.16` · `fc6d495`）**：
+   - `BandBridgeService.kt` 本地 240s 自动关窗切换至单调时钟 `SystemClock.elapsedRealtime()` + `spo2Lock` 同步（`durationSec <= 0` 默认 240s）；仅在 `setSpo2Mode(0)` 真正成功后清零 deadline，失败则由心跳守卫自动重试；
+   - 重连 `GET_SPO2` 巡检读到 `mode=2` 一律强制 `setSpo2Mode(0)`（消除窗口内短断连重连后定时被撤而巡检放行的漏洞）；`MiWearProto.decodeHealthSpo2Mode` 修复 proto3 省略默认值 `0` 返回 `null` 的问题；
+   - `stopBridgeCleanly()` 与 `onDestroy()` 通过 `!loopJob.isCompleted` 保留拆链所有权，交由 `runConnectionLoop` 的 `finally` 在 `session.close()` / `transport.close()` 之前有序发出 `setSpo2Mode(0)` + 150ms RFCOMM 刷新；`ACTION_CLOSE_SPO2_WINDOW` 先判活再持有 10s `PARTIAL_WAKE_LOCK`（带 `invokeOnCompletion` 释放）防 OriginOS Doze 吞包。
