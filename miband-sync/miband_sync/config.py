@@ -102,6 +102,7 @@ class Config:
     circadian_late_wake_hour: int = 12
     circadian_target_sleep_hours: float = 7.25
     circadian_guard_enabled: bool = True
+    mobile_smart_spo2_enabled: bool = True
 
     @property
     def tzinfo(self) -> ZoneInfo:
@@ -207,4 +208,5 @@ class Config:
                 5.5, min(9.5, _env_float("MIBAND_CIRCADIAN_TARGET_SLEEP_HOURS", 7.25))
             ),
             circadian_guard_enabled=_env_bool("MIBAND_CIRCADIAN_GUARD_ENABLED", True),
+            mobile_smart_spo2_enabled=_env_bool("MIBAND_MOBILE_SMART_SPO2", True),
         )

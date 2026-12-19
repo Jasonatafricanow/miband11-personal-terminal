@@ -1694,7 +1694,7 @@ def record_mobile_heartbeat_and_poll_outbox(
                 spo2_meta["lastRecoveryCloseAt"] = round(now_ts, 1)
                 coord.set_meta_section(SmartSpo2Scheduler.META_KEY, spo2_meta)
                 commands.append({"type": "set_spo2_mode", "mode": 0, "reason": "stuck_all_day_guard"})
-            else:
+            elif getattr(config, "mobile_smart_spo2_enabled", True):
                 last_sp_ms = store.get_latest_spo2_ts_ms(config.device_id)
                 ok_open, reason = spo2_sched.should_open_window(
                     binfo, pc, latest_spo2_ts_ms=last_sp_ms, now_wall=now_ts
