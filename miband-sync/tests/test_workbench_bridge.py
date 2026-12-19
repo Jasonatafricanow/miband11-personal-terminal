@@ -269,3 +269,44 @@ def test_web_console_external_html_and_football_facade() -> None:
     assert football_web.make_football_handler is web_console.make_console_handler
     assert football_web.run_football_web is web_console.run_web_console
 
+
+def test_mobile_heartbeat_warns_rate_limited_on_workbench_auth_failure(
+    tmp_path: Path, monkeypatch: Any, caplog: Any
+) -> None:
+    from dataclasses import replace
+    from miband_sync import band_bridge, mobile_bridge as mb
+    from miband_sync.raw_store import HealthRawStore
+
+    cfg = replace(
+        Config.from_env(tmp_path),
+        device_id="miband11-test",
+        nutrition_webhook_url="",
+        workbench_url="http://user:supersecret@[::1]:8790/api;token=matrixsec?token=leakme",
+        workbench_owner_token="",
+    )
+    store = HealthRawStore(cfg.raw_db_path)
+    monkeypatch.setattr(band_bridge, "_get_json", lambda url, timeout=4.0: {})
+    monkeypatch.setattr(band_bridge, "_post_json", lambda url, payload, headers=None, timeout=4.0: {})
+    monkeypatch.setattr(mb, "build_workbench_summary", lambda _c: {"ok": False, "error": "WorkBench HTTP 401"})
+    monkeypatch.setattr(mb, "_LAST_WB_WARN_BY_URL", {})
+
+    with caplog.at_level("WARNING", logger="miband_sync.mobile_bridge"):
+        mb.record_mobile_heartbeat_and_poll_outbox(
+            store, cfg, {"connected": True, "battery": 82, "host": "V2436A"}, now_ts=1_797_650_000.0
+        )
+        # Second call within 15 min is rate-limited
+        mb.record_mobile_heartbeat_and_poll_outbox(
+            store, cfg, {"connected": True, "battery": 82, "host": "V2436A"}, now_ts=1_797_650_120.0
+        )
+        # After 15 min cooldown, warns again
+        mb.record_mobile_heartbeat_and_poll_outbox(
+            store, cfg, {"connected": True, "battery": 82, "host": "V2436A"}, now_ts=1_797_651_000.0
+        )
+
+    wb_warns = [r.message for r in caplog.records if "WorkBench HTTP 401" in r.message]
+    assert len(wb_warns) == 2
+    assert all("token_configured=False" in m for m in wb_warns)
+    assert all("[::1]:8790/api" in m for m in wb_warns)
+    assert all("supersecret" not in m and "leakme" not in m and "matrixsec" not in m for m in wb_warns)
+
+

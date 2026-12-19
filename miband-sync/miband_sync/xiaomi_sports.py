@@ -671,6 +671,9 @@ _SPORT_MAX_SPEED_MPS: dict[str, float] = {
     "tennis": 8.5,
     "biking": 19.0,      # 68.4 km/h
 }
+# Cadence threshold (>=141 spm) proving real jogging/running inside walking/hiking mode
+_WALKING_JOG_CADENCE_SPS = 2.35
+_WALKING_JOG_MAX_MPS = 5.0  # 18.0 km/h upper bound for cadence-confirmed jogging in walking mode
 
 
 def parse_workout_details_v9(
@@ -951,6 +954,11 @@ def denoise_gps_track(
                 continue
             j = i
             while j + 1 < len(work) and zero_mask[j + 1]:
+                # Verify no non-zero steps occurred in `steps_by_sec` during a GPS gap between j and j+1
+                t_cur = int(work[j]["tsSec"])
+                t_nxt = int(work[j + 1]["tsSec"])
+                if t_nxt > t_cur + 1 and any(int(steps_by_sec.get(t, 0)) > 0 for t in range(t_cur + 1, t_nxt)):
+                    break
                 j += 1
             span_sec = int(work[j]["tsSec"]) - int(work[i]["tsSec"]) + 1
             if span_sec >= stationary_min_sec:
@@ -977,12 +985,68 @@ def denoise_gps_track(
     min_step_ts = min(steps_by_sec.keys()) if (use_zupt and steps_by_sec) else 0
     max_step_ts = max(steps_by_sec.keys()) if (use_zupt and steps_by_sec) else -1
 
+    # Build stationary-second set from ZUPT bouts so cadence windows stay inside the contiguous moving run
+    # (preventing zero-step standing pauses from diluting cadence at abrupt jog starts/stops).
+    stationary_sec_ranges: list[tuple[int, int]] = []
+    if use_cadence_cap:
+        si = 0
+        while si < len(work):
+            if not stationary_flags[si]:
+                si += 1
+                continue
+            sj = si
+            while sj + 1 < len(work) and stationary_flags[sj + 1]:
+                sj += 1
+            stationary_sec_ranges.append((int(work[si]["tsSec"]), int(work[sj]["tsSec"])))
+            si = sj + 1
+
+    def _moving_run_bounds(ts_sec: int) -> tuple[int, int]:
+        lo = min_step_ts
+        hi = max_step_ts
+        for sa, sb in stationary_sec_ranges:
+            if sb < ts_sec:
+                if sb + 1 > lo:
+                    lo = sb + 1
+            elif sa > ts_sec:
+                if sa - 1 < hi:
+                    hi = sa - 1
+                    break
+        return lo, hi
+
     def _local_max_mps(ts_sec: int) -> float:
         if not use_cadence_cap or not steps_by_sec or not (min_step_ts <= ts_sec <= max_step_ts):
             return max_mps
-        s_sum = sum(int(steps_by_sec.get(t, 0)) for t in range(ts_sec - 1, ts_sec + 2))
-        s_avg = s_sum / 3.0
-        return min(max_mps, max(0.4, s_avg * 0.90 + 0.35))
+        # Single boundary-shifted EVEN 8-second window inside the contiguous moving run [run_lo, run_hi]:
+        # - Eliminates period-2 burst odd-window aliasing (4,0,4,0 @ 120 spm stays exact 2.0 sps even at start/end).
+        # - Prevents phase-opposed mid-walk bursts (0,4 ... 4,0) from exceeding 18/8 = 2.25 < 2.35 sps.
+        # - Avoids zero-step standing-pause dilution at abrupt jog starts/stops (141 spm hits 19/8 = 2.375 >= 2.35).
+        run_lo, run_hi = _moving_run_bounds(ts_sec)
+        run_len = run_hi - run_lo + 1
+        if run_len <= 0:
+            return max_mps
+        win_len = min(8, run_len)
+        if win_len >= 4 and (win_len % 2 == 1):
+            win_len -= 1
+        wa = ts_sec - (win_len // 2 - 1)
+        wb = wa + win_len - 1
+        if wa < run_lo:
+            wa = run_lo
+            wb = min(run_hi, wa + win_len - 1)
+        if wb > run_hi:
+            wb = run_hi
+            wa = max(run_lo, wb - win_len + 1)
+        n = max(1, wb - wa + 1)
+        cadence_sps = sum(int(steps_by_sec.get(t, 0)) for t in range(wa, wb + 1)) / float(n)
+        if cadence_sps >= _WALKING_JOG_CADENCE_SPS:
+            return min(_WALKING_JOG_MAX_MPS, max(max_mps, cadence_sps * 1.75 + 0.55))
+        return min(max_mps, max(0.4, cadence_sps * 0.90 + 0.35))
+
+    def _span_max_mps(t_a: int, t_b: int) -> float:
+        if not use_cadence_cap or t_b <= t_a:
+            return _local_max_mps(t_b)
+        if (t_b - t_a) <= 8:
+            return max(_local_max_mps(t) for t in range(t_a, t_b + 1))
+        return max(_local_max_mps(t_a), _local_max_mps(t_b))
 
     spikes_removed = 0
     for idx in range(1, len(work)):
@@ -993,7 +1057,7 @@ def denoise_gps_track(
         dt = max(1, int(cur["tsSec"]) - int(prev["tsSec"]))
         seg = _haversine_m(prev["lat"], prev["lon"], cur["lat"], cur["lon"])
         vel = seg / dt
-        local_cap = _local_max_mps(int(cur["tsSec"]))
+        local_cap = _span_max_mps(int(prev["tsSec"]), int(cur["tsSec"]))
         if vel > local_cap:
             spikes_removed += 1
             bridged = False
@@ -1030,6 +1094,7 @@ def denoise_gps_track(
 
     # Recompute clean distance (zero bridge jump across re-anchor!) & 3-second sustained rolling max speed
     clean_dist = 0.0
+    effective_max_mps = max_mps
     for idx in range(1, len(smoothed)):
         a, b = smoothed[idx - 1], smoothed[idx]
         if stationary_flags[idx]:
@@ -1043,7 +1108,10 @@ def denoise_gps_track(
         seg = _haversine_m(a["lat"], a["lon"], b["lat"], b["lon"])
         if seg < 250.0:
             clean_dist += seg
-        b["speedMps"] = round(min(max_mps, seg / dt), 2)
+        seg_cap = _span_max_mps(int(a["tsSec"]), int(b["tsSec"]))
+        if seg_cap > effective_max_mps:
+            effective_max_mps = seg_cap
+        b["speedMps"] = round(min(seg_cap, seg / dt), 2)
     if smoothed:
         smoothed[0]["speedMps"] = 0.0 if stationary_flags[0] else (smoothed[1]["speedMps"] if len(smoothed) > 1 else 0.0)
 
@@ -1055,13 +1123,15 @@ def denoise_gps_track(
         for j in range(i + 1, min(len(smoothed), i + 8)):
             if stationary_flags[j] or reanchor_flags[j]:
                 break
-            dt = int(smoothed[j]["tsSec"]) - t_i
+            t_j = int(smoothed[j]["tsSec"])
+            dt = t_j - t_i
             if dt < 2:
                 continue
             if dt > 6:
                 break
             d_ij = _haversine_m(smoothed[i]["lat"], smoothed[i]["lon"], smoothed[j]["lat"], smoothed[j]["lon"])
-            v_ij = min(max_mps, d_ij / dt)
+            win_cap = max(_local_max_mps(t_i), _local_max_mps(t_j))
+            v_ij = min(win_cap, d_ij / dt)
             if v_ij > sustained_max_mps:
                 sustained_max_mps = v_ij
             if dt >= 3:
@@ -1080,7 +1150,7 @@ def denoise_gps_track(
         "rawDistanceM": round(raw_dist, 1),
         "cleanDistanceM": round(clean_dist, 1),
         "rawMaxSpeedKmh": round(raw_max_mps * 3.6, 2),
-        "cleanMaxSpeedKmh": round(min(max_mps, sustained_max_mps) * 3.6, 2),
+        "cleanMaxSpeedKmh": round(min(effective_max_mps, sustained_max_mps) * 3.6, 2),
     }
     return smoothed, stats
 

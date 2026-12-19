@@ -18,6 +18,7 @@ from miband_sync.mobile_bridge import (
 )
 from miband_sync.raw_store import ActivityMinuteRow, HealthRawStore
 from miband_sync.xiaomi_health import ActivityFileId, parse_activity_file
+from miband_sync.xiaomi_sports import denoise_gps_track
 
 
 def _cfg(tmp_path: Path) -> Config:
@@ -312,4 +313,128 @@ def test_ingest_mobile_raw_bins_fuses_v9_details_and_denoised_gps_regardless_of_
     seg2_0 = next(s for s in samples if s["ts_sec"] == st_sec + 15)
     assert seg2_0["segment_idx"] == 1 and seg2_0["steps"] == 0 and seg2_0["heart_rate"] == 102
     assert store.get_workout_steps_by_sec(cfg.device_id, st_sec * 1000)[st_sec] == 2
+
+
+def test_denoise_gps_preserves_cadence_confirmed_jogging_in_walking_mode() -> None:
+    st_sec = 1_797_644_300
+    pts: list[dict[str, float | int]] = []
+    steps_by_sec: dict[int, int] = {}
+    lat = 30.39700
+    lon = 120.26300
+    # 10s normal walking (~4.8 km/h, 2 steps/s = 120 spm)
+    for i in range(10):
+        lat += 0.000012  # ~1.33 m/s
+        pts.append({"tsSec": st_sec + i, "lat": lat, "lon": lon, "accM": 4.0, "speedMps": 1.33})
+        steps_by_sec[st_sec + i] = 2
+    # 20s jogging (~9.6 km/h = 2.67 m/s, ~180 spm with Mi Band 11 0/6 step quantization bursts)
+    jog_start_lat = lat
+    for i in range(10, 30):
+        lat += 0.000024  # ~2.67 m/s = 9.6 km/h
+        pts.append({"tsSec": st_sec + i, "lat": lat, "lon": lon, "accM": 3.8, "speedMps": 2.67})
+        if i == 15:
+            steps_by_sec[st_sec + i] = 0
+        elif i == 16:
+            steps_by_sec[st_sec + i] = 6
+        else:
+            steps_by_sec[st_sec + i] = 3
+    # 10s indoor stationary stop (0 steps -> ZUPT must still lock 100% of drift!)
+    stop_lat = lat
+    for i in range(30, 40):
+        drift = 0.00004 if (i % 2 == 0) else -0.00004
+        pts.append({"tsSec": st_sec + i, "lat": stop_lat + drift, "lon": lon, "accM": 10.0, "speedMps": 1.2})
+        steps_by_sec[st_sec + i] = 0
+
+    clean, stats = denoise_gps_track(pts, steps_by_sec=steps_by_sec, exercise_type="walking", enable_zupt=True)
+    assert stats["spikesRemoved"] == 0
+    assert stats["stationaryClamped"] == 10
+    # True jogging speed ~9.6 km/h MUST NOT be clipped down to 8.0 km/h
+    assert stats["cleanMaxSpeedKmh"] >= 9.0
+    # True total moving distance (~12m walk + ~53m jog = ~65m) preserved without clipping
+    assert 60.0 <= stats["cleanDistanceM"] <= 72.0
+    # Indoor stationary coordinates strictly clamped
+    indoor = [p for p in clean if p["tsSec"] >= st_sec + 30]
+    assert len({(round(p["lat"], 7), round(p["lon"], 7)) for p in indoor}) == 1
+    assert jog_start_lat < stop_lat
+
+
+def test_denoise_gps_blocks_period2_walking_burst_aliasing_and_preserves_16kmh_jog_across_gap() -> None:
+    st_sec = 1_797_644_500
+    # Case 1: 20s walking at exact 120 spm via 2-second burst pattern (4, 0, 4, 0, ...) + 4s 14.5 km/h multipath jump
+    pts_walk: list[dict[str, float | int]] = []
+    steps_walk: dict[int, int] = {}
+    lat = 30.39700
+    lon = 120.26300
+    for i in range(20):
+        step_lat = 0.000036 if 8 <= i <= 11 else 0.000012  # ~14.4 km/h spike vs ~4.8 km/h walk
+        lat += step_lat
+        pts_walk.append({"tsSec": st_sec + i, "lat": lat, "lon": lon, "accM": 5.0, "speedMps": 1.33})
+        steps_walk[st_sec + i] = 4 if (i % 2 == 0) else 0
+    _, stats_walk = denoise_gps_track(pts_walk, steps_by_sec=steps_walk, exercise_type="walking", enable_zupt=True)
+    assert stats_walk["spikesRemoved"] >= 1
+    assert stats_walk["cleanMaxSpeedKmh"] <= 8.05
+
+    # Case 2: 20s 144 spm jogging at 16.0 km/h (4.44 m/s) with a 5s GPS dropout mid-jog
+    pts_jog: list[dict[str, float | int]] = []
+    steps_jog: dict[int, int] = {}
+    lat = 30.39700
+    for i in range(20):
+        lat += 0.000040  # ~4.44 m/s = 16.0 km/h
+        # 144 spm = 2.4 sps -> pattern [2, 3, 2, 2, 3]
+        steps_jog[st_sec + i] = 3 if (i % 5 in (1, 4)) else 2
+        if 10 <= i <= 13:
+            continue  # 4 missing GPS points -> dt=5s gap
+        pts_jog.append({"tsSec": st_sec + i, "lat": lat, "lon": lon, "accM": 4.0, "speedMps": 4.44})
+    _, stats_jog = denoise_gps_track(pts_jog, steps_by_sec=steps_jog, exercise_type="walking", enable_zupt=True)
+    assert stats_jog["spikesRemoved"] == 0
+    assert stats_jog["cleanMaxSpeedKmh"] >= 15.0
+    assert abs(stats_jog["cleanDistanceM"] - stats_jog["rawDistanceM"]) <= 3.0
+
+    # Case 3: Edge cold-start spike on 4,0,4,0 walking AND phase-opposed 0,4...4,0 mid-walk burst MUST stay <= 8.0 km/h
+    pts_edge: list[dict[str, float | int]] = []
+    steps_edge: dict[int, int] = {}
+    lat = 30.39700
+    for i in range(24):
+        lat += 0.000040 if i <= 4 else 0.000012
+        pts_edge.append({"tsSec": st_sec + i, "lat": lat, "lon": lon, "accM": 5.0, "speedMps": 1.33})
+        steps_edge[st_sec + i] = 4 if (i % 2 == 0) else 0
+    _, stats_edge = denoise_gps_track(pts_edge, steps_by_sec=steps_edge, exercise_type="walking", enable_zupt=True)
+    assert stats_edge["spikesRemoved"] >= 1
+    assert stats_edge["cleanMaxSpeedKmh"] <= 8.05
+
+    # Case 4: Period-2 (0,6,0,6) 180 spm jog across 6s GPS dropout flanked by 0-step seconds MUST NOT trigger ZUPT!
+    pts_p2: list[dict[str, float | int]] = []
+    steps_p2: dict[int, int] = {}
+    lat = 30.39700
+    for i in range(20):
+        lat += 0.000037  # ~14.8 km/h
+        steps_p2[st_sec + i] = 0 if (i % 2 == 0) else 6
+        if 5 <= i <= 9:
+            continue  # 5 missing GPS seconds between i=4 (steps=0) and i=10 (steps=0), while 18 steps happened inside!
+        pts_p2.append({"tsSec": st_sec + i, "lat": lat, "lon": lon, "accM": 4.0, "speedMps": 4.1})
+    _, stats_p2 = denoise_gps_track(pts_p2, steps_by_sec=steps_p2, exercise_type="walking", enable_zupt=True)
+    assert stats_p2["stationaryClamped"] == 0
+    assert abs(stats_p2["cleanDistanceM"] - stats_p2["rawDistanceM"]) <= 3.0
+
+    # Case 5: Abrupt 141 spm jog flanked by 0-step standing pauses preserves distance & doesn't inflate max speed
+    pts_abrupt: list[dict[str, float | int]] = []
+    steps_abrupt: dict[int, int] = {}
+    lat = 30.39700
+    for i in range(10):
+        pts_abrupt.append({"tsSec": st_sec + i, "lat": lat, "lon": lon, "accM": 5.0, "speedMps": 0.0})
+        steps_abrupt[st_sec + i] = 0
+    pattern_141 = [2, 2, 3, 2, 2, 3, 2, 3]
+    for i in range(10, 30):
+        lat += 0.0000275  # ~11.0 km/h
+        pts_abrupt.append({"tsSec": st_sec + i, "lat": lat, "lon": lon, "accM": 4.0, "speedMps": 3.06})
+        steps_abrupt[st_sec + i] = pattern_141[(i - 10) % len(pattern_141)]
+    for i in range(30, 40):
+        pts_abrupt.append({"tsSec": st_sec + i, "lat": lat, "lon": lon, "accM": 5.0, "speedMps": 0.0})
+        steps_abrupt[st_sec + i] = 0
+    _, stats_abrupt = denoise_gps_track(pts_abrupt, steps_by_sec=steps_abrupt, exercise_type="walking", enable_zupt=True)
+    assert stats_abrupt["spikesRemoved"] == 0
+    assert stats_abrupt["stationaryClamped"] == 20
+    assert 10.5 <= stats_abrupt["cleanMaxSpeedKmh"] <= 11.6
+
+
+
 

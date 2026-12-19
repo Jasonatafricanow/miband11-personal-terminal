@@ -118,3 +118,17 @@ def test_dashboard_lua_stays_under_lua_200_local_limit() -> None:
     assert len(top_locals) < 190, f"Lua chunk has {len(top_locals)} top-level locals (Lua limit is 200)"
 
 
+def test_dashboard_lua_uses_25s_poll_and_on_demand_undo_timer() -> None:
+    from miband_sync.watchface_builder import DASHBOARD_LUA_SOURCE
+
+    assert "period = 25000" in DASHBOARD_LUA_SOURCE
+    assert "MUI.poll_tmr = lvgl.Timer(" in DASHBOARD_LUA_SOURCE
+    assert "MUI.undo_tmr = lvgl.Timer(" in DASHBOARD_LUA_SOURCE
+    assert "MUI.arm_undo_tmr()" in DASHBOARD_LUA_SOURCE
+    assert "MUI.idle_undo_tmr()" in DASHBOARD_LUA_SOURCE
+    assert "MUI.undo_skip_first" in DASHBOARD_LUA_SOURCE
+    # Must never count 25x 1Hz ticks permanently in the background
+    assert "MUI.tick_n" not in DASHBOARD_LUA_SOURCE
+
+
+
