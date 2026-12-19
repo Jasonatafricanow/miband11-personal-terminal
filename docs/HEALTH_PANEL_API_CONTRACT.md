@@ -23,7 +23,7 @@ Both **fnOS `health` shim** (`fnos_health_shim.py`) and **HomeHub `zhongshu-gate
   - `owner` (成员A): allowed views `["owner", "kid"]`. Accessing `gao` returns `403 FORBIDDEN_MEMBER`.
   - `gao` (成员B): allowed views `["gao", "kid"]`. Accessing `owner`, `/api/data`, `/api/sports/*`, `/api/tracks/*` returns `403 FORBIDDEN_MEMBER`.
   - Unmapped fnOS user (e.g. UID `1002`): fails closed with `403 UNMAPPED_USER`.
-- **Background Agent Anomalies**: `GET /api/agent/family-anomalies` (service token only; `403` for browser users) + `nutrition-tracker-mcp :3457` MCP (`MCP_HTTP_TOKEN`).
+- **Background Agent Anomalies & Canonical Interpretation Skill**: `GET /api/agent/family-anomalies` + `GET /api/agent/interpretation-guide` (`?format=markdown`, service token only; `403` for browser users; canonical skill `health-data-interpretation`) + `nutrition-tracker-mcp :3457` MCP (`MCP_HTTP_TOKEN`).
 
 ## 3. Bootstrap & Perspective Switching
 

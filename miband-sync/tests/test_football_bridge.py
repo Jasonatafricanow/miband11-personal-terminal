@@ -260,10 +260,11 @@ def test_football_web_http_endpoints(tmp_path: Path) -> None:
     t.start()
     base = f"http://127.0.0.1:{port}"
     try:
-        # GET / (Porcelain Light HTML)
+        # GET / (Unified Clinical Ledger & Spine HTML)
         html = urllib.request.urlopen(f"{base}/").read().decode("utf-8")
-        assert "#eef4f1" in html
-        assert "足球状态" in html
+        assert "#F8F7F3" in html
+        assert "健康检视台" in html
+        assert "health-data-interpretation" in html
 
         # GET /health
         h = json.loads(urllib.request.urlopen(f"{base}/health").read())

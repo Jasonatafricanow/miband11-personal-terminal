@@ -100,14 +100,23 @@ logger = logging.getLogger("miband_sync.web_console")
 _TEMPLATE_PATH = Path(__file__).with_name("web_assets") / "readiness_console.html"
 _TRACKS_MAP_PATH = Path(__file__).with_name("web_assets") / "tracks_map.html"
 _FAMILY_DASHBOARD_PATH = Path(__file__).with_name("web_assets") / "family_dashboard.html"
+_INTERPRETATION_GUIDE_PATH = Path(__file__).with_name("web_assets") / "health_interpretation_guide.md"
 MAX_CONSOLE_POST_BYTES = 25 * 1024 * 1024
 MAX_TIMELINE_POST_BYTES = 80 * 1024 * 1024
 
 
 @lru_cache(maxsize=1)
 def load_console_html() -> str:
-    """Load the externalized Porcelain Light readiness console HTML template."""
+    """Load the externalized unified Clinical Ledger & Spine HTML template."""
     return _TEMPLATE_PATH.read_text(encoding="utf-8")
+
+
+@lru_cache(maxsize=1)
+def load_interpretation_guide_md() -> str:
+    """Load the canonical agent health-data interpretation rubric (SKILL.md)."""
+    if _INTERPRETATION_GUIDE_PATH.is_file():
+        return _INTERPRETATION_GUIDE_PATH.read_text(encoding="utf-8")
+    return ""
 
 
 @lru_cache(maxsize=1)
@@ -385,7 +394,10 @@ def make_console_handler(config: Config, store: HealthRawStore):
             if path in ("/tracks", "/map", "/tracks-map"):
                 if self._require_owner_actor(html_error=True) is None:
                     return
-                self._send_bytes(200, load_tracks_map_html().encode("utf-8"), "text/html; charset=utf-8")
+                if (qs.get("legacy") or [""])[0].strip() == "1":
+                    self._send_bytes(200, load_tracks_map_html().encode("utf-8"), "text/html; charset=utf-8")
+                else:
+                    self._send_redirect("/#sports-tracks")
                 return
 
             if path == "/api/me":
@@ -515,6 +527,37 @@ def make_console_handler(config: Config, store: HealthRawStore):
                 )
                 return
 
+            if path == "/api/agent/interpretation-guide":
+                actor, _reg = self._require_service_actor()
+                if actor is None:
+                    return
+                if not self._check_mobile_auth():
+                    self._send_json(401, {"ok": False, "error": "unauthorized"})
+                    return
+                md = load_interpretation_guide_md()
+                if (qs.get("format") or [""])[0].strip().lower() in ("md", "markdown", "text"):
+                    self._send_bytes(200, md.encode("utf-8"), "text/markdown; charset=utf-8")
+                    return
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "skillName": "health-data-interpretation",
+                        "version": "v1",
+                        "quickRules": [
+                            "严格区分直测(Direct) / 派生(Derived) / 代理(Proxy)，代理指标绝不表述为医学诊断或实验室实测。",
+                            "ACWR 处于「基线积累中」(近28天<3训练日或<3场)时严禁将原始比值报为高危过载。",
+                            "Brage 心率残差须区分 sleep / awake_sedentary / post_workout 三情景，POST_WORKOUT_RECOVERY 绝不误报静息心动过速。",
+                            "SRI statisticallyValid=false 时仅作初步作息漂移趋势，不宣称为确立的慢性节律评分。",
+                            "病程活跃期须满足连续2晚睡眠HRV回基线-10%内且睡眠心率回+3bpm内，方可放行高强度踢球/壶铃。",
+                            "成员B档案对比必须锚定 2025-2026 常态基线(isCanonical=true)，严禁混入孕期/产后阶段；truncated_watch_off 不误判为失眠。",
+                            "成人数据严格互不透出，对成员B(general)和娃(child)绝不套用减脂赤字/碳水循环/竞技负荷话术。",
+                        ],
+                        "markdown": md,
+                    },
+                )
+                return
+
             if path == "/api/agent/family-anomalies":
                 actor, reg = self._require_service_actor()
                 if actor is None or reg is None:
@@ -531,6 +574,10 @@ def make_console_handler(config: Config, store: HealthRawStore):
                             illness = det.get("illnessRecovery") or {}
                             circ = det.get("circadianRisk") or {}
                             brage = det.get("hrMotionResiduals") or {}
+                            sleep_eps = [
+                                ep for ep in (brage.get("elevatedEpisodes") or [])
+                                if ep.get("context") == "sleep" or ep.get("label") == "SLEEP_HR_ELEV"
+                            ]
                             member_alerts.append(
                                 {
                                     "memberId": m.member_id,
@@ -542,11 +589,11 @@ def make_console_handler(config: Config, store: HealthRawStore):
                                     "highestSeverity": det.get("highestSeverity"),
                                     "anomalies": det.get("anomalies") or [],
                                     "illnessActive": bool(illness.get("active")),
-                                    "illnessPhase": illness.get("phase"),
-                                    "circadianSeverity": circ.get("severity"),
-                                    "sleepHrElevated": bool(
-                                        (brage.get("tiers") or {}).get("sleep", {}).get("elevatedEpisodes")
-                                    ),
+                                    "illnessPhase": illness.get("recoveryStage") or illness.get("phase"),
+                                    "illnessPhaseLabel": illness.get("recoveryStageLabel"),
+                                    "circadianSeverity": circ.get("driftRiskLevel") or circ.get("status"),
+                                    "sleepHrElevated": bool(sleep_eps),
+                                    "sleepHrEpisodes": len(sleep_eps),
                                 }
                             )
                         except Exception as exc:
@@ -580,7 +627,15 @@ def make_console_handler(config: Config, store: HealthRawStore):
                                     "anomalies": alerts,
                                 }
                             )
-                self._send_json(200, {"ok": True, "members": member_alerts})
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "interpretationGuideSkill": "health-data-interpretation",
+                        "interpretationGuideUrl": "/api/agent/interpretation-guide",
+                        "members": member_alerts,
+                    },
+                )
                 return
 
             if path == "/api/family/members":
