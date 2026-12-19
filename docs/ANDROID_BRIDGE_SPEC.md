@@ -279,3 +279,16 @@ implementation("androidx.health.connect:connect-client:1.1.0-alpha11")
    - 最近任务列表将卡片 **下拉加锁**。
 3. **极简 UI 触点**：
    - 保留 **「Health Connect 授权 + 立即同步」** 与 **「蓝牙探针测试 + 开启手机蓝牙桥 + 通知转发开关」** 轻量控制卡，不堆叠重型图表页面。
+
+---
+
+## 五、近期演进补充（`中枢 v1.5.11 → v1.5.15`）
+
+1. **Android Doze 夜间假外出防护（`v1.5.11`）**：`HomeContextMonitor` 新增 `LanProbeOutcome.INCONCLUSIVE_DOZE`，当手机息屏进入 Doze 且仍连 Wi-Fi 未切蜂窝网时保持原在家状态，杜绝夜间睡梦中被误判外出。
+2. **健走模式慢跑 GPS 保真、Scoped WakeLock 与增量跳过（`v1.5.14`）**：
+   - 放宽 Connected-GPS 步行模式门控（保留步行转慢跑轨迹，不再误裁 `>8 km/h` 合法慢跑）；
+   - 蓝牙重连与同步阶段改用有限时长 Scoped `WakeLock`，并实现时间轴事件单飞冲刷（single-flight）与基于采集时间的 `raw-bin` 增量跳过，进一步压低手机与手环双端耗电。
+3. **多设备进阶运动合拢与双路推送闭环（`v1.5.15`）**：
+   - 新增 `SportsTrackSyncManager.kt` 与 **「进阶运动合拢（.FIT / .GPX）」** 卡片（`SportsTrackCard.kt`），支持三种无云入口：**SAF 自动目录绑定**（如 Gadgetbridge / 佳明导出文件夹）、**手动多文件选择**、以及系统 **分享直入（`ACTION_SEND` / `ACTION_SEND_MULTIPLE`）**；
+   - 采用本地 **SHA-256 去重**（上限 500 条滚动记录），上传至 NAS `POST /_miband/api/mobile/sports/upload-track` 与 ±10 分钟手环 11 运动自动合拢并计算进阶指标；
+   - 每次上传成功立即触发 `HealthConnectSyncManager.syncIncremental()`，且 `HealthConnectSyncWorker` 每 30 分钟后台先静默扫目录再推 Health Connect；`HealthConnectMapper` 自动将佳明/融合记录标注为 `Garmin Forerunner 935` 设备元信息并复用同一 `clientRecordId` 原地更新，确保 NAS 与 Google Health Connect 零重复记账。
