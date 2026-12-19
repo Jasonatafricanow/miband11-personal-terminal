@@ -62,11 +62,11 @@ def collect_multisport_load_sessions(
     config: Config,
     *,
     as_of_date: str | None = None,
-    lookback_days: int = 30,
+    lookback_days: int = 84,
     rhr_bpm: float = 58.0,
     hr_max_bpm: float = 190.0,
 ) -> list[dict[str, Any]]:
-    """Collect multi-sport training loads (1 Hz Banister TRIMP from band workouts + kettlebell) for unified 28d ACWR."""
+    """Collect multi-sport training loads (1 Hz Banister TRIMP + full telemetry from band workouts + kettlebell) for 84d-warmed EWMA ACWR."""
     if as_of_date:
         day_start = datetime.strptime(as_of_date, "%Y-%m-%d").replace(tzinfo=config.tzinfo)
         end_excl_dt = day_start + timedelta(days=1)
@@ -80,9 +80,9 @@ def collect_multisport_load_sessions(
     sessions: list[dict[str, Any]] = []
     sport_ranges: list[tuple[int, int]] = []
 
-    # 1. Native Mi Band 11 workouts (`sport_workouts` + 1 Hz `sport_workout_samples` Banister TRIMP)
+    # 1. Native Mi Band 11 workouts (`sport_workouts` + 1 Hz `sport_workout_samples` Banister TRIMP & full telemetry)
     try:
-        for sw in store.list_sport_workouts(config.device_id, since_ms=cutoff_ms, limit=120):
+        for sw in store.list_sport_workouts(config.device_id, since_ms=cutoff_ms, limit=300):
             st_ms = int(sw.get("start_ts_ms") or 0)
             en_ms = int(sw.get("end_ts_ms") or 0)
             if st_ms <= 0 or en_ms <= st_ms or st_ms >= end_cap_ms:
@@ -92,6 +92,7 @@ def collect_multisport_load_sessions(
             local_date = datetime.fromtimestamp(st_ms / 1000.0, tz=timezone.utc).astimezone(config.tzinfo).strftime("%Y-%m-%d")
 
             cardio_load = 0.0
+            tel: dict[str, Any] | None = None
             samples = store.list_sport_workout_samples(config.device_id, st_ms, limit=20_000)
             if samples:
                 tel = analyze_workout_telemetry(
@@ -109,21 +110,34 @@ def collect_multisport_load_sessions(
 
             if cardio_load > 0.5:
                 sport_ranges.append((st_ms, en_ms))
-                sessions.append(
-                    {
-                        "date": local_date,
-                        "start_ts_ms": st_ms,
-                        "end_ts_ms": en_ms,
-                        "title": title,
-                        "sport": ex_type,
-                        "cardio_load": round(cardio_load, 1),
-                        "mech_load": 0.0,
-                        "total_load": round(cardio_load, 1),
-                        "burnout": int(max(45, min(95, round(46 + cardio_load * 0.45)))),
+                sess_item: dict[str, Any] = {
+                    "date": local_date,
+                    "start_ts_ms": st_ms,
+                    "end_ts_ms": en_ms,
+                    "title": title,
+                    "sport": ex_type,
+                    "cardio_load": round(cardio_load, 1),
+                    "mech_load": 0.0,
+                    "total_load": round(cardio_load, 1),
+                    "burnout": int(max(45, min(95, round(46 + cardio_load * 0.45)))),
+                }
+                if tel is not None:
+                    sess_item["telemetry"] = {
+                        "banisterTrimp": tel.get("banisterTrimp"),
+                        "edwardsTrimp": tel.get("edwardsTrimp"),
+                        "hrZonesSec": tel.get("hrZonesSec"),
+                        "hrr60": tel.get("hrr60"),
+                        "hrr120": tel.get("hrr120"),
+                        "hrrGateReason": tel.get("hrrGateReason"),
+                        "cardiacEfficiencyMPerBeat": tel.get("cardiacEfficiencyMPerBeat"),
+                        "peakEpocProxyScore": tel.get("peakEpocProxyScore"),
+                        "epocMethod": tel.get("epocMethod"),
+                        "phases": tel.get("phases"),
+                        "totalDistanceM": tel.get("totalDistanceM"),
                     }
-                )
+                sessions.append(sess_item)
     except Exception as exc:
-        logger.debug("Skipping band sport_workouts for unified ACWR: %s", exc)
+        logger.warning("Skipping band sport_workouts for unified ACWR: %s", exc)
 
     # 2. Kettlebell strength sessions from focus_state.json (group sets within 20 min into one session)
     focus_path = config.data_dir / "focus_state.json"
@@ -307,11 +321,12 @@ def build_football_dashboard_data(
             "diag": diag,
         }
 
-    matches = fb.list_matches(limit=60)
+    matches = fb.list_matches(limit=120)
     extra_sessions = collect_multisport_load_sessions(
         store,
         config,
         as_of_date=as_of_date,
+        lookback_days=84,
         rhr_bpm=float(rhr_base or rhr or 58.0),
     )
     load_trend = compute_28d_load_trend(
@@ -320,6 +335,18 @@ def build_football_dashboard_data(
         extra_sessions=extra_sessions,
         as_of_date=as_of_date,
     )
+    workout_telemetry = [
+        {
+            "date": s["date"],
+            "title": s["title"],
+            "sport": s["sport"],
+            "startTsMs": s["start_ts_ms"],
+            "endTsMs": s["end_ts_ms"],
+            **s["telemetry"],
+        }
+        for s in extra_sessions
+        if s.get("telemetry")
+    ][-10:]
 
     return {
         "ok": True,
@@ -329,6 +356,7 @@ def build_football_dashboard_data(
         "tests": list(reversed(tests[-20:])),
         "matches": matches,
         "loadTrend": load_trend,
+        "workoutTelemetry": list(reversed(workout_telemetry)),
         "recovery": {
             "date": latest_day.day_date if latest_day else "--",
             "sleepH": round(sleep_h, 1) if sleep_h is not None else None,
@@ -351,7 +379,16 @@ def build_football_summary(store: HealthRawStore, config: Config, *, action_resu
 
     if matches:
         m = matches[0]
-        tag = "手环心率" if m["source"] == "miband11_hr" else ("GPX实录" if m["source"] == "gpx_upload" else "手动记录")
+        src_s = str(m.get("source") or "")
+        tag = (
+            "手环心率"
+            if src_s == "miband11_hr"
+            else (
+                "GPX实录"
+                if src_s.startswith(("gpx_", "garmin_fit_"))
+                else ("佳明实录" if src_s.startswith("garmin_") else "手动记录")
+            )
+        )
         spd_part = f"{m['max_spd_kmh']:.1f}km/h" if m.get("max_spd_kmh") is not None else "无GPS"
         if m.get("peak_accel_mps2"):
             spd_part += f"·{m['peak_accel_mps2']:.1f}m/s²"

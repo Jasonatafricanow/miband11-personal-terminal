@@ -1338,13 +1338,29 @@ class HealthRawStore:
             exercise_type             = CASE WHEN excluded.xiaomi_type IS NOT NULL OR (sport_workouts.xiaomi_type IS NULL AND excluded.exercise_type != 'exercise_other') THEN excluded.exercise_type ELSE sport_workouts.exercise_type END,
             title                     = CASE WHEN excluded.xiaomi_type IS NOT NULL OR (sport_workouts.xiaomi_type IS NULL AND excluded.exercise_type != 'exercise_other') THEN excluded.title ELSE sport_workouts.title END,
             calories                  = COALESCE(excluded.calories, sport_workouts.calories),
-            distance_m                = COALESCE(MAX(sport_workouts.distance_m, excluded.distance_m), excluded.distance_m, sport_workouts.distance_m),
+            distance_m                = CASE
+                WHEN excluded.has_gps = 1 AND excluded.duration_sec * 100 >= sport_workouts.duration_sec * 85
+                    THEN COALESCE(excluded.distance_m, sport_workouts.distance_m)
+                WHEN excluded.has_gps = 1
+                    THEN COALESCE(sport_workouts.distance_m, excluded.distance_m)
+                WHEN sport_workouts.has_gps = 1 AND sport_workouts.duration_sec * 100 >= excluded.duration_sec * 85
+                    THEN COALESCE(sport_workouts.distance_m, excluded.distance_m)
+                ELSE COALESCE(excluded.distance_m, sport_workouts.distance_m)
+            END,
             steps                     = COALESCE(excluded.steps, sport_workouts.steps),
             hr_avg                    = COALESCE(excluded.hr_avg, sport_workouts.hr_avg),
             hr_min                    = COALESCE(excluded.hr_min, sport_workouts.hr_min),
             hr_max                    = COALESCE(excluded.hr_max, sport_workouts.hr_max),
             pace_avg_sec_km           = COALESCE(excluded.pace_avg_sec_km, sport_workouts.pace_avg_sec_km),
-            speed_max_kmh             = COALESCE(excluded.speed_max_kmh, sport_workouts.speed_max_kmh),
+            speed_max_kmh             = CASE
+                WHEN excluded.has_gps = 1 AND excluded.duration_sec * 100 >= sport_workouts.duration_sec * 85
+                    THEN COALESCE(excluded.speed_max_kmh, sport_workouts.speed_max_kmh)
+                WHEN excluded.has_gps = 1
+                    THEN COALESCE(sport_workouts.speed_max_kmh, excluded.speed_max_kmh)
+                WHEN sport_workouts.has_gps = 1 AND sport_workouts.duration_sec * 100 >= excluded.duration_sec * 85
+                    THEN COALESCE(sport_workouts.speed_max_kmh, excluded.speed_max_kmh)
+                ELSE COALESCE(excluded.speed_max_kmh, sport_workouts.speed_max_kmh)
+            END,
             training_effect_aerobic   = COALESCE(excluded.training_effect_aerobic, sport_workouts.training_effect_aerobic),
             training_effect_anaerobic = COALESCE(excluded.training_effect_anaerobic, sport_workouts.training_effect_anaerobic),
             workout_load              = COALESCE(excluded.workout_load, sport_workouts.workout_load),
@@ -1357,7 +1373,26 @@ class HealthRawStore:
             updated_at                = excluded.updated_at
         """
         with self._connect() as conn:
-            conn.executemany(sql, batch)
+            # Execute row-by-row inside one transaction so same-batch ±10s Summary+GPS pairs snap cleanly too
+            for item in batch:
+                dev_id, st_ms, f_sub = item[0], item[1], item[4]
+                exact = conn.execute(
+                    "SELECT 1 FROM sport_workouts WHERE device_id = ? AND start_ts_ms = ? LIMIT 1",
+                    (dev_id, st_ms),
+                ).fetchone()
+                if exact is None and f_sub > 0:
+                    near = conn.execute(
+                        """
+                        SELECT start_ts_ms FROM sport_workouts
+                        WHERE device_id = ? AND file_subtype = ? AND start_ts_ms BETWEEN ? AND ?
+                        ORDER BY ABS(start_ts_ms - ?) ASC LIMIT 1
+                        """,
+                        (dev_id, f_sub, st_ms - 10_000, st_ms + 10_000, st_ms),
+                    ).fetchone()
+                    if near is not None:
+                        canon_ms = int(near["start_ts_ms"])
+                        item = (item[0], canon_ms, max(item[2], canon_ms + 1000)) + item[3:]
+                conn.execute(sql, item)
         return len(batch)
 
     def list_sport_workouts(
@@ -1370,17 +1405,45 @@ class HealthRawStore:
     ) -> list[dict[str, Any]]:
         arch_clause = " AND source NOT LIKE 'archive_%'" if exclude_archive else ""
         with self._connect() as conn:
+            # Take newest `limit` workouts when capped, then return in ascending chronological order
             rows = conn.execute(
                 f"""
-                SELECT *
-                FROM sport_workouts
-                WHERE device_id = ? AND end_ts_ms > ?{arch_clause}
+                SELECT * FROM (
+                    SELECT *
+                    FROM sport_workouts
+                    WHERE device_id = ? AND end_ts_ms > ?{arch_clause}
+                    ORDER BY start_ts_ms DESC
+                    LIMIT ?
+                )
                 ORDER BY start_ts_ms ASC
-                LIMIT ?
                 """,
                 (device_id, int(since_ms), int(limit)),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def get_workout_exercise_type(
+        self,
+        device_id: str,
+        workout_start_ms: int,
+        *,
+        tolerance_ms: int = 10_000,
+    ) -> str | None:
+        target = int(workout_start_ms)
+        with self._connect() as conn:
+            # Only return authoritative Summary-backed exercise_type (`xiaomi_type IS NOT NULL`)
+            # so a prior GPS-only default guess ("walking") can never mask a companion 01_v9 soccer Summary!
+            row = conn.execute(
+                """
+                SELECT exercise_type FROM sport_workouts
+                WHERE device_id = ? AND start_ts_ms BETWEEN ? AND ?
+                  AND xiaomi_type IS NOT NULL
+                  AND exercise_type IS NOT NULL AND exercise_type != 'exercise_other'
+                ORDER BY ABS(start_ts_ms - ?) ASC
+                LIMIT 1
+                """,
+                (device_id, target - int(tolerance_ms), target + int(tolerance_ms), target),
+            ).fetchone()
+            return str(row["exercise_type"]) if row is not None else None
 
     def upsert_sport_workout_samples(self, rows: Iterable[SportWorkoutSampleRow]) -> int:
         now = utc_now_iso()
@@ -1443,26 +1506,62 @@ class HealthRawStore:
         workout_start_ms: int,
         *,
         limit: int = 20_000,
+        tolerance_ms: int = 10_000,
     ) -> list[dict[str, Any]]:
         with self._connect() as conn:
+            target = int(workout_start_ms)
             rows = conn.execute(
                 """
                 SELECT *
                 FROM sport_workout_samples
-                WHERE device_id = ? AND workout_start_ms = ?
+                WHERE device_id = ? AND workout_start_ms BETWEEN ? AND ?
                 ORDER BY ts_sec ASC
                 LIMIT ?
                 """,
-                (device_id, int(workout_start_ms), int(limit)),
+                (device_id, target - int(tolerance_ms), target + int(tolerance_ms), int(limit)),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def _resolve_workout_start_ms(
+        self,
+        conn: sqlite3.Connection,
+        device_id: str,
+        workout_start_ms: int,
+        tolerance_ms: int = 10_000,
+        *,
+        required_col: str | None = None,
+    ) -> int:
+        _VALID_COLS = {"steps", "cadence_spm", "heart_rate", "stride_cm"}
+        col_clause = f" AND {required_col} IS NOT NULL" if required_col in _VALID_COLS else ""
+        target = int(workout_start_ms)
+        exact = conn.execute(
+            f"SELECT 1 FROM sport_workout_samples WHERE device_id = ? AND workout_start_ms = ?{col_clause} LIMIT 1",
+            (device_id, target),
+        ).fetchone()
+        if exact is not None or tolerance_ms <= 0:
+            return target
+        near = conn.execute(
+            f"""
+            SELECT workout_start_ms
+            FROM sport_workout_samples
+            WHERE device_id = ? AND workout_start_ms BETWEEN ? AND ?{col_clause}
+            GROUP BY workout_start_ms
+            ORDER BY ABS(workout_start_ms - ?) ASC
+            LIMIT 1
+            """,
+            (device_id, target - int(tolerance_ms), target + int(tolerance_ms), target),
+        ).fetchone()
+        return int(near["workout_start_ms"]) if near is not None else target
 
     def get_workout_steps_by_sec(
         self,
         device_id: str,
         workout_start_ms: int,
+        *,
+        tolerance_ms: int = 10_000,
     ) -> dict[int, int]:
         with self._connect() as conn:
+            key_ms = self._resolve_workout_start_ms(conn, device_id, workout_start_ms, tolerance_ms, required_col="steps")
             rows = conn.execute(
                 """
                 SELECT ts_sec, steps
@@ -1470,7 +1569,7 @@ class HealthRawStore:
                 WHERE device_id = ? AND workout_start_ms = ? AND steps IS NOT NULL
                 ORDER BY ts_sec ASC
                 """,
-                (device_id, int(workout_start_ms)),
+                (device_id, key_ms),
             ).fetchall()
             return {int(r["ts_sec"]): int(r["steps"]) for r in rows}
 
@@ -1478,8 +1577,11 @@ class HealthRawStore:
         self,
         device_id: str,
         workout_start_ms: int,
+        *,
+        tolerance_ms: int = 10_000,
     ) -> dict[int, int]:
         with self._connect() as conn:
+            key_ms = self._resolve_workout_start_ms(conn, device_id, workout_start_ms, tolerance_ms, required_col="cadence_spm")
             rows = conn.execute(
                 """
                 SELECT ts_sec, cadence_spm
@@ -1487,9 +1589,49 @@ class HealthRawStore:
                 WHERE device_id = ? AND workout_start_ms = ? AND cadence_spm IS NOT NULL
                 ORDER BY ts_sec ASC
                 """,
-                (device_id, int(workout_start_ms)),
+                (device_id, key_ms),
             ).fetchall()
             return {int(r["ts_sec"]): int(r["cadence_spm"]) for r in rows}
+
+    def get_workout_hr_by_sec(
+        self,
+        device_id: str,
+        workout_start_ms: int,
+        *,
+        tolerance_ms: int = 10_000,
+    ) -> dict[int, int]:
+        with self._connect() as conn:
+            key_ms = self._resolve_workout_start_ms(conn, device_id, workout_start_ms, tolerance_ms, required_col="heart_rate")
+            rows = conn.execute(
+                """
+                SELECT ts_sec, heart_rate
+                FROM sport_workout_samples
+                WHERE device_id = ? AND workout_start_ms = ? AND heart_rate IS NOT NULL
+                ORDER BY ts_sec ASC
+                """,
+                (device_id, key_ms),
+            ).fetchall()
+            return {int(r["ts_sec"]): int(r["heart_rate"]) for r in rows}
+
+    def get_workout_stride_by_sec(
+        self,
+        device_id: str,
+        workout_start_ms: int,
+        *,
+        tolerance_ms: int = 10_000,
+    ) -> dict[int, int]:
+        with self._connect() as conn:
+            key_ms = self._resolve_workout_start_ms(conn, device_id, workout_start_ms, tolerance_ms, required_col="stride_cm")
+            rows = conn.execute(
+                """
+                SELECT ts_sec, stride_cm
+                FROM sport_workout_samples
+                WHERE device_id = ? AND workout_start_ms = ? AND stride_cm IS NOT NULL
+                ORDER BY ts_sec ASC
+                """,
+                (device_id, key_ms),
+            ).fetchall()
+            return {int(r["ts_sec"]): int(r["stride_cm"]) for r in rows}
 
     def list_hrv_samples(
         self,

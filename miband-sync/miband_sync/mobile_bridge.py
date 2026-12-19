@@ -1175,32 +1175,114 @@ def ingest_mobile_raw_bins(
         saved_names.append(fid.filename)
         decoded_batch.append((fid, data_bytes))
 
-    # Archive all files before parsing; also fall back to DB-persisted 1 Hz steps/cadence when GPS arrives separately
+    # Process non-GPS files (Summary detail_type=1 -> Details detail_type=0 -> other) BEFORE GPS (detail_type=2)
+    # so same-batch 01_v9 sport type (e.g. 0x16 soccer) and 00_v9 1 Hz telemetry are always ready before GPS denoising,
+    # AND re-denoise any previously archived 02_v2 GPS when 00_v9 or non-walking 01_v9 arrives in a later batch!
+    from .xiaomi_sports import _find_companion_bin_files
+
+    def _batch_sort_key(item: tuple[Any, bytes]) -> tuple[int, int]:
+        f = item[0]
+        if f.file_type == 1:
+            prio = 0 if f.detail_type == 1 else (1 if f.detail_type == 0 else 2)
+        else:
+            prio = 1
+        return (prio, int(f.ts_sec))
+
+    ordered_batch = sorted(decoded_batch, key=_batch_sort_key)
     parsed_files = []
-    for fid, data_bytes in decoded_batch:
-        db_steps = (
-            store.get_workout_steps_by_sec(config.device_id, fid.ts_sec * 1000)
-            if (fid.file_type == 1 and fid.detail_type == 2)
-            else None
+    batch_gps_keys: set[tuple[int, int]] = {
+        (int(f.subtype), int(f.ts_sec)) for f, _ in ordered_batch if f.file_type == 1 and f.detail_type == 2
+    }
+    batch_summary_ex: list[tuple[int, int, str]] = []  # (subtype, ts_sec, exercise_type)
+    batch_details_list: list[tuple[int, int, dict[str, Any]]] = []  # (subtype, ts_sec, workout_details)
+    redenoise_triggers: list[Any] = []
+
+    def _lookup_batch_ex(sub: int, ts_s: int) -> str | None:
+        best: tuple[int, str] | None = None
+        for b_sub, b_ts, b_ex in batch_summary_ex:
+            if b_sub == sub:
+                diff = abs(b_ts - ts_s)
+                if diff <= 10 and (best is None or diff < best[0]):
+                    best = (diff, b_ex)
+        return best[1] if best is not None else None
+
+    def _lookup_batch_det(sub: int, ts_s: int) -> dict[str, Any]:
+        best: tuple[int, dict[str, Any]] | None = None
+        for b_sub, b_ts, b_det in batch_details_list:
+            if b_sub == sub:
+                diff = abs(b_ts - ts_s)
+                if diff <= 10 and (best is None or diff < best[0]):
+                    best = (diff, b_det)
+        return best[1] if best is not None else {}
+
+    for fid, data_bytes in ordered_batch:
+        is_gps = fid.file_type == 1 and fid.detail_type == 2
+        b_det = _lookup_batch_det(int(fid.subtype), int(fid.ts_sec)) if is_gps else {}
+        db_steps = b_det.get("stepsBySec") or (store.get_workout_steps_by_sec(config.device_id, fid.ts_sec * 1000) if is_gps else None)
+        db_cadence = b_det.get("cadenceBySec") or (store.get_workout_cadence_by_sec(config.device_id, fid.ts_sec * 1000) if is_gps else None)
+        db_hr = b_det.get("hrBySec") or (store.get_workout_hr_by_sec(config.device_id, fid.ts_sec * 1000) if is_gps else None)
+        db_stride = b_det.get("strideBySec") or (store.get_workout_stride_by_sec(config.device_id, fid.ts_sec * 1000) if is_gps else None)
+        db_ex_type = (
+            _lookup_batch_ex(int(fid.subtype), int(fid.ts_sec))
+            or store.get_workout_exercise_type(config.device_id, fid.ts_sec * 1000)
+        ) if is_gps else None
+        pf = parse_activity_file(
+            fid,
+            data_bytes,
+            device_id=config.device_id,
+            tz=config.tzinfo,
+            source="mobile_spp",
+            gpx_dir=gpx_dir,
+            raw_dir=raw_dir,
+            workout_steps_by_sec=db_steps or None,
+            workout_cadence_by_sec=db_cadence or None,
+            workout_hr_by_sec=db_hr or None,
+            workout_stride_by_sec=db_stride or None,
+            workout_exercise_type=db_ex_type,
         )
-        db_cadence = (
-            store.get_workout_cadence_by_sec(config.device_id, fid.ts_sec * 1000)
-            if (fid.file_type == 1 and fid.detail_type == 2)
-            else None
-        )
-        parsed_files.append(
-            parse_activity_file(
-                fid,
-                data_bytes,
-                device_id=config.device_id,
-                tz=config.tzinfo,
-                source="mobile_spp",
-                gpx_dir=gpx_dir,
-                raw_dir=raw_dir,
-                workout_steps_by_sec=db_steps or None,
-                workout_cadence_by_sec=db_cadence or None,
-            )
-        )
+        parsed_files.append(pf)
+        if fid.file_type == 1 and fid.detail_type == 1:
+            ex_s = next((sw.exercise_type for sw in pf.sport_workouts if sw.exercise_type != "exercise_other"), None)
+            if ex_s:
+                batch_summary_ex.append((int(fid.subtype), int(fid.ts_sec), str(ex_s)))
+                if ex_s not in ("walking", "hiking", "exercise_other"):
+                    redenoise_triggers.append(fid)
+        elif fid.file_type == 1 and fid.detail_type == 0 and bool(pf.workout_details):
+            batch_details_list.append((int(fid.subtype), int(fid.ts_sec), dict(pf.workout_details)))
+            redenoise_triggers.append(fid)
+
+    # Cross-batch re-denoise AFTER all same-batch Summary + Details are parsed (never blocked by partial order!)
+    for trig_fid in redenoise_triggers:
+        for comp_gps in _find_companion_bin_files(raw_dir, trig_fid, detail_type=2, ts_tolerance_sec=10):
+            try:
+                gps_bytes = comp_gps.read_bytes()
+                gps_fid = ActivityFileId.from_bytes(gps_bytes[:7])
+                if not gps_fid.is_valid:
+                    continue
+                g_key = (int(gps_fid.subtype), int(gps_fid.ts_sec))
+                if g_key in batch_gps_keys:
+                    continue
+                batch_gps_keys.add(g_key)
+                det = _lookup_batch_det(int(gps_fid.subtype), int(gps_fid.ts_sec))
+                ov_ex = _lookup_batch_ex(int(gps_fid.subtype), int(gps_fid.ts_sec))
+                parsed_files.append(
+                    parse_activity_file(
+                        gps_fid,
+                        gps_bytes,
+                        device_id=config.device_id,
+                        tz=config.tzinfo,
+                        source="mobile_spp",
+                        gpx_dir=gpx_dir,
+                        raw_dir=raw_dir,
+                        workout_steps_by_sec=det.get("stepsBySec") or store.get_workout_steps_by_sec(config.device_id, gps_fid.ts_sec * 1000) or None,
+                        workout_cadence_by_sec=det.get("cadenceBySec") or store.get_workout_cadence_by_sec(config.device_id, gps_fid.ts_sec * 1000) or None,
+                        workout_hr_by_sec=det.get("hrBySec") or store.get_workout_hr_by_sec(config.device_id, gps_fid.ts_sec * 1000) or None,
+                        workout_stride_by_sec=det.get("strideBySec") or store.get_workout_stride_by_sec(config.device_id, gps_fid.ts_sec * 1000) or None,
+                        workout_exercise_type=ov_ex or store.get_workout_exercise_type(config.device_id, gps_fid.ts_sec * 1000),
+                    )
+                )
+            except Exception as exc:
+                logger.warning("Companion GPS re-denoise skipped for %s: %s", comp_gps.name, exc)
 
     counts = commit_parsed_files(store, parsed_files, source="mobile_spp") if parsed_files else {
         "files": 0,
@@ -1211,7 +1293,7 @@ def ingest_mobile_raw_bins(
         "sport_workouts": 0,
         "affected_dates": [],
     }
-    # If a newly ingested band workout is soccer with GPS, drop its GPX into football_inbox/ too
+    # If a newly ingested band workout is soccer with GPS, drop/refresh its HR-enriched GPX into football_inbox/ too
     if counts.get("sport_workouts"):
         try:
             ingested_sw_ts = [
@@ -1234,7 +1316,8 @@ def ingest_mobile_raw_bins(
                 if sw.get("exercise_type") == "soccer" and gp and Path(gp).is_file():
                     fb_inbox.mkdir(parents=True, exist_ok=True)
                     dest = fb_inbox / Path(gp).name
-                    if not dest.exists():
+                    src_bytes = Path(gp).read_bytes()
+                    if not dest.exists() or dest.read_bytes() != src_bytes:
                         shutil.copy2(gp, dest)
         except Exception as exc:
             logger.debug("Soccer GPX auto-copy skipped: %s", exc)

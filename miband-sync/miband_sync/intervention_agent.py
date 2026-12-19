@@ -62,6 +62,7 @@ _ANOMALY_QUERY_TERMS: dict[str, str] = {
     "excessive_afternoon_nap": "午睡 午后补觉 睡眠碎片 昼夜节律",
     "circadian_sri_drift": "作息漂移 睡眠规律 SRI 生物钟 中点",
     "illness_recovery_watch": "感冒 发烧 生病 恢复 喝水 休息 HRV 血氧",
+    "sleep_hr_elevation": "夜间心率 睡眠心率 发热 心动过速 感冒 恢复",
 }
 
 
@@ -823,19 +824,57 @@ def compute_hr_motion_residuals(
     act_rows: list[dict[str, Any]],
     *,
     tz: Any = None,
+    sleep_windows: list[tuple[int, int]] | list[tuple[int, int, str]] | None = None,
+    workout_windows: list[tuple[int, int]] | None = None,
+    post_workout_recovery_min: int = 45,
     min_bucket_samples: int = 15,
     residual_bpm_thresh: float = 22.0,
     z_thresh: float = 2.5,
     min_episode_min: int = 3,
 ) -> dict[str, Any]:
-    """Brage (2004) / HR-Flex personal HR-vs-raw_intensity residual analyzer.
+    """Brage (2004) / HR-Flex personal HR-vs-raw_intensity residual analyzer with 3-tier context separation.
 
-    Calibrates each user's personal median HR & MAD across `raw_intensity` buckets (0..6+)
-    from worn deduplicated minute telemetry, then isolates sustained low-motion elevated-HR
-    episodes (`NON_MECH_HR_ELEV`: post-exercise recovery, hot shower, acute stress, or illness)
-    from genuine mechanical work.
+    Separates low-motion (`raw_intensity <= 1, steps < 30`) into three physiological layers when context windows
+    are provided:
+    1. `sleep` (inside `sleep_windows`): dedicated nocturnal baseline (catching nocturnal fever/tachycardia that
+       mixed sleep+awake `Bucket 0` thresholds mask).
+    2. `post_workout` (during workout or within `post_workout_recovery_min` after `workout_windows` end):
+       tracked separately as normal EPOC recovery (`POST_WORKOUT_RECOVERY`) so it is never conflated with
+       unexplained non-mechanical stress/illness spikes.
+    3. `awake_sedentary`: daytime resting baseline (`NON_MECH_HR_ELEV`).
     """
-    dedup_rows: dict[int, tuple[int, str, float, int, int]] = {}
+    norm_sleep: list[tuple[int, int, str]] = []
+    for item in (sleep_windows or []):
+        a, b = int(item[0]), int(item[1])
+        if b <= a:
+            continue
+        wd = str(item[2]) if len(item) >= 3 and item[2] else ""
+        if not wd and tz is not None:
+            wd = datetime.fromtimestamp(b / 1000.0, tz=timezone.utc).astimezone(tz).strftime("%Y-%m-%d")
+        norm_sleep.append((a, b, wd))
+    norm_sleep.sort(key=lambda x: (x[0], x[1]))
+
+    rec_ms = max(0, int(post_workout_recovery_min)) * 60_000
+    norm_post_wk = sorted((int(a), int(b) + rec_ms) for a, b in (workout_windows or []) if int(b) > int(a))
+    has_context_windows = bool(norm_sleep or norm_post_wk)
+
+    def _match_sleep(ts_i: int) -> str | None:
+        for a, b, wd in norm_sleep:
+            if a <= ts_i <= b:
+                return wd
+            if a > ts_i:
+                break
+        return None
+
+    def _in_windows(ts_i: int, wins: list[tuple[int, int]]) -> bool:
+        for a, b in wins:
+            if a <= ts_i <= b:
+                return True
+            if a > ts_i:
+                break
+        return False
+
+    dedup_rows: dict[int, tuple[int, str, float, int, int, str, str]] = {}
     mech_ts_set: set[int] = set()
     for r in act_rows:
         if r.get("is_worn") == 0:
@@ -859,110 +898,167 @@ def compute_hr_motion_residuals(
         ld = str(r.get("local_date") or "")
         if not ld and tz is not None:
             ld = datetime.fromtimestamp(ts_i / 1000.0, tz=timezone.utc).astimezone(tz).strftime("%Y-%m-%d")
-        dedup_rows[ts_i] = (ts_i, ld, hr_f, b, steps)
+        wake_d = ""
+        sleep_wd = _match_sleep(ts_i) if norm_sleep else None
+        if sleep_wd is not None:
+            ctx = "sleep"
+            wake_d = sleep_wd or ld
+        elif norm_post_wk and _in_windows(ts_i, norm_post_wk):
+            ctx = "post_workout"
+        else:
+            ctx = "awake_sedentary"
+        dedup_rows[ts_i] = (ts_i, ld, hr_f, b, steps, ctx, wake_d)
 
     mech_timestamps = sorted(mech_ts_set)
     valid_rows = [dedup_rows[k] for k in sorted(dedup_rows.keys())]
     buckets: dict[int, list[float]] = {}
-    for _ts_ms, _ld, hr_f, b, steps in valid_rows:
+    ctx_buckets: dict[str, list[float]] = {"sleep": [], "awake_sedentary": [], "post_workout": []}
+    for _ts_ms, _ld, hr_f, b, steps, ctx, _wd in valid_rows:
         # Exclude anomalous high-step minutes from low-motion resting baseline calibration (b <= 1)
         if b <= 1 and steps >= 30:
             continue
-        buckets.setdefault(b, []).append(hr_f)
+        if b <= 1:
+            ctx_buckets[ctx].append(hr_f)
+            # Keep both sleep and post-workout EPOC minutes strictly OUT of awake intensity buckets (b <= 1)
+            if ctx == "awake_sedentary":
+                buckets.setdefault(b, []).append(hr_f)
+        else:
+            buckets.setdefault(b, []).append(hr_f)
+
+    def _fit_robust(vals: list[float]) -> tuple[float, float, dict[str, Any]] | None:
+        if len(vals) < min_bucket_samples:
+            return None
+        svals = sorted(vals)
+        med = statistics.median(svals)
+        mad = statistics.median([abs(v - med) for v in svals])
+        sigma = max(5.0, 1.4826 * mad)
+        return med, sigma, {"medianHr": round(med, 1), "madSigma": round(sigma, 1), "samples": len(svals)}
 
     baseline: dict[str, dict[str, Any]] = {}
     bucket_stats: dict[int, tuple[float, float]] = {}
     for b in sorted(buckets.keys()):
-        vals = sorted(buckets[b])
-        if len(vals) < min_bucket_samples:
+        fitted = _fit_robust(buckets[b])
+        if fitted is None:
             continue
-        med = statistics.median(vals)
-        mad = statistics.median([abs(v - med) for v in vals])
-        sigma = max(5.0, 1.4826 * mad)
+        med, sigma, meta = fitted
         bucket_stats[b] = (med, sigma)
         key = "6+" if b == 6 else str(b)
-        baseline[key] = {
-            "medianHr": round(med, 1),
-            "madSigma": round(sigma, 1),
-            "samples": len(vals),
+        baseline[key] = meta
+
+    context_baselines: dict[str, dict[str, Any]] = {}
+    ctx_stats: dict[str, tuple[float, float]] = {}
+    for ck in ("sleep", "awake_sedentary"):
+        fitted = _fit_robust(ctx_buckets[ck])
+        if fitted is not None:
+            ctx_stats[ck] = (fitted[0], fitted[1])
+            context_baselines[ck] = fitted[2]
+    if ctx_buckets["post_workout"]:
+        pw_vals = sorted(ctx_buckets["post_workout"])
+        context_baselines["post_workout"] = {
+            "medianHr": round(statistics.median(pw_vals), 1),
+            "samples": len(pw_vals),
         }
 
-    if not bucket_stats or not valid_rows:
+    if not bucket_stats and not ctx_stats:
         return {
             "totalMinutes": len(act_rows),
             "validMinutes": len(valid_rows),
             "baselineByIntensity": baseline,
+            "contextBaselines": context_baselines,
             "elevatedEpisodes": [],
+            "postWorkoutRecoveryEpisodes": [],
             "dailySummary": [],
         }
 
     avail_bins = sorted(bucket_stats.keys())
     rest_bins = [b for b in avail_bins if b <= 1]
 
-    def _ref(b: int) -> tuple[float, float] | None:
+    def _ref(b: int, ctx: str) -> tuple[float, float] | None:
+        if b <= 1:
+            if has_context_windows:
+                # Strict 3-tier context isolation: NEVER cross-fallback sleep <-> awake baselines!
+                if ctx == "sleep":
+                    return ctx_stats.get("sleep")
+                return ctx_stats.get("awake_sedentary")
+            # Legacy single-series mode (no context windows supplied): preserve exact per-intensity b=0 vs b=1
+            if b in bucket_stats:
+                return bucket_stats[b]
+            if rest_bins:
+                return bucket_stats[rest_bins[0]]
+            return None
         if b in bucket_stats:
             return bucket_stats[b]
-        if b <= 1:
-            # Never borrow walking/running baselines (>=2) as a resting HR reference!
-            if not rest_bins:
-                return None
-            return bucket_stats[rest_bins[0]]
+        if not avail_bins:
+            return None
         nearest = min(avail_bins, key=lambda k: abs(k - b))
         return bucket_stats[nearest]
 
     daily_res: dict[str, list[float]] = {}
     flagged: list[dict[str, Any]] = []
-    for row_idx, (ts_ms, ld, hr_f, b, steps) in enumerate(valid_rows):
-        ref = _ref(b)
+    flagged_post_wk: list[dict[str, Any]] = []
+    for row_idx, (ts_ms, ld, hr_f, b, steps, ctx, wake_d) in enumerate(valid_rows):
+        ref = _ref(b, ctx)
         if ref is None:
             continue
         med, sigma = ref
         res_bpm = hr_f - med
         res_z = res_bpm / sigma
-        if ld and not (b <= 1 and steps >= 30):
+        if ld and not (b <= 1 and steps >= 30) and ctx != "post_workout":
             daily_res.setdefault(ld, []).append(res_bpm)
-        # Non-mechanical HR elevation: low wrist motion (inten<=1, steps<30) + personalized residual & z-score gate
+        # Context-aware floor: sleep elevation catches nocturnal fever/tachycardia (>= max(78, med + thresh)),
+        # while awake sedentary uses >= max(85, med + thresh).
+        abs_hr_floor = 78.0 if ctx == "sleep" else 85.0
         if (
             b <= 1
             and steps < 30
             and res_bpm >= residual_bpm_thresh
             and res_z >= z_thresh
-            and hr_f >= max(85.0, med + residual_bpm_thresh)
+            and hr_f >= max(abs_hr_floor, med + residual_bpm_thresh)
         ):
-            flagged.append(
-                {
-                    "rowIdx": row_idx,
-                    "tsMs": ts_ms,
-                    "localDate": ld,
-                    "hr": hr_f,
-                    "expectedHr": med,
-                    "residualBpm": res_bpm,
-                    "residualZ": res_z,
-                    "rawIntensity": b,
-                    "steps": steps,
-                }
-            )
+            item = {
+                "rowIdx": row_idx,
+                "tsMs": ts_ms,
+                "localDate": ld,
+                "wakeDate": wake_d,
+                "hr": hr_f,
+                "expectedHr": med,
+                "residualBpm": res_bpm,
+                "residualZ": res_z,
+                "rawIntensity": b,
+                "steps": steps,
+                "context": ctx,
+            }
+            if ctx == "post_workout":
+                flagged_post_wk.append(item)
+            else:
+                flagged.append(item)
 
-    # Group contiguous elevated minutes (allow <=2m gap ONLY if no intervening mechanical activity, including PPG dropouts!)
-    episodes: list[dict[str, Any]] = []
-    i = 0
-    while i < len(flagged):
-        j = i
-        while j + 1 < len(flagged) and (flagged[j + 1]["tsMs"] - flagged[j]["tsMs"]) <= 180_000:
-            t_a = flagged[j]["tsMs"]
-            t_b = flagged[j + 1]["tsMs"]
-            pos_m = bisect_right(mech_timestamps, t_a)
-            if pos_m < len(mech_timestamps) and mech_timestamps[pos_m] < t_b:
-                break
-            j += 1
-        seg = flagged[i : j + 1]
-        if len(seg) >= min_episode_min:
-            st_ms = seg[0]["tsMs"]
-            en_ms = seg[-1]["tsMs"] + 60_000
-            dur_min = max(len(seg), int(round((en_ms - st_ms) / 60_000)))
-            episodes.append(
-                {
-                    "label": "NON_MECH_HR_ELEV",
+    def _group_episodes(items: list[dict[str, Any]], *, force_label: str | None = None) -> list[dict[str, Any]]:
+        out_eps: list[dict[str, Any]] = []
+        i = 0
+        while i < len(items):
+            j = i
+            while (
+                j + 1 < len(items)
+                and items[j + 1]["context"] == items[i]["context"]
+                and (items[j + 1]["tsMs"] - items[j]["tsMs"]) <= 180_000
+            ):
+                t_a = items[j]["tsMs"]
+                t_b = items[j + 1]["tsMs"]
+                pos_m = bisect_right(mech_timestamps, t_a)
+                if pos_m < len(mech_timestamps) and mech_timestamps[pos_m] < t_b:
+                    break
+                j += 1
+            seg = items[i : j + 1]
+            if len(seg) >= min_episode_min:
+                st_ms = seg[0]["tsMs"]
+                en_ms = seg[-1]["tsMs"] + 60_000
+                dur_min = max(len(seg), int(round((en_ms - st_ms) / 60_000)))
+                ctx_ep = seg[0]["context"]
+                lbl = force_label or ("SLEEP_HR_ELEV" if ctx_ep == "sleep" else "NON_MECH_HR_ELEV")
+                ep_obj: dict[str, Any] = {
+                    "label": lbl,
+                    "context": ctx_ep,
                     "localDate": seg[0]["localDate"],
                     "startTsMs": st_ms,
                     "endTsMs": en_ms,
@@ -975,8 +1071,14 @@ def compute_hr_motion_residuals(
                     "peakResidualZ": round(max(x["residualZ"] for x in seg), 2),
                     "avgIntensity": round(sum(x["rawIntensity"] for x in seg) / len(seg), 2),
                 }
-            )
-        i = j + 1
+                if ctx_ep == "sleep" and seg[0].get("wakeDate"):
+                    ep_obj["wakeDate"] = seg[0]["wakeDate"]
+                out_eps.append(ep_obj)
+            i = j + 1
+        return out_eps
+
+    episodes = _group_episodes(flagged)
+    post_wk_episodes = _group_episodes(flagged_post_wk, force_label="POST_WORKOUT_RECOVERY")
 
     daily_summary = [
         {
@@ -992,9 +1094,72 @@ def compute_hr_motion_residuals(
         "totalMinutes": len(act_rows),
         "validMinutes": len(valid_rows),
         "baselineByIntensity": baseline,
+        "contextBaselines": context_baselines,
         "elevatedEpisodes": episodes,
+        "postWorkoutRecoveryEpisodes": post_wk_episodes,
         "dailySummary": daily_summary,
     }
+
+
+def evaluate_hr_motion_residuals(
+    store: HealthRawStore,
+    config: Config,
+    *,
+    as_of_date: str | None = None,
+    lookback_days: int = 14,
+) -> dict[str, Any]:
+    """Production wrapper querying activity_minutes, sleep_sessions & sport_workouts for 3-tier Brage HR residuals."""
+    end_day = as_of_date or datetime.now(config.tzinfo).strftime("%Y-%m-%d")
+    end_dt = datetime.strptime(end_day, "%Y-%m-%d").replace(tzinfo=config.tzinfo) + timedelta(days=1)
+    start_dt = end_dt - timedelta(days=max(3, int(lookback_days)))
+    start_ms = int(start_dt.timestamp() * 1000)
+    end_ms = int(end_dt.timestamp() * 1000)
+    with store._connect() as conn:
+        act_rows = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT ts_ms, local_date, heart_rate, raw_intensity, steps, is_worn
+                FROM activity_minutes
+                WHERE device_id = ? AND ts_ms >= ? AND ts_ms < ?
+                ORDER BY ts_ms ASC
+                """,
+                (config.device_id, start_ms, end_ms),
+            ).fetchall()
+        ]
+        sleep_windows = [
+            (int(r["start_ts_ms"]), int(r["wakeup_ts_ms"]), str(r["wake_date"] or ""))
+            for r in conn.execute(
+                """
+                SELECT start_ts_ms, wakeup_ts_ms, wake_date
+                FROM sleep_sessions
+                WHERE device_id = ? AND wakeup_ts_ms >= ? AND start_ts_ms < ?
+                  AND (is_awake = 0 OR COALESCE(total_min, 0) > 0)
+                ORDER BY start_ts_ms ASC
+                """,
+                (config.device_id, start_ms, end_ms),
+            ).fetchall()
+            if r["start_ts_ms"] and r["wakeup_ts_ms"] and int(r["wakeup_ts_ms"]) > int(r["start_ts_ms"])
+        ]
+        workout_windows = [
+            (int(r["start_ts_ms"]), int(r["end_ts_ms"]))
+            for r in conn.execute(
+                """
+                SELECT start_ts_ms, end_ts_ms
+                FROM sport_workouts
+                WHERE device_id = ? AND end_ts_ms >= ? AND start_ts_ms < ?
+                ORDER BY start_ts_ms ASC
+                """,
+                (config.device_id, start_ms - 3_600_000, end_ms),
+            ).fetchall()
+            if r["start_ts_ms"] and r["end_ts_ms"] and int(r["end_ts_ms"]) > int(r["start_ts_ms"])
+        ]
+    return compute_hr_motion_residuals(
+        act_rows,
+        tz=config.tzinfo,
+        sleep_windows=sleep_windows,
+        workout_windows=workout_windows,
+    )
 
 
 def compute_ewma_readiness(
@@ -1003,6 +1168,7 @@ def compute_ewma_readiness(
     *,
     as_of_date: str | None = None,
     lookback_days: int = 28,
+    football_dash_override: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute 28-day EWMA physiological baselines and composite readiness score (0..100)."""
     all_dates = store.list_all_dates(device_id=config.device_id)
@@ -1058,7 +1224,11 @@ def compute_ewma_readiness(
     acwr_ratio: float | None = None
     acwr_label = ""
     try:
-        fb_dash = build_football_dashboard_data(store, config, as_of_date=target_day)
+        fb_dash = (
+            football_dash_override
+            if football_dash_override is not None
+            else build_football_dashboard_data(store, config, as_of_date=target_day)
+        )
         lt = fb_dash.get("loadTrend") if isinstance(fb_dash, dict) else None
         chronic_val = float(lt.get("chronic_28d") or lt.get("chronic") or 0.0) if isinstance(lt, dict) else 0.0
         sessions_28d = int(lt.get("sessions_28d") or len(lt.get("history") or [])) if isinstance(lt, dict) else 0
@@ -1069,8 +1239,8 @@ def compute_ewma_readiness(
             # so Day-1 single workouts or multi-set kettlebell sessions never emit a 3.6x ACWR alert.
             if lt.get("ratio") is not None and chronic_val >= 5.0 and sessions_28d >= 3 and active_days_28d >= 3:
                 acwr_ratio = round(float(lt["ratio"]), 2)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Failed to compute ACWR loadTrend for EWMA readiness: %s", exc)
 
     hrv_autonomic = compute_hrv_autonomic_metrics(history, target_day)
     sleep_regularity = compute_sleep_regularity_index(store, config, as_of_date=target_day, window_days=14)
@@ -1080,6 +1250,12 @@ def compute_ewma_readiness(
         as_of_date=target_day,
         sleep_regularity=sleep_regularity,
     )
+    hr_motion_residuals: dict[str, Any] | None = None
+    try:
+        hr_motion_residuals = evaluate_hr_motion_residuals(store, config, as_of_date=target_day, lookback_days=14)
+    except Exception as exc:
+        logger.warning("Failed to evaluate Brage HR motion residuals: %s", exc)
+        hr_motion_residuals = None
 
     score = 85.0
     breakdown: list[dict[str, Any]] = []
@@ -1171,6 +1347,18 @@ def compute_ewma_readiness(
             score -= 3.0
             breakdown.append({"factor": "circadian", "delta": -3, "detail": f"昼夜节律中度漂移{sri_note}"})
 
+        # Wire mature ACWR (>=3 sessions across >=3 distinct training days) into composite readiness score
+        if acwr_ratio is not None:
+            if acwr_ratio >= 1.50:
+                score -= 10.0
+                breakdown.append({"factor": "acwr", "delta": -10, "detail": f"28天心肺负荷比 ACWR={acwr_ratio:.2f}（过高，需减量恢复）"})
+            elif acwr_ratio >= 1.35:
+                score -= 6.0
+                breakdown.append({"factor": "acwr", "delta": -6, "detail": f"28天心肺负荷比 ACWR={acwr_ratio:.2f}（偏高）"})
+            elif acwr_ratio >= 1.25:
+                score -= 3.0
+                breakdown.append({"factor": "acwr", "delta": -3, "detail": f"28天心肺负荷比 ACWR={acwr_ratio:.2f}（温和上冲）"})
+
     readiness_score = int(max(15, min(100, round(score))))
     tier = (
         "optimal"
@@ -1199,6 +1387,7 @@ def compute_ewma_readiness(
         "hrvAutonomic": hrv_autonomic,
         "sleepRegularity": sleep_regularity,
         "circadianRisk": circadian_risk,
+        "hrMotionResiduals": hr_motion_residuals,
         "current": current or {},
         "readinessScore": readiness_score,
         "readinessTier": tier,
@@ -1520,10 +1709,16 @@ def detect_physiological_anomalies(
     stress_override: dict[str, Any] | None = None,
     seated_min_override: int | None = None,
     illness_context_override: dict[str, Any] | None = None,
+    football_dash_override: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Detect structured multi-signal physiological anomalies against personal EWMA baselines."""
     cur_ts = float(time.time() if now_ts is None else now_ts)
-    readiness = compute_ewma_readiness(store, config, as_of_date=as_of_date)
+    readiness = compute_ewma_readiness(
+        store,
+        config,
+        as_of_date=as_of_date,
+        football_dash_override=football_dash_override,
+    )
     current = readiness.get("current") or {}
     base = readiness.get("ewmaBaseline") or {}
 
@@ -1728,6 +1923,36 @@ def detect_physiological_anomalies(
     )
     anomalies.extend(circadian_risk.get("activeSignals") or [])
 
+    # 9. Context-separated nocturnal sleep HR elevation (Brage 3-tier Sleep baseline)
+    hmr = readiness.get("hrMotionResiduals")
+    if isinstance(hmr, dict):
+        sleep_elevs = [
+            ep
+            for ep in (hmr.get("elevatedEpisodes") or [])
+            if ep.get("context") == "sleep" and (ep.get("wakeDate") or ep.get("localDate")) == readiness["date"]
+        ]
+        if sleep_elevs:
+            top_ep = max(sleep_elevs, key=lambda e: float(e.get("peakResidualZ") or 0.0))
+            anomalies.append(
+                {
+                    "code": "sleep_hr_elevation",
+                    "severity": "high" if float(top_ep.get("peakResidualZ") or 0.0) >= 4.0 else "medium",
+                    "metric": "sleepHrResidual",
+                    "observed": float(top_ep.get("avgHr") or 0.0),
+                    "baseline": float(top_ep.get("avgExpectedHr") or 0.0),
+                    "deltaPct": round(
+                        100.0
+                        * float(top_ep.get("avgResidualBpm") or 0.0)
+                        / max(1.0, float(top_ep.get("avgExpectedHr") or 60.0)),
+                        1,
+                    ),
+                    "evidence": (
+                        f"{readiness['date']} 夜间睡眠心率异常抬高 {top_ep.get('durationMin')} 分钟"
+                        f"（均 {top_ep.get('avgHr')} / 峰 {top_ep.get('peakHr')} bpm，高于睡眠基线 +{top_ep.get('avgResidualBpm')} bpm / {top_ep.get('peakResidualZ')}σ）"
+                    ),
+                }
+            )
+
     anomalies.sort(key=lambda a: _SEVERITY_RANK.get(str(a.get("severity") or "low"), 0), reverse=True)
     highest = anomalies[0]["severity"] if anomalies else "none"
     return {
@@ -1740,6 +1965,7 @@ def detect_physiological_anomalies(
         "sleepRegularity": readiness.get("sleepRegularity"),
         "circadianRisk": circadian_risk,
         "illnessRecovery": illness_recovery,
+        "hrMotionResiduals": hmr,
         "current": current,
         "bandState": bstate,
         "seatedMinutes": seated_min,

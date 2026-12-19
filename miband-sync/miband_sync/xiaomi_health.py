@@ -1030,6 +1030,9 @@ def parse_activity_file(
     raw_dir: Path | None = None,
     workout_steps_by_sec: dict[int, int] | None = None,
     workout_cadence_by_sec: dict[int, int] | None = None,
+    workout_hr_by_sec: dict[int, int] | None = None,
+    workout_stride_by_sec: dict[int, int] | None = None,
+    workout_exercise_type: str | None = None,
 ) -> ParsedActivityFile:
     out = ParsedActivityFile(file_id=file_id, parser_name="unhandled", raw_len=len(data))
     if file_id.file_type != TYPE_ACTIVITY:
@@ -1049,6 +1052,9 @@ def parse_activity_file(
                     source=source,
                     steps_by_sec=workout_steps_by_sec,
                     cadence_spm_by_sec=workout_cadence_by_sec,
+                    hr_by_sec=workout_hr_by_sec,
+                    stride_cm_by_sec=workout_stride_by_sec,
+                    exercise_type_override=workout_exercise_type,
                     raw_dir=raw_dir,
                 )
                 if g_row is not None:
