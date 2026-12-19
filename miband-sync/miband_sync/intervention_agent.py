@@ -14,6 +14,7 @@ Closes the AI Systems Architect loop on top of Mi Band 11 physiological telemetr
 
 from __future__ import annotations
 
+from bisect import bisect_right
 import hashlib
 import json
 import logging
@@ -818,6 +819,184 @@ def evaluate_live_circadian_wrist_alert(
     }
 
 
+def compute_hr_motion_residuals(
+    act_rows: list[dict[str, Any]],
+    *,
+    tz: Any = None,
+    min_bucket_samples: int = 15,
+    residual_bpm_thresh: float = 22.0,
+    z_thresh: float = 2.5,
+    min_episode_min: int = 3,
+) -> dict[str, Any]:
+    """Brage (2004) / HR-Flex personal HR-vs-raw_intensity residual analyzer.
+
+    Calibrates each user's personal median HR & MAD across `raw_intensity` buckets (0..6+)
+    from worn deduplicated minute telemetry, then isolates sustained low-motion elevated-HR
+    episodes (`NON_MECH_HR_ELEV`: post-exercise recovery, hot shower, acute stress, or illness)
+    from genuine mechanical work.
+    """
+    dedup_rows: dict[int, tuple[int, str, float, int, int]] = {}
+    mech_ts_set: set[int] = set()
+    for r in act_rows:
+        if r.get("is_worn") == 0:
+            continue
+        ts_ms = r.get("ts_ms")
+        if ts_ms is None:
+            continue
+        ts_i = int(ts_ms)
+        inten_raw = r.get("raw_intensity")
+        steps = max(0, int(r.get("steps") or 0))
+        # Record mechanical activity timestamps across ALL worn rows (even during PPG HR dropout!)
+        if (inten_raw is not None and int(inten_raw) >= 2) or steps >= 30:
+            mech_ts_set.add(ts_i)
+        hr = r.get("heart_rate")
+        if hr is None or inten_raw is None:
+            continue
+        hr_f = float(hr)
+        if not (math.isfinite(hr_f) and 35.0 <= hr_f <= 220.0):
+            continue
+        b = min(6, max(0, int(inten_raw)))
+        ld = str(r.get("local_date") or "")
+        if not ld and tz is not None:
+            ld = datetime.fromtimestamp(ts_i / 1000.0, tz=timezone.utc).astimezone(tz).strftime("%Y-%m-%d")
+        dedup_rows[ts_i] = (ts_i, ld, hr_f, b, steps)
+
+    mech_timestamps = sorted(mech_ts_set)
+    valid_rows = [dedup_rows[k] for k in sorted(dedup_rows.keys())]
+    buckets: dict[int, list[float]] = {}
+    for _ts_ms, _ld, hr_f, b, steps in valid_rows:
+        # Exclude anomalous high-step minutes from low-motion resting baseline calibration (b <= 1)
+        if b <= 1 and steps >= 30:
+            continue
+        buckets.setdefault(b, []).append(hr_f)
+
+    baseline: dict[str, dict[str, Any]] = {}
+    bucket_stats: dict[int, tuple[float, float]] = {}
+    for b in sorted(buckets.keys()):
+        vals = sorted(buckets[b])
+        if len(vals) < min_bucket_samples:
+            continue
+        med = statistics.median(vals)
+        mad = statistics.median([abs(v - med) for v in vals])
+        sigma = max(5.0, 1.4826 * mad)
+        bucket_stats[b] = (med, sigma)
+        key = "6+" if b == 6 else str(b)
+        baseline[key] = {
+            "medianHr": round(med, 1),
+            "madSigma": round(sigma, 1),
+            "samples": len(vals),
+        }
+
+    if not bucket_stats or not valid_rows:
+        return {
+            "totalMinutes": len(act_rows),
+            "validMinutes": len(valid_rows),
+            "baselineByIntensity": baseline,
+            "elevatedEpisodes": [],
+            "dailySummary": [],
+        }
+
+    avail_bins = sorted(bucket_stats.keys())
+    rest_bins = [b for b in avail_bins if b <= 1]
+
+    def _ref(b: int) -> tuple[float, float] | None:
+        if b in bucket_stats:
+            return bucket_stats[b]
+        if b <= 1:
+            # Never borrow walking/running baselines (>=2) as a resting HR reference!
+            if not rest_bins:
+                return None
+            return bucket_stats[rest_bins[0]]
+        nearest = min(avail_bins, key=lambda k: abs(k - b))
+        return bucket_stats[nearest]
+
+    daily_res: dict[str, list[float]] = {}
+    flagged: list[dict[str, Any]] = []
+    for row_idx, (ts_ms, ld, hr_f, b, steps) in enumerate(valid_rows):
+        ref = _ref(b)
+        if ref is None:
+            continue
+        med, sigma = ref
+        res_bpm = hr_f - med
+        res_z = res_bpm / sigma
+        if ld and not (b <= 1 and steps >= 30):
+            daily_res.setdefault(ld, []).append(res_bpm)
+        # Non-mechanical HR elevation: low wrist motion (inten<=1, steps<30) + personalized residual & z-score gate
+        if (
+            b <= 1
+            and steps < 30
+            and res_bpm >= residual_bpm_thresh
+            and res_z >= z_thresh
+            and hr_f >= max(85.0, med + residual_bpm_thresh)
+        ):
+            flagged.append(
+                {
+                    "rowIdx": row_idx,
+                    "tsMs": ts_ms,
+                    "localDate": ld,
+                    "hr": hr_f,
+                    "expectedHr": med,
+                    "residualBpm": res_bpm,
+                    "residualZ": res_z,
+                    "rawIntensity": b,
+                    "steps": steps,
+                }
+            )
+
+    # Group contiguous elevated minutes (allow <=2m gap ONLY if no intervening mechanical activity, including PPG dropouts!)
+    episodes: list[dict[str, Any]] = []
+    i = 0
+    while i < len(flagged):
+        j = i
+        while j + 1 < len(flagged) and (flagged[j + 1]["tsMs"] - flagged[j]["tsMs"]) <= 180_000:
+            t_a = flagged[j]["tsMs"]
+            t_b = flagged[j + 1]["tsMs"]
+            pos_m = bisect_right(mech_timestamps, t_a)
+            if pos_m < len(mech_timestamps) and mech_timestamps[pos_m] < t_b:
+                break
+            j += 1
+        seg = flagged[i : j + 1]
+        if len(seg) >= min_episode_min:
+            st_ms = seg[0]["tsMs"]
+            en_ms = seg[-1]["tsMs"] + 60_000
+            dur_min = max(len(seg), int(round((en_ms - st_ms) / 60_000)))
+            episodes.append(
+                {
+                    "label": "NON_MECH_HR_ELEV",
+                    "localDate": seg[0]["localDate"],
+                    "startTsMs": st_ms,
+                    "endTsMs": en_ms,
+                    "durationMin": dur_min,
+                    "elevatedMin": len(seg),
+                    "avgHr": round(sum(x["hr"] for x in seg) / len(seg), 1),
+                    "peakHr": int(round(max(x["hr"] for x in seg))),
+                    "avgExpectedHr": round(sum(x["expectedHr"] for x in seg) / len(seg), 1),
+                    "avgResidualBpm": round(sum(x["residualBpm"] for x in seg) / len(seg), 1),
+                    "peakResidualZ": round(max(x["residualZ"] for x in seg), 2),
+                    "avgIntensity": round(sum(x["rawIntensity"] for x in seg) / len(seg), 2),
+                }
+            )
+        i = j + 1
+
+    daily_summary = [
+        {
+            "date": d,
+            "validMin": len(vals),
+            "meanResidualBpm": round(sum(vals) / len(vals), 2),
+            "p95ResidualBpm": round(sorted(vals)[int(0.95 * (len(vals) - 1))], 1),
+        }
+        for d, vals in sorted(daily_res.items())
+    ]
+
+    return {
+        "totalMinutes": len(act_rows),
+        "validMinutes": len(valid_rows),
+        "baselineByIntensity": baseline,
+        "elevatedEpisodes": episodes,
+        "dailySummary": daily_summary,
+    }
+
+
 def compute_ewma_readiness(
     store: HealthRawStore,
     config: Config,
@@ -879,11 +1058,17 @@ def compute_ewma_readiness(
     acwr_ratio: float | None = None
     acwr_label = ""
     try:
-        fb_dash = build_football_dashboard_data(store, config)
+        fb_dash = build_football_dashboard_data(store, config, as_of_date=target_day)
         lt = fb_dash.get("loadTrend") if isinstance(fb_dash, dict) else None
-        if isinstance(lt, dict) and lt.get("ratio") is not None and float(lt.get("chronic") or 0.0) > 0:
-            acwr_ratio = round(float(lt["ratio"]), 2)
+        chronic_val = float(lt.get("chronic_28d") or lt.get("chronic") or 0.0) if isinstance(lt, dict) else 0.0
+        sessions_28d = int(lt.get("sessions_28d") or len(lt.get("history") or [])) if isinstance(lt, dict) else 0
+        active_days_28d = int(lt.get("active_days_28d") or 0) if isinstance(lt, dict) else 0
+        if isinstance(lt, dict):
             acwr_label = str(lt.get("label") or "")
+            # Require >=3 sessions across >=3 distinct training days (matching compute_28d_load_trend's guardrail)
+            # so Day-1 single workouts or multi-set kettlebell sessions never emit a 3.6x ACWR alert.
+            if lt.get("ratio") is not None and chronic_val >= 5.0 and sessions_28d >= 3 and active_days_28d >= 3:
+                acwr_ratio = round(float(lt["ratio"]), 2)
     except Exception:
         pass
 

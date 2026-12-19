@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import math
+import statistics
 import struct
 import zlib
 from datetime import datetime, timezone
@@ -690,8 +691,10 @@ def parse_workout_details_v9(
         - `count` contiguous 25-byte 1 Hz records:
           `byte0 & 0x0F` = steps in that second,
           `byte1`        = HR bpm (25..240),
-          `u16 @ +6`     = distance delta in decimeters (0.1 m),
-          `u16 @ +8`     = stride length in cm.
+          `u16 @ +6`     = distance delta in decimeters (0.1 m; bit 15 `0x8000` is a firmware flag!),
+          `u16 @ +8`     = stride length in cm,
+          `u8  @ +14`    = band DSP-filtered cadence (spm, 0..250),
+          `u16 @ +15`    = band IMU+GPS fused instantaneous pace (sec/km, 90..3600).
     """
     body = _verify_or_strip_crc(data)
     if body is None or len(body) < 42:
@@ -701,6 +704,8 @@ def parse_workout_details_v9(
     segments: list[dict[str, Any]] = []
     samples: list[dict[str, Any]] = []
     steps_by_sec: dict[int, int] = {}
+    cadence_by_sec: dict[int, int] = {}
+    has_hw_cadence = False
     total_steps = 0
     total_dist_dm = 0
 
@@ -734,12 +739,22 @@ def parse_workout_details_v9(
             r = rec_start + idx * 25
             b0 = body[r]
             hr_raw = body[r + 1]
-            dist_dm = struct.unpack_from("<H", body, r + 6)[0]
+            # Bit 15 (0x8000) of dist_dm is a firmware status flag; mask to 15-bit decimeters.
+            # Filter 0xFFFF sentinel or physically impossible >500 dm/s (50 m/s).
+            dist_raw = struct.unpack_from("<H", body, r + 6)[0]
+            dist_dm_cand = 0 if dist_raw == 0xFFFF else (dist_raw & 0x7FFF)
+            dist_dm = dist_dm_cand if dist_dm_cand <= 500 else 0
             stride_cm = struct.unpack_from("<H", body, r + 8)[0]
+            cad_raw = body[r + 14]
+            pace_raw = struct.unpack_from("<H", body, r + 15)[0]
             step_1s = int(b0 & 0x0F)
             ts_sec = int(seg_start_ts + idx)
             hr_val = int(hr_raw) if 25 <= hr_raw <= 240 else None
             stride_val = int(stride_cm) if 15 <= stride_cm <= 250 else None
+            cad_val = int(cad_raw) if cad_raw <= 250 else None
+            if cad_val is not None and cad_val >= 30:
+                has_hw_cadence = True
+            pace_val = int(pace_raw) if 90 <= pace_raw <= 3600 else None
             samples.append(
                 {
                     "tsSec": ts_sec,
@@ -748,9 +763,13 @@ def parse_workout_details_v9(
                     "hr": hr_val,
                     "distDm": int(dist_dm),
                     "strideCm": stride_val,
+                    "cadenceSpm": cad_val,
+                    "paceSecKm": pace_val,
                 }
             )
             steps_by_sec[ts_sec] = step_1s
+            if cad_val is not None:
+                cadence_by_sec[ts_sec] = cad_val
             seg_parsed_steps += step_1s
             seg_parsed_dm += int(dist_dm)
 
@@ -771,28 +790,36 @@ def parse_workout_details_v9(
 
     if not segments:
         return None
+    if not has_hw_cadence:
+        cadence_by_sec = {}
+        for s in samples:
+            s["cadenceSpm"] = None
     return {
         "startTsSec": int(getattr(file_id, "ts_sec", 0) or segments[0]["startTsSec"]),
         "segments": segments,
         "samples": samples,
         "stepsBySec": steps_by_sec,
+        "cadenceBySec": cadence_by_sec,
         "totalSteps": int(total_steps),
         "totalDistanceM": round(total_dist_dm / 10.0, 1),
         "pauseCount": max(0, len(segments) - 1),
     }
 
 
-def load_companion_workout_steps(raw_dir: Path | None, file_id: Any) -> dict[int, int] | None:
-    """Locate & decode a companion `*_01_<sub:02X>_00_v*.bin` 1 Hz details file for GPS denoising."""
+def load_companion_workout_telemetry(
+    raw_dir: Path | None,
+    file_id: Any,
+) -> tuple[dict[int, int] | None, dict[int, int] | None]:
+    """Locate & decode a companion `*_01_<sub:02X>_00_v*.bin` 1 Hz details file -> (steps_by_sec, cadence_by_sec)."""
     if raw_dir is None:
-        return None
+        return None, None
     base = Path(raw_dir)
     if not base.is_dir():
-        return None
+        return None, None
     ts_sec = int(getattr(file_id, "ts_sec", 0) or 0)
     sub = int(getattr(file_id, "subtype", 0) or 0)
     if ts_sec <= 0:
-        return None
+        return None, None
     stamp = datetime.fromtimestamp(ts_sec, tz=timezone.utc).strftime("%Y%m%dT%H%M%S")
     candidates: list[Path] = []
     for sub_hex in {f"{sub:02X}", f"{sub:02x}"}:
@@ -804,10 +831,17 @@ def load_companion_workout_steps(raw_dir: Path | None, file_id: Any) -> dict[int
                 continue
             parsed = parse_workout_details_v9(file_id, raw)
             if parsed and parsed.get("stepsBySec"):
-                return dict(parsed["stepsBySec"])
+                cad = dict(parsed.get("cadenceBySec") or {})
+                return dict(parsed["stepsBySec"]), (cad or None)
         except Exception:
             continue
-    return None
+    return None, None
+
+
+def load_companion_workout_steps(raw_dir: Path | None, file_id: Any) -> dict[int, int] | None:
+    """Locate & decode a companion `*_01_<sub:02X>_00_v*.bin` 1 Hz details file for GPS denoising."""
+    steps, _cad = load_companion_workout_telemetry(raw_dir, file_id)
+    return steps
 
 
 def workout_details_to_sample_rows(
@@ -829,6 +863,8 @@ def workout_details_to_sample_rows(
             heart_rate=int(s["hr"]) if s.get("hr") is not None else None,
             dist_dm=int(s["distDm"]) if s.get("distDm") is not None else None,
             stride_cm=int(s["strideCm"]) if s.get("strideCm") is not None else None,
+            cadence_spm=int(s["cadenceSpm"]) if s.get("cadenceSpm") is not None else None,
+            pace_sec_km=int(s["paceSecKm"]) if s.get("paceSecKm") is not None else None,
             source=source,
         )
         for s in (details.get("samples") or [])
@@ -861,14 +897,582 @@ def gps_points_to_sample_rows(
     ]
 
 
+def _mean_heading_jitter_deg(pts: list[dict[str, Any]]) -> float:
+    """Mean absolute step-to-step heading change (degrees) on contiguous moving segments (>=0.6m steps)."""
+    bearings: list[tuple[int, float]] = []
+    for idx in range(1, len(pts)):
+        a, b = pts[idx - 1], pts[idx]
+        if a.get("stationaryClamped") or b.get("stationaryClamped") or b.get("reanchored"):
+            continue
+        dt = int(b["tsSec"]) - int(a["tsSec"])
+        if not (1 <= dt <= 5):
+            continue
+        lat_m = math.radians(0.5 * (float(a["lat"]) + float(b["lat"])))
+        dy = (float(b["lat"]) - float(a["lat"])) * 111132.0
+        dx = (float(b["lon"]) - float(a["lon"])) * 111320.0 * math.cos(lat_m)
+        if math.hypot(dx, dy) >= 0.6:
+            bearings.append((idx, math.degrees(math.atan2(dy, dx))))
+    diffs: list[float] = []
+    for (i1, b1), (i2, b2) in zip(bearings, bearings[1:]):
+        if i2 == i1 + 1:
+            d = abs(((b2 - b1 + 180.0) % 360.0) - 180.0)
+            diffs.append(d)
+    return round(sum(diffs) / len(diffs), 2) if diffs else 0.0
+
+
+def _kalman_rts_1d(
+    ts_list: list[int],
+    obs: list[float],
+    r_vars: list[float],
+    q_accel: float,
+) -> tuple[list[float], list[float]]:
+    """1D constant-velocity Kalman filter + Rauch-Tung-Striebel (RTS) backward smoother."""
+    n = len(obs)
+    if n < 2 or not all(math.isfinite(x) for x in obs):
+        return list(obs), [0.0] * n
+    q_safe = max(0.0, float(q_accel)) if math.isfinite(q_accel) else 0.6
+
+    # State: [pos, vel] — initialize v0=0 with wide velocity uncertainty so obs[1] isn't double-counted
+    x_filt: list[tuple[float, float]] = []
+    p_filt: list[tuple[float, float, float]] = []  # symmetric 2x2: (p00, p01, p11)
+    x_pred_list: list[tuple[float, float]] = []
+    p_pred_list: list[tuple[float, float, float]] = []
+
+    r0 = max(1e-3, float(r_vars[0])) if math.isfinite(r_vars[0]) else 9.0
+    x0 = obs[0]
+    v0 = 0.0
+    p00, p01, p11 = r0, 0.0, 16.0
+
+    x_filt.append((x0, v0))
+    p_filt.append((p00, p01, p11))
+    x_pred_list.append((x0, v0))
+    p_pred_list.append((p00, p01, p11))
+
+    for k in range(1, n):
+        dt = max(1.0, float(ts_list[k] - ts_list[k - 1]))
+        px, pv = x_filt[-1]
+        a00, a01, a11 = p_filt[-1]
+
+        # Predict: F = [[1, dt], [0, 1]]
+        xp = px + pv * dt
+        vp = pv
+        q00 = q_safe * (dt ** 4) / 4.0
+        q01 = q_safe * (dt ** 3) / 2.0
+        q11 = q_safe * (dt ** 2)
+        pp00 = a00 + 2.0 * dt * a01 + (dt ** 2) * a11 + q00
+        pp01 = a01 + dt * a11 + q01
+        pp11 = a11 + q11
+
+        x_pred_list.append((xp, vp))
+        p_pred_list.append((pp00, pp01, pp11))
+
+        # Update: H = [1, 0]
+        rk = max(1e-3, float(r_vars[k])) if math.isfinite(r_vars[k]) else 9.0
+        s_val = pp00 + rk
+        if s_val <= 1e-12:
+            x_filt.append((xp, vp))
+            p_filt.append((max(1e-6, pp00), pp01, max(1e-6, pp11)))
+            continue
+        k0 = pp00 / s_val
+        k1 = pp01 / s_val
+        innov = obs[k] - xp
+        xf = xp + k0 * innov
+        vf = vp + k1 * innov
+        pf00 = max(1e-6, (1.0 - k0) * pp00)
+        pf01 = (1.0 - k0) * pp01
+        pf11 = max(1e-6, pp11 - k1 * pp01)
+
+        x_filt.append((xf, vf))
+        p_filt.append((pf00, pf01, pf11))
+
+    # RTS backward smoother
+    xs = [x_filt[-1][0]] * n
+    vs = [x_filt[-1][1]] * n
+    for k in range(n - 2, -1, -1):
+        dt = max(1.0, float(ts_list[k + 1] - ts_list[k]))
+        pf00, pf01, pf11 = p_filt[k]
+        pp00, pp01, pp11 = p_pred_list[k + 1]
+        det = pp00 * pp11 - pp01 * pp01
+        if det <= 1e-12:
+            xs[k], vs[k] = x_filt[k]
+            continue
+        inv00 = pp11 / det
+        inv01 = -pp01 / det
+        inv11 = pp00 / det
+        # M = P_filt[k] * F^T = [[pf00 + dt*pf01, pf01], [pf01 + dt*pf11, pf11]]
+        m00 = pf00 + dt * pf01
+        m01 = pf01
+        m10 = pf01 + dt * pf11
+        m11 = pf11
+        # Gain C = M * P_pred_inv
+        c00 = m00 * inv00 + m01 * inv01
+        c01 = m00 * inv01 + m01 * inv11
+        c10 = m10 * inv00 + m11 * inv01
+        c11 = m10 * inv01 + m11 * inv11
+        dx = xs[k + 1] - x_pred_list[k + 1][0]
+        dv = vs[k + 1] - x_pred_list[k + 1][1]
+        xs[k] = x_filt[k][0] + c00 * dx + c01 * dv
+        vs[k] = x_filt[k][1] + c10 * dx + c11 * dv
+
+    return xs, vs
+
+
+def smooth_gps_kalman_rts(
+    points: list[dict[str, Any]],
+    *,
+    q_move: float = 0.6,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """2D decoupled East/North constant-velocity Kalman-RTS smoother respecting ZUPT/re-anchor bounds."""
+    if len(points) < 3:
+        return [dict(p) for p in points], {
+            "rawHeadingJitterDeg": 0.0,
+            "smoothHeadingJitterDeg": 0.0,
+            "segmentsSmoothed": 0,
+            "distanceM": 0.0,
+        }
+
+    out = [dict(p) for p in points]
+    raw_jitter = _mean_heading_jitter_deg(out)
+    n = len(out)
+    seg_count = 0
+
+    def _is_valid_coord(pt: dict[str, Any]) -> bool:
+        try:
+            return math.isfinite(float(pt["lat"])) and math.isfinite(float(pt["lon"]))
+        except (KeyError, TypeError, ValueError):
+            return False
+
+    i = 0
+    while i < n:
+        if out[i].get("stationaryClamped") or not _is_valid_coord(out[i]):
+            i += 1
+            continue
+        j = i
+        while j + 1 < n:
+            if out[j + 1].get("stationaryClamped") or out[j + 1].get("reanchored") or not _is_valid_coord(out[j + 1]):
+                break
+            dt = int(out[j + 1]["tsSec"]) - int(out[j]["tsSec"])
+            if not (1 <= dt <= 10):
+                break
+            j += 1
+        if j - i + 1 >= 3:
+            seg = out[i : j + 1]
+            c_lat = sum(float(p["lat"]) for p in seg) / len(seg)
+            c_lon = sum(float(p["lon"]) for p in seg) / len(seg)
+            m_lat = 111132.0
+            m_lon = 111320.0 * math.cos(math.radians(c_lat))
+            ts_l = [int(p["tsSec"]) for p in seg]
+            ex = [(float(p["lon"]) - c_lon) * m_lon for p in seg]
+            ny = [(float(p["lat"]) - c_lat) * m_lat for p in seg]
+            r_vars = [
+                max(2.0, min(20.0, float(p.get("accM") or 6.0) * 0.5)) ** 2
+                for p in seg
+            ]
+            sx, vx = _kalman_rts_1d(ts_l, ex, r_vars, q_move)
+            sy, vy = _kalman_rts_1d(ts_l, ny, r_vars, q_move)
+            for k_off in range(len(seg)):
+                out[i + k_off]["lat"] = c_lat + sy[k_off] / m_lat
+                out[i + k_off]["lon"] = c_lon + sx[k_off] / m_lon
+                out[i + k_off]["speedMps"] = round(math.hypot(vx[k_off], vy[k_off]), 2)
+            seg_count += 1
+        i = j + 1
+
+    # Re-sync ZUPT stationary bouts onto their smoothed entry anchor so no stop jump is introduced
+    k = 0
+    while k < n:
+        if not out[k].get("stationaryClamped"):
+            k += 1
+            continue
+        k_end = k
+        while k_end + 1 < n and out[k_end + 1].get("stationaryClamped"):
+            k_end += 1
+        if k > 0 and not out[k - 1].get("stationaryClamped"):
+            a_lat = float(out[k - 1]["lat"])
+            a_lon = float(out[k - 1]["lon"])
+            for m in range(k, k_end + 1):
+                out[m]["lat"] = a_lat
+                out[m]["lon"] = a_lon
+                out[m]["speedMps"] = 0.0
+        k = k_end + 1
+
+    dist_m = 0.0
+    for idx in range(1, len(out)):
+        if out[idx].get("stationaryClamped") or out[idx].get("reanchored"):
+            continue
+        seg_d = _haversine_m(out[idx - 1]["lat"], out[idx - 1]["lon"], out[idx]["lat"], out[idx]["lon"])
+        if seg_d < 250.0:
+            dist_m += seg_d
+
+    return out, {
+        "rawHeadingJitterDeg": raw_jitter,
+        "smoothHeadingJitterDeg": _mean_heading_jitter_deg(out),
+        "segmentsSmoothed": seg_count,
+        "distanceM": round(dist_m, 1),
+    }
+
+
+def analyze_workout_telemetry(
+    samples: list[dict[str, Any]],
+    *,
+    exercise_type: str = "walking",
+    rhr_bpm: float = 58.0,
+    hr_max_bpm: float = 190.0,
+    sex: str = "male",
+) -> dict[str, Any]:
+    """Scientific 1 Hz workout analytics: Banister TRIMP, Edwards 5-Zone, multi-phase gait, gated HRR, efficiency & EPOC."""
+    empty_res: dict[str, Any] = {
+        "exerciseType": exercise_type,
+        "sampleCount": 0,
+        "durationSec": 0,
+        "banisterTrimp": 0.0,
+        "edwardsTrimp": 0.0,
+        "hrZonesSec": {"Z1": 0, "Z2": 0, "Z3": 0, "Z4": 0, "Z5": 0},
+        "phases": [],
+        "hrr60": None,
+        "hrr120": None,
+        "hrrPeakHr": None,
+        "hrrPeakTsSec": None,
+        "hrrGateReason": "no_samples",
+        "cardiacEfficiencyMPerBeat": None,
+        "peakEpocMlKg": 0.0,
+        "endEpocMlKg": 0.0,
+        "totalDistanceM": 0.0,
+    }
+    if not samples:
+        return empty_res
+
+    by_ts: dict[int, dict[str, Any]] = {}
+    for raw in samples:
+        ts = raw.get("ts_sec") if raw.get("ts_sec") is not None else raw.get("tsSec")
+        if ts is None:
+            continue
+        ts_i = int(ts)
+        hr = raw.get("heart_rate") if raw.get("heart_rate") is not None else raw.get("hr")
+        steps = raw.get("steps")
+        cad = raw.get("cadence_spm") if raw.get("cadence_spm") is not None else raw.get("cadenceSpm")
+        pace = raw.get("pace_sec_km") if raw.get("pace_sec_km") is not None else raw.get("paceSecKm")
+        dist_dm = raw.get("dist_dm") if raw.get("dist_dm") is not None else raw.get("distDm")
+        spd = raw.get("speed_mps") if raw.get("speed_mps") is not None else raw.get("speedMps")
+        is_stat = bool(raw.get("is_stationary") or raw.get("stationaryClamped"))
+        entry = {
+            "ts": ts_i,
+            "hr": int(hr) if hr is not None and 25 <= int(hr) <= 240 else None,
+            "steps": int(steps) if steps is not None and 0 <= int(steps) <= 15 else None,
+            "cad": int(cad) if cad is not None and 0 <= int(cad) <= 260 else None,
+            "pace": int(pace) if pace is not None and 90 <= int(pace) <= 3600 else None,
+            "dist_dm": int(dist_dm) if dist_dm is not None and 0 <= int(dist_dm) <= 500 else None,
+            "spd": float(spd) if spd is not None and math.isfinite(float(spd)) and 0.0 <= float(spd) <= 25.0 else None,
+            "stat": is_stat,
+        }
+        prev_e = by_ts.get(ts_i)
+        if prev_e is None:
+            by_ts[ts_i] = entry
+        else:
+            # Merge duplicate-timestamp rows preserving non-null fields
+            for key in ("hr", "steps", "cad", "pace", "dist_dm", "spd"):
+                if entry[key] is not None:
+                    prev_e[key] = entry[key]
+            prev_e["stat"] = bool(prev_e["stat"] or entry["stat"])
+
+    if not by_ts:
+        return empty_res
+    norm = [by_ts[t] for t in sorted(by_ts.keys())]
+    n = len(norm)
+
+    hr_max_safe = max(100.0, float(hr_max_bpm)) if math.isfinite(hr_max_bpm) else 190.0
+    rhr_safe = max(30.0, min(hr_max_safe - 30.0, float(rhr_bpm))) if math.isfinite(rhr_bpm) else 58.0
+    hr_span = max(30.0, hr_max_safe - rhr_safe)
+    k_factor = 1.67 if str(sex).lower().startswith("f") else 1.92
+    banister = 0.0
+    zones = {"Z1": 0, "Z2": 0, "Z3": 0, "Z4": 0, "Z5": 0}
+    epoc = 0.0
+    peak_epoc = 0.0
+
+    # Derive per-second dt & explicit pause breaks (>5s gaps NEVER integrate 5s of fake work or merge phases!)
+    dts: list[int] = [1] * n
+    seg_ids: list[int] = [0] * n
+    cur_seg = 0
+    for i in range(1, n):
+        raw_dt = norm[i]["ts"] - norm[i - 1]["ts"]
+        if raw_dt > 5:
+            cur_seg += 1
+            dts[i] = 1
+        else:
+            dts[i] = max(1, raw_dt)
+        seg_ids[i] = cur_seg
+
+    # Require at least one non-zero motion sample so all-zero non-ambulatory v9 streams
+    # (e.g. indoor cycling / strength where steps==0 and dist_dm==0 everywhere) don't bypass HRR gating.
+    has_cad_or_steps = any((r["cad"] or 0) >= 30 or (r["steps"] or 0) > 0 for r in norm)
+    has_speed_signal = any(
+        (r["spd"] or 0.0) > 0.2 or r["pace"] is not None or (r["dist_dm"] or 0) > 0
+        for r in norm
+    )
+
+    eff_cad: list[float] = []
+    eff_spd: list[float] = []
+    for i, r in enumerate(norm):
+        # Cadence: prefer hardware DSP cadence_spm; fallback to 8s step rate within same contiguous segment
+        if r["cad"] is not None:
+            cad_spm = float(r["cad"])
+        else:
+            lo = max(0, i - 3)
+            hi = min(n, lo + 8)
+            lo = max(0, hi - 8)
+            step_vals = [norm[k]["steps"] for k in range(lo, hi) if seg_ids[k] == seg_ids[i] and norm[k]["steps"] is not None]
+            cad_spm = (sum(step_vals) / max(1, len(step_vals))) * 60.0 if step_vals else 0.0
+        eff_cad.append(cad_spm)
+
+        # Speed: GPS speed when non-stationary -> band IMU+GPS pace -> v9 1s dist_dm
+        if r["stat"]:
+            v = 0.0
+        elif r["spd"] is not None and r["spd"] > 0.0:
+            v = r["spd"]
+        elif r["pace"] is not None:
+            v = 1000.0 / float(r["pace"])
+        elif r["dist_dm"] is not None and r["dist_dm"] <= 150:
+            v = float(r["dist_dm"]) / 10.0
+        else:
+            v = 0.0
+        eff_spd.append(v)
+
+        # 1 Hz Banister TRIMP, Edwards 5-Zone & Firstbeat-style EPOC accumulation
+        hr = r["hr"]
+        dt_s = dts[i]
+        # Decay EPOC during pause gaps before integrating next segment
+        if i > 0 and seg_ids[i] != seg_ids[i - 1]:
+            gap_s = max(0, norm[i]["ts"] - norm[i - 1]["ts"])
+            epoc *= math.exp(-gap_s / 360.0)
+        if hr is not None:
+            hrr = max(0.0, min(1.0, (float(hr) - rhr_safe) / hr_span))
+            banister += (dt_s / 60.0) * hrr * 0.64 * math.exp(k_factor * hrr)
+            pct_max = float(hr) / hr_max_safe
+            if pct_max < 0.60:
+                zones["Z1"] += dt_s
+            elif pct_max < 0.70:
+                zones["Z2"] += dt_s
+            elif pct_max < 0.80:
+                zones["Z3"] += dt_s
+            elif pct_max < 0.90:
+                zones["Z4"] += dt_s
+            else:
+                zones["Z5"] += dt_s
+            if hrr >= 0.45:
+                epoc = min(180.0, epoc + 0.018 * (hrr ** 2.6) * dt_s)
+            else:
+                epoc *= math.exp(-dt_s / 360.0)
+            if epoc > peak_epoc:
+                peak_epoc = epoc
+
+    edwards = (
+        zones["Z1"] * 1.0
+        + zones["Z2"] * 2.0
+        + zones["Z3"] * 3.0
+        + zones["Z4"] * 4.0
+        + zones["Z5"] * 5.0
+    ) / 60.0
+
+    # Smooth speed & cadence within contiguous non-gap segments for clean multi-phase gait segmentation
+    labels: list[str] = []
+    for i in range(n):
+        lo, hi = max(0, i - 3), min(n, i + 4)
+        idxs = [k for k in range(lo, hi) if seg_ids[k] == seg_ids[i]]
+        v_sm = sum(eff_spd[k] for k in idxs) / max(1, len(idxs))
+        c_sm = sum(eff_cad[k] for k in idxs) / max(1, len(idxs))
+        if norm[i]["stat"] or (c_sm < 30.0 and v_sm < 0.40):
+            labels.append("STOP")
+        elif c_sm >= 175.0 or v_sm >= 3.33:
+            labels.append("RUN")
+        elif c_sm >= 141.0 or v_sm >= 2.15:
+            labels.append("JOG")
+        elif v_sm >= 1.35 or c_sm >= 112.0:
+            labels.append("BRISK_WALK")
+        else:
+            labels.append("SLOW_WALK")
+
+    # Group contiguous labels strictly within the same non-pause segment
+    def _group_runs(seq: list[str]) -> list[tuple[str, int, int, int]]:
+        runs: list[tuple[str, int, int, int]] = []
+        s_i = 0
+        while s_i < len(seq):
+            e_i = s_i
+            while e_i + 1 < len(seq) and seq[e_i + 1] == seq[s_i] and seg_ids[e_i + 1] == seg_ids[s_i]:
+                e_i += 1
+            runs.append((seq[s_i], s_i, e_i, seg_ids[s_i]))
+            s_i = e_i + 1
+        return runs
+
+    # Greedily absorb shortest transient blips (< 12s) into the longer same-segment neighbor (no ping-pong!)
+    if n >= 30:
+        for _ in range(max(4, n // 4)):
+            runs = _group_runs(labels)
+            candidates: list[tuple[int, int]] = []
+            for r_idx, (_lbl, s_i, e_i, sid) in enumerate(runs):
+                dur = sum(dts[s_i : e_i + 1])
+                has_same_seg_nbr = (r_idx > 0 and runs[r_idx - 1][3] == sid) or (
+                    r_idx + 1 < len(runs) and runs[r_idx + 1][3] == sid
+                )
+                if dur < 12 and has_same_seg_nbr:
+                    candidates.append((dur, r_idx))
+            if not candidates:
+                break
+            candidates.sort()
+            _, r_idx = candidates[0]
+            _lbl, s_i, e_i, sid = runs[r_idx]
+            left = runs[r_idx - 1] if (r_idx > 0 and runs[r_idx - 1][3] == sid) else None
+            right = runs[r_idx + 1] if (r_idx + 1 < len(runs) and runs[r_idx + 1][3] == sid) else None
+            if left and right:
+                if left[0] == right[0]:
+                    repl = left[0]
+                else:
+                    left_dur = sum(dts[left[1] : left[2] + 1])
+                    right_dur = sum(dts[right[1] : right[2] + 1])
+                    repl = left[0] if left_dur >= right_dur else right[0]
+            elif left:
+                repl = left[0]
+            else:
+                repl = right[0]  # type: ignore[index]
+            for k in range(s_i, e_i + 1):
+                labels[k] = repl
+
+    phases: list[dict[str, Any]] = []
+    moving_hr_dist_m = 0.0
+    moving_beats = 0.0
+    total_dist_m = 0.0
+    for lbl, s_i, e_i, _sid in _group_runs(labels):
+        seg_dist = 0.0
+        seg_hr_dist = 0.0
+        seg_beats = 0.0
+        seg_hrs: list[int] = []
+        seg_cads: list[float] = []
+        seg_spds: list[float] = []
+        for k in range(s_i, e_i + 1):
+            d_k = eff_spd[k] * dts[k]
+            seg_dist += d_k
+            total_dist_m += d_k
+            seg_spds.append(eff_spd[k])
+            if eff_cad[k] >= 30.0:
+                seg_cads.append(eff_cad[k])
+            if norm[k]["hr"] is not None:
+                seg_hrs.append(norm[k]["hr"])
+                seg_hr_dist += d_k
+                seg_beats += (float(norm[k]["hr"]) / 60.0) * dts[k]
+        if lbl != "STOP":
+            moving_hr_dist_m += seg_hr_dist
+            moving_beats += seg_beats
+        dur_s = max(1, sum(dts[s_i : e_i + 1]))
+        phases.append(
+            {
+                "label": lbl,
+                "startTsSec": norm[s_i]["ts"],
+                "endTsSec": norm[e_i]["ts"],
+                "durationSec": dur_s,
+                "distanceM": round(seg_dist, 1),
+                "avgSpeedKmh": round((seg_dist / dur_s) * 3.6, 2),
+                "maxSpeedKmh": round(max(seg_spds, default=0.0) * 3.6, 2),
+                "avgCadenceSpm": round(sum(seg_cads) / len(seg_cads), 1) if seg_cads else 0.0,
+                "avgHr": round(sum(seg_hrs) / len(seg_hrs), 1) if seg_hrs else None,
+                "maxHr": max(seg_hrs) if seg_hrs else None,
+                "efficiencyMPerBeat": round(seg_hr_dist / seg_beats, 3) if (lbl != "STOP" and seg_beats > 10.0) else None,
+            }
+        )
+
+    # Gated HRR-60s and HRR-120s:
+    # - 5s smoothed HR peak prevents 1s optical spikes
+    # - Picks the LAST timestamp within 1.5 bpm of peak so plateau runs measure recovery from deceleration start
+    # - Requires real motion signal (cadence/steps OR speed) proving low-exertion post-peak recovery
+    hr_pts = [(norm[i]["ts"], float(norm[i]["hr"]), eff_cad[i], eff_spd[i]) for i in range(n) if norm[i]["hr"] is not None]
+    hrr60: float | None = None
+    hrr120: float | None = None
+    peak_hr: int | None = None
+    peak_ts: int | None = None
+    gate_reason = "ok"
+    min_peak_hr = rhr_safe + 0.55 * hr_span
+    if not hr_pts:
+        gate_reason = "no_hr_samples"
+    elif not (has_cad_or_steps or has_speed_signal):
+        gate_reason = "no_motion_signal_for_hrr_gate"
+    else:
+        m_hr = len(hr_pts)
+        sm_hrs: list[float] = []
+        for idx_h in range(m_hr):
+            t_cur = hr_pts[idx_h][0]
+            win_vals = [hr_pts[j][1] for j in range(max(0, idx_h - 2), min(m_hr, idx_h + 3)) if abs(hr_pts[j][0] - t_cur) <= 5]
+            # 5-point median eliminates 1-2s optical HR spikes while preserving true plateaus
+            sm_hrs.append(float(statistics.median(win_vals)) if win_vals else hr_pts[idx_h][1])
+        max_sm_hr = max(sm_hrs)
+        if max_sm_hr < min_peak_hr:
+            peak_idx = sm_hrs.index(max_sm_hr)
+            peak_ts = hr_pts[peak_idx][0]
+            peak_hr = int(round(max_sm_hr))
+            gate_reason = "peak_hr_below_moderate_threshold"
+        else:
+            # Group contiguous near-peak bouts (>= max_sm_hr - 1.5, gap <= 15s) and take ONLY each bout's
+            # trailing edge so recovery is measured from true deceleration start (never backing into a plateau!).
+            near_peak_idxs = [idx_h for idx_h, v in enumerate(sm_hrs) if v >= max_sm_hr - 1.5]
+            bout_ends: list[int] = []
+            for idx_h in near_peak_idxs:
+                if not bout_ends or (hr_pts[idx_h][0] - hr_pts[bout_ends[-1]][0]) > 15:
+                    bout_ends.append(idx_h)
+                else:
+                    bout_ends[-1] = idx_h
+            end_hr_ts = hr_pts[-1][0]
+            ends_with_room = [b_end for b_end in bout_ends if end_hr_ts - hr_pts[b_end][0] >= 55]
+            peak_idx = ends_with_room[-1] if ends_with_room else bout_ends[-1]
+            peak_ts = hr_pts[peak_idx][0]
+            peak_hr = int(round(sm_hrs[peak_idx]))
+
+            rec60 = [p for p in hr_pts if peak_ts + 15 <= p[0] <= peak_ts + 65]
+            at60 = [p[1] for p in hr_pts if peak_ts + 55 <= p[0] <= peak_ts + 65]
+            distinct_rec60 = len({p[0] for p in rec60})
+            if not at60 or distinct_rec60 < 20:
+                gate_reason = "insufficient_post_peak_duration"
+            else:
+                cad_ok = (not has_cad_or_steps) or ((sum(p[2] for p in rec60) / len(rec60)) < 130.0)
+                spd_ok = (not has_speed_signal) or ((sum(p[3] for p in rec60) / len(rec60)) < 1.8)
+                if not (cad_ok and spd_ok):
+                    gate_reason = "no_post_peak_recovery_window"
+                else:
+                    hrr60 = round(float(peak_hr) - (sum(at60) / len(at60)), 1)
+                    rec120 = [p for p in hr_pts if peak_ts + 65 <= p[0] <= peak_ts + 125]
+                    at120 = [p[1] for p in hr_pts if peak_ts + 115 <= p[0] <= peak_ts + 125]
+                    if at120 and len({p[0] for p in rec120}) >= 20:
+                        cad120_ok = (not has_cad_or_steps) or ((sum(p[2] for p in rec120) / len(rec120)) < 130.0)
+                        spd120_ok = (not has_speed_signal) or ((sum(p[3] for p in rec120) / len(rec120)) < 1.8)
+                        if cad120_ok and spd120_ok:
+                            hrr120 = round(float(peak_hr) - (sum(at120) / len(at120)), 1)
+
+    efficiency = round(moving_hr_dist_m / moving_beats, 3) if moving_beats > 20.0 else None
+    return {
+        "exerciseType": exercise_type,
+        "sampleCount": n,
+        "durationSec": max(1, sum(dts)),
+        "banisterTrimp": round(banister, 2),
+        "edwardsTrimp": round(edwards, 2),
+        "hrZonesSec": zones,
+        "phases": phases,
+        "hrr60": hrr60,
+        "hrr120": hrr120,
+        "hrrPeakHr": peak_hr,
+        "hrrPeakTsSec": peak_ts,
+        "hrrGateReason": gate_reason,
+        "cardiacEfficiencyMPerBeat": efficiency,
+        "peakEpocMlKg": round(peak_epoc, 1),
+        "endEpocMlKg": round(epoc, 1),
+        "totalDistanceM": round(total_dist_m, 1),
+    }
+
+
 def denoise_gps_track(
     points: list[dict[str, Any]],
     *,
     steps_by_sec: dict[int, int] | None = None,
+    cadence_spm_by_sec: dict[int, int] | None = None,
     exercise_type: str = "walking",
     max_accuracy_m: float = 25.0,
     stationary_min_sec: int = 5,
     enable_zupt: bool = True,
+    use_kalman_rts: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Two-layer GPS denoising pipeline (independently ablatable via `enable_zupt`):
 
@@ -931,19 +1535,23 @@ def denoise_gps_track(
     work = good_acc if len(good_acc) >= 2 else dedup
 
     # Layer 2: Zero-Cadence Stationary Anchor Clamping (ZUPT) + First-Valid-Fix Re-Anchor on Resume
-    use_zupt = bool(enable_zupt and steps_by_sec)
+    has_hw_cad = bool(cadence_spm_by_sec and any(v is not None and int(v) >= 30 for v in cadence_spm_by_sec.values()))
+    use_zupt = bool(enable_zupt and (steps_by_sec or has_hw_cad))
     stationary_flags = [False] * len(work)
     reanchor_flags = [False] * len(work)
     stationary_clamped = 0
     reanchored_count = 0
-    if use_zupt and steps_by_sec:
-        min_step_ts = min(steps_by_sec.keys())
-        max_step_ts = max(steps_by_sec.keys())
+    if use_zupt and (steps_by_sec or has_hw_cad):
+        step_keys = list(steps_by_sec.keys()) if steps_by_sec else list((cadence_spm_by_sec or {}).keys())
+        min_step_ts = min(step_keys)
+        max_step_ts = max(step_keys)
         zero_mask = []
         for p in work:
             t = int(p["tsSec"])
             if min_step_ts <= t <= max_step_ts:
-                zero_mask.append(int(steps_by_sec.get(t, 0)) == 0)
+                st_zero = (not steps_by_sec) or (int(steps_by_sec.get(t, 0)) == 0)
+                cad_active = has_hw_cad and int((cadence_spm_by_sec or {}).get(t) or 0) >= 30
+                zero_mask.append(st_zero and not cad_active)
             else:
                 zero_mask.append(False)
 
@@ -954,10 +1562,14 @@ def denoise_gps_track(
                 continue
             j = i
             while j + 1 < len(work) and zero_mask[j + 1]:
-                # Verify no non-zero steps occurred in `steps_by_sec` during a GPS gap between j and j+1
+                # Verify no non-zero steps/cadence occurred during a GPS gap between j and j+1
                 t_cur = int(work[j]["tsSec"])
                 t_nxt = int(work[j + 1]["tsSec"])
-                if t_nxt > t_cur + 1 and any(int(steps_by_sec.get(t, 0)) > 0 for t in range(t_cur + 1, t_nxt)):
+                if t_nxt > t_cur + 1 and any(
+                    (steps_by_sec and int(steps_by_sec.get(t, 0)) > 0)
+                    or (has_hw_cad and int((cadence_spm_by_sec or {}).get(t) or 0) >= 30)
+                    for t in range(t_cur + 1, t_nxt)
+                ):
                     break
                 j += 1
             span_sec = int(work[j]["tsSec"]) - int(work[i]["tsSec"]) + 1
@@ -1014,7 +1626,22 @@ def denoise_gps_track(
         return lo, hi
 
     def _local_max_mps(ts_sec: int) -> float:
-        if not use_cadence_cap or not steps_by_sec or not (min_step_ts <= ts_sec <= max_step_ts):
+        if not use_cadence_cap:
+            return max_mps
+        # Prefer band DSP-filtered hardware cadence (`cadence_spm`, zero burst aliasing)
+        if has_hw_cad and cadence_spm_by_sec and ts_sec in cadence_spm_by_sec:
+            cad_hw = cadence_spm_by_sec.get(ts_sec)
+            if cad_hw is not None:
+                cad_i = int(cad_hw)
+                if cad_i >= 30:
+                    cadence_sps = float(cad_i) / 60.0
+                    if cadence_sps >= _WALKING_JOG_CADENCE_SPS:
+                        return min(_WALKING_JOG_MAX_MPS, max(max_mps, cadence_sps * 1.75 + 0.55))
+                    return min(max_mps, max(0.4, cadence_sps * 0.90 + 0.35))
+                if not steps_by_sec or int(steps_by_sec.get(ts_sec, 0)) == 0:
+                    # Hardware DSP explicitly reports stopped & zero step -> enforce stationary low-speed floor
+                    return 0.4
+        if not steps_by_sec or not (min_step_ts <= ts_sec <= max_step_ts):
             return max_mps
         # Single boundary-shifted EVEN 8-second window inside the contiguous moving run [run_lo, run_hi]:
         # - Eliminates period-2 burst odd-window aliasing (4,0,4,0 @ 120 spm stays exact 2.0 sps even at start/end).
@@ -1075,22 +1702,25 @@ def denoise_gps_track(
                 cur["lat"] = prev["lat"] + (cur["lat"] - prev["lat"]) * scale
                 cur["lon"] = prev["lon"] + (cur["lon"] - prev["lon"]) * scale
 
-    # Gentle [0.25, 0.50, 0.25] kernel on continuous moving interior points (never across stationary/reanchor bounds)
-    smoothed = [dict(p) for p in work]
-    for idx in range(1, len(work) - 1):
-        if (
-            stationary_flags[idx]
-            or stationary_flags[idx - 1]
-            or stationary_flags[idx + 1]
-            or reanchor_flags[idx]
-            or reanchor_flags[idx + 1]
-        ):
-            continue
-        dt_l = int(work[idx]["tsSec"]) - int(work[idx - 1]["tsSec"])
-        dt_r = int(work[idx + 1]["tsSec"]) - int(work[idx]["tsSec"])
-        if 1 <= dt_l <= 3 and 1 <= dt_r <= 3:
-            smoothed[idx]["lat"] = 0.25 * work[idx - 1]["lat"] + 0.5 * work[idx]["lat"] + 0.25 * work[idx + 1]["lat"]
-            smoothed[idx]["lon"] = 0.25 * work[idx - 1]["lon"] + 0.5 * work[idx]["lon"] + 0.25 * work[idx + 1]["lon"]
+    # Smooth continuous moving interior points (never across stationary/reanchor bounds)
+    if use_kalman_rts:
+        smoothed, _krts_stats = smooth_gps_kalman_rts(work)
+    else:
+        smoothed = [dict(p) for p in work]
+        for idx in range(1, len(work) - 1):
+            if (
+                stationary_flags[idx]
+                or stationary_flags[idx - 1]
+                or stationary_flags[idx + 1]
+                or reanchor_flags[idx]
+                or reanchor_flags[idx + 1]
+            ):
+                continue
+            dt_l = int(work[idx]["tsSec"]) - int(work[idx - 1]["tsSec"])
+            dt_r = int(work[idx + 1]["tsSec"]) - int(work[idx]["tsSec"])
+            if 1 <= dt_l <= 3 and 1 <= dt_r <= 3:
+                smoothed[idx]["lat"] = 0.25 * work[idx - 1]["lat"] + 0.5 * work[idx]["lat"] + 0.25 * work[idx + 1]["lat"]
+                smoothed[idx]["lon"] = 0.25 * work[idx - 1]["lon"] + 0.5 * work[idx]["lon"] + 0.25 * work[idx + 1]["lon"]
 
     # Recompute clean distance (zero bridge jump across re-anchor!) & 3-second sustained rolling max speed
     clean_dist = 0.0
@@ -1163,9 +1793,11 @@ def parse_workout_gps_with_samples(
     gpx_dir: Path | None = None,
     source: str = "band_sport",
     steps_by_sec: dict[int, int] | None = None,
+    cadence_spm_by_sec: dict[int, int] | None = None,
     raw_dir: Path | None = None,
     denoise: bool = True,
     enable_zupt: bool = True,
+    use_kalman_rts: bool = False,
 ) -> tuple[SportWorkoutRow | None, list[dict[str, Any]], list[SportWorkoutSampleRow], dict[str, Any]]:
     """Decode `TYPE_SPORTS` `DETAIL_GPS_TRACK (dt=2)` into denoised trackpoints, GPX & DB sample rows."""
     body = _verify_or_strip_crc(data)
@@ -1185,7 +1817,7 @@ def parse_workout_gps_with_samples(
         acc_m: float | None = None
         if file_id.version >= 2:
             acc_val, spd_raw = struct.unpack_from("<fH", body, pos + 12)
-            if math.isfinite(acc_val) and 0.0 < acc_val < 500.0:
+            if math.isfinite(acc_val) and acc_val > 0.0:
                 acc_m = round(float(acc_val), 2)
             spd_mps = ((spd_raw & 0xFFF0) >> 4) / 10.0
             if spd_mps > max_spd_mps and spd_mps < 45.0:
@@ -1222,12 +1854,21 @@ def parse_workout_gps_with_samples(
     ex_type, title_cn = resolve_sport_meta(file_id.subtype, None)
     stats: dict[str, Any] = {}
     if denoise:
-        eff_steps = steps_by_sec if steps_by_sec is not None else load_companion_workout_steps(raw_dir, file_id)
+        eff_steps = steps_by_sec
+        eff_cad = cadence_spm_by_sec
+        if eff_steps is None or eff_cad is None:
+            comp_steps, comp_cad = load_companion_workout_telemetry(raw_dir, file_id)
+            if eff_steps is None:
+                eff_steps = comp_steps
+            if eff_cad is None:
+                eff_cad = comp_cad
         points, stats = denoise_gps_track(
             points,
             steps_by_sec=eff_steps,
+            cadence_spm_by_sec=eff_cad,
             exercise_type=ex_type,
             enable_zupt=enable_zupt,
+            use_kalman_rts=use_kalman_rts,
         )
         dist_m = float(stats["cleanDistanceM"])
         clean_max_kmh = float(stats["cleanMaxSpeedKmh"])
@@ -1281,9 +1922,11 @@ def parse_workout_gps(
     gpx_dir: Path | None = None,
     source: str = "band_sport",
     steps_by_sec: dict[int, int] | None = None,
+    cadence_spm_by_sec: dict[int, int] | None = None,
     raw_dir: Path | None = None,
     denoise: bool = True,
     enable_zupt: bool = True,
+    use_kalman_rts: bool = False,
 ) -> tuple[SportWorkoutRow | None, list[dict[str, Any]]]:
     """Decode `TYPE_SPORTS` `DETAIL_GPS_TRACK (dt=2)` v1(12B) / v2(18B) / v3(26B) into denoised trackpoints + GPX."""
     row, points, _samples, _stats = parse_workout_gps_with_samples(
@@ -1293,8 +1936,10 @@ def parse_workout_gps(
         gpx_dir=gpx_dir,
         source=source,
         steps_by_sec=steps_by_sec,
+        cadence_spm_by_sec=cadence_spm_by_sec,
         raw_dir=raw_dir,
         denoise=denoise,
         enable_zupt=enable_zupt,
+        use_kalman_rts=use_kalman_rts,
     )
     return row, points

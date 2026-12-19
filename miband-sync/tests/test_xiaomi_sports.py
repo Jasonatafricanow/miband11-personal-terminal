@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import math
 import struct
 import zlib
 from dataclasses import replace
@@ -434,6 +435,206 @@ def test_denoise_gps_blocks_period2_walking_burst_aliasing_and_preserves_16kmh_j
     assert stats_abrupt["spikesRemoved"] == 0
     assert stats_abrupt["stationaryClamped"] == 20
     assert 10.5 <= stats_abrupt["cleanMaxSpeedKmh"] <= 11.6
+
+
+def test_v9_dist_bit15_mask_hardware_cadence_pace_and_workout_telemetry(tmp_path: Path) -> None:
+    from miband_sync.xiaomi_sports import (
+        analyze_workout_telemetry,
+        parse_workout_details_v9,
+        smooth_gps_kalman_rts,
+        workout_details_to_sample_rows,
+    )
+
+    st_sec = int(datetime.fromisoformat("2026-12-19T09:38:11+08:00").timestamp())
+    flags = (1 << 7) | (0x16 << 2) | 0
+    fid = struct.pack("<IbBB", st_sec, 32, 9, flags)
+    hdr = fid + b"\x00" + bytes.fromhex("ffbff8bffbbbbf00") + b"\x00\x00\x00"
+
+    def _rec(step_1s: int, hr: int, dist_dm_raw: int, stride_cm: int, cad_spm: int, pace_sk: int) -> bytes:
+        b = bytearray(25)
+        b[0] = step_1s & 0x0F
+        b[1] = hr & 0xFF
+        struct.pack_into("<H", b, 6, dist_dm_raw & 0xFFFF)
+        struct.pack_into("<H", b, 8, stride_cm & 0xFFFF)
+        b[14] = cad_spm & 0xFF
+        struct.pack_into("<H", b, 15, pace_sk & 0xFFFF)
+        return bytes(b)
+
+    # 40s brisk walk (cad 124, pace 660 s/km = 5.45 km/h, HR 118) + 1 flagged bit-15 dist_dm (0x800D -> 13 dm)
+    # 50s jog (cad 172, pace 390 s/km = 9.23 km/h, HR ramps 135 -> 162, occasional 0 quantized step)
+    # 80s standing recovery (cad 0, pace 0, HR recovers 160 -> 118 -> 102)
+    recs = bytearray()
+    for i in range(40):
+        dm_raw = 0x800D if i == 10 else 15
+        recs += _rec(2, 118, dm_raw, 74, 124, 660)
+    for i in range(50):
+        hr_j = 135 + int(27 * i / 49)
+        st_j = 0 if (i % 7 == 0) else 3  # simulates firmware burst quantization zero second
+        recs += _rec(st_j, hr_j, 26, 92, 172, 390)
+    for i in range(80):
+        # 60s drop from 162 to 118 -> HRR-60s ~ 44 bpm
+        hr_r = max(100, int(round(162 - i * 0.73)))
+        recs += _rec(0, hr_r, 0, 0, 0, 0)
+
+    total_n = 170
+    seg_hdr = struct.pack("<IIBIIIH", total_n, st_sec, 0x7F, 190, total_n, 210, 600)
+    bin_det = _with_crc(hdr + seg_hdr + bytes(recs))
+    fid_obj = ActivityFileId.from_bytes(fid)
+    det = parse_workout_details_v9(fid_obj, bin_det)
+    assert det is not None
+    # Bit-15 flag 0x800D MUST be masked to 13 dm (total = 39*15 + 13 + 50*26 = 1898 dm = 189.8m, NOT 3466.6m!)
+    assert abs(det["totalDistanceM"] - 189.8) < 0.2
+    assert det["cadenceBySec"][st_sec] == 124
+    assert det["cadenceBySec"][st_sec + 40] == 172
+    assert det["cadenceBySec"][st_sec + 100] == 0
+    assert det["samples"][40]["paceSecKm"] == 390
+
+    # Store persistence + DB cadence lookup
+    store = HealthRawStore(tmp_path / "health_raw.db")
+    sample_rows = workout_details_to_sample_rows(det, device_id="miband11-test")
+    assert store.upsert_sport_workout_samples(sample_rows) == total_n
+    db_cad = store.get_workout_cadence_by_sec("miband11-test", st_sec * 1000)
+    assert db_cad[st_sec + 40] == 172
+
+    # 1 Hz workout telemetry analytics (from SQLite rows!)
+    db_samples = store.list_sport_workout_samples("miband11-test", st_sec * 1000)
+    tel = analyze_workout_telemetry(db_samples, exercise_type="walking", rhr_bpm=58.0, hr_max_bpm=190.0)
+    assert tel["banisterTrimp"] > 1.5
+    assert tel["edwardsTrimp"] > 2.0
+    assert tel["peakEpocMlKg"] > 0.5
+    assert tel["cardiacEfficiencyMPerBeat"] is not None and 0.4 <= tel["cardiacEfficiencyMPerBeat"] <= 1.8
+    phase_labels = [p["label"] for p in tel["phases"]]
+    assert "BRISK_WALK" in phase_labels
+    assert "JOG" in phase_labels
+    assert "STOP" in phase_labels
+    assert tel["hrrGateReason"] == "ok"
+    assert tel["hrr60"] is not None and 35.0 <= tel["hrr60"] <= 52.0
+
+    # HRR gate MUST refuse when user keeps jogging after peak HR (no recovery window)
+    no_rec = [
+        {"ts_sec": st_sec + i, "heart_rate": 165 - (i // 10), "cadence_spm": 168, "pace_sec_km": 400}
+        for i in range(90)
+    ]
+    tel_norec = analyze_workout_telemetry(no_rec, rhr_bpm=58.0, hr_max_bpm=190.0)
+    assert tel_norec["hrr60"] is None
+    assert tel_norec["hrrGateReason"] == "no_post_peak_recovery_window"
+
+    # Kalman-RTS smoothing + hardware cadence denoising reduces zigzag heading jitter on jogging track
+    pts_noisy = []
+    lat0, lon0 = 30.39700, 120.26300
+    for i in range(40):
+        zig = 0.000018 if (i % 2 == 0) else -0.000018  # ±2m lateral multipath zigzag
+        pts_noisy.append(
+            {
+                "tsSec": st_sec + 40 + i,
+                "lat": lat0 + i * 0.000025,  # ~2.78 m/s = 10 km/h jog
+                "lon": lon0 + zig,
+                "accM": 6.0,
+                "speedMps": 2.8,
+            }
+        )
+    krts_pts, krts_stats = smooth_gps_kalman_rts(pts_noisy)
+    assert len(krts_pts) == 40
+    assert krts_stats["smoothHeadingJitterDeg"] < krts_stats["rawHeadingJitterDeg"] * 0.5
+    clean_k, stats_k = denoise_gps_track(
+        pts_noisy,
+        steps_by_sec=det["stepsBySec"],
+        cadence_spm_by_sec=det["cadenceBySec"],
+        exercise_type="walking",
+        enable_zupt=True,
+        use_kalman_rts=True,
+    )
+    assert len(clean_k) == 40
+    assert stats_k["cleanMaxSpeedKmh"] >= 9.0
+
+    # Adversarial regressions:
+    # 1) Plateau HRR-60s (60s @ 165 bpm then 70s standing rest -> 105 bpm) must pass from end of plateau
+    plateau = [
+        {"ts_sec": st_sec + i, "heart_rate": 165, "cadence_spm": 175, "pace_sec_km": 360}
+        for i in range(60)
+    ] + [
+        {"ts_sec": st_sec + 60 + i, "heart_rate": max(100, 165 - i), "cadence_spm": 0, "pace_sec_km": 0}
+        for i in range(70)
+    ]
+    tel_plat = analyze_workout_telemetry(plateau, rhr_bpm=58.0, hr_max_bpm=190.0)
+    assert tel_plat["hrrGateReason"] == "ok"
+    assert tel_plat["hrr60"] is not None and 52.0 <= tel_plat["hrr60"] <= 64.0
+
+    # 2) Non-cadence continuous fast cycling (8 m/s, no steps/cadence) must NOT pass HRR gate
+    cycling = [
+        {"ts_sec": st_sec + i, "heart_rate": 170 if i < 30 else 166, "speed_mps": 8.0}
+        for i in range(130)
+    ]
+    tel_cyc = analyze_workout_telemetry(cycling, exercise_type="biking", rhr_bpm=58.0, hr_max_bpm=190.0)
+    assert tel_cyc["hrr60"] is None
+    assert tel_cyc["hrrGateReason"] == "no_post_peak_recovery_window"
+
+    # 3) Pause gap (10 min) splits phases cleanly & partial HR does NOT double cardiac efficiency
+    gapped = [
+        {"ts_sec": st_sec + i, "heart_rate": 120 if (i % 2 == 0) else None, "cadence_spm": 120, "speed_mps": 1.67}
+        for i in range(60)
+    ] + [
+        {"ts_sec": st_sec + 660 + i, "heart_rate": 120, "cadence_spm": 120, "speed_mps": 1.67}
+        for i in range(60)
+    ]
+    tel_gap = analyze_workout_telemetry(gapped, rhr_bpm=58.0, hr_max_bpm=190.0)
+    assert len(tel_gap["phases"]) == 2
+    assert all(p["durationSec"] == 60 and 5.5 <= p["avgSpeedKmh"] <= 6.5 for p in tel_gap["phases"])
+    assert tel_gap["cardiacEfficiencyMPerBeat"] is not None and 0.75 <= tel_gap["cardiacEfficiencyMPerBeat"] <= 0.92
+
+    # 4) Kalman-RTS re-syncs stationary ZUPT bout onto smoothed entry anchor (zero coordinate jump)
+    pts_stop = [
+        {"tsSec": st_sec + i, "lat": lat0 + i * 0.000015, "lon": lon0 + (0.00002 if i % 2 else -0.00002), "accM": 6.0, "speedMps": 1.5}
+        for i in range(15)
+    ] + [
+        {"tsSec": st_sec + 15 + i, "lat": lat0 + 14 * 0.000015 + 0.0001, "lon": lon0, "accM": 10.0, "speedMps": 0.0}
+        for i in range(10)
+    ]
+    steps_stop = {st_sec + i: (2 if i < 15 else 0) for i in range(25)}
+    clean_stop, _ = denoise_gps_track(pts_stop, steps_by_sec=steps_stop, exercise_type="walking", enable_zupt=True, use_kalman_rts=True)
+    assert abs(clean_stop[14]["lat"] - clean_stop[15]["lat"]) < 1e-9
+    assert abs(clean_stop[14]["lon"] - clean_stop[15]["lon"]) < 1e-9
+
+    # 5) All-zero non-ambulatory stream (indoor cycling v9: steps=0, dist_dm=0) MUST NOT bypass HRR gate
+    indoor_cyc = [
+        {"ts_sec": st_sec + i, "heart_rate": 180 if i < 100 else 165, "steps": 0, "dist_dm": 0}
+        for i in range(200)
+    ]
+    tel_ic = analyze_workout_telemetry(indoor_cyc, exercise_type="biking_stationary", rhr_bpm=58.0, hr_max_bpm=190.0)
+    assert tel_ic["hrr60"] is None
+    assert tel_ic["hrrGateReason"] == "no_motion_signal_for_hrr_gate"
+
+    # 6) Single-second 230 bpm optical HR spike on flat 125 bpm walk MUST NOT fabricate peak/HRR
+    spike_walk = [
+        {"ts_sec": st_sec + i, "heart_rate": 230 if i == 50 else 125, "cadence_spm": 100, "speed_mps": 1.2}
+        for i in range(180)
+    ]
+    tel_spw = analyze_workout_telemetry(spike_walk, rhr_bpm=58.0, hr_max_bpm=190.0)
+    assert tel_spw["hrr60"] is None
+    assert tel_spw["hrrGateReason"] == "peak_hr_below_moderate_threshold"
+
+    # 7) 26-second short cooldown after 200s plateau MUST NOT back peak into run and fabricate HRR-26s as HRR-60s
+    short_cd = [
+        {"ts_sec": st_sec + i, "heart_rate": 180, "cadence_spm": 170, "speed_mps": 3.0}
+        for i in range(200)
+    ] + [
+        {"ts_sec": st_sec + 200 + i, "heart_rate": 180 - (i // 2), "cadence_spm": 0, "speed_mps": 0.0}
+        for i in range(26)
+    ]
+    tel_scd = analyze_workout_telemetry(short_cd, rhr_bpm=58.0, hr_max_bpm=190.0)
+    assert tel_scd["hrr60"] is None
+    assert tel_scd["hrrGateReason"] == "insufficient_post_peak_duration"
+
+    # 8) Non-finite lat/lon in one point MUST NOT poison surrounding valid points in smooth_gps_kalman_rts
+    pts_nan = [
+        {"tsSec": st_sec + i, "lat": float("nan") if i == 2 else (lat0 + i * 0.000015), "lon": lon0, "accM": 5.0}
+        for i in range(6)
+    ]
+    krts_nan, _ = smooth_gps_kalman_rts(pts_nan)
+    assert all(math.isfinite(krts_nan[i]["lat"]) and math.isfinite(krts_nan[i]["lon"]) for i in (0, 1, 3, 4, 5))
+
+
+
 
 
 

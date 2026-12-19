@@ -1159,11 +1159,16 @@ def ingest_mobile_raw_bins(
         saved_names.append(fid.filename)
         decoded_batch.append((fid, data_bytes))
 
-    # Archive all files before parsing; also fall back to DB-persisted 1 Hz steps when GPS arrives separately
+    # Archive all files before parsing; also fall back to DB-persisted 1 Hz steps/cadence when GPS arrives separately
     parsed_files = []
     for fid, data_bytes in decoded_batch:
         db_steps = (
             store.get_workout_steps_by_sec(config.device_id, fid.ts_sec * 1000)
+            if (fid.file_type == 1 and fid.detail_type == 2)
+            else None
+        )
+        db_cadence = (
+            store.get_workout_cadence_by_sec(config.device_id, fid.ts_sec * 1000)
             if (fid.file_type == 1 and fid.detail_type == 2)
             else None
         )
@@ -1177,6 +1182,7 @@ def ingest_mobile_raw_bins(
                 gpx_dir=gpx_dir,
                 raw_dir=raw_dir,
                 workout_steps_by_sec=db_steps or None,
+                workout_cadence_by_sec=db_cadence or None,
             )
         )
 
