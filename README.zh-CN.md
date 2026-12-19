@@ -5,7 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
 [![Version](https://img.shields.io/badge/version-v2.4.0%20(Pro%20Sports%20Telemetry%20%2B%203--Device%20Vault)-0284c7.svg)](DEV_LOG.md)
 [![Device](https://img.shields.io/badge/device-Mi%20Band%2011%20(4.100.161)-334155.svg)](#验证矩阵单测覆盖-vs-实机验证边界)
-[![Tests](https://img.shields.io/badge/pytest-160%20passed-059669.svg)](#验证矩阵单测覆盖-vs-实机验证边界)
+[![Tests](https://img.shields.io/badge/pytest-162%20passed-059669.svg)](#验证矩阵单测覆盖-vs-实机验证边界)
 
 > **中文简介：** 基于小米手环与边缘 NAS 的**穿戴式体征遥测与院外健康数字孪生管线**——打通 BLE/二进制协议采集、28 天 EWMA 生理负荷建模与 MCP 长期记忆工作台。
 >
@@ -60,7 +60,7 @@
 - **全场景进阶专业运动遥测与三端主库合拢（`v2.4.0` 新增，详见 [PRO_SPORTS_ALGORITHMS.md](docs/PRO_SPORTS_ALGORITHMS.md) & [PRO_SPORTS_TELEMETRY_ROADMAP.md](docs/PRO_SPORTS_TELEMETRY_ROADMAP.md)）**：
   - **三端 8 年历史主库无损去重合并（`vault_merger.py`）**：保留原始导出包只读归档，自动清洗 iCloud 残缺空天与跨端搬运副本，将佳明 Connect/FR935、Apple Watch 与实时小米手环 11 合拢进唯一主库 `health_raw.db`，并用 `archive_*` 护栏确保历史归档零误推 Health Connect；
   - **Garmin `.FIT`/25 Hz IMU 解码与摆臂去噪（`garmin_fit.py` / `imu_denoiser.py`）**：零依赖解码 1 Hz 轨迹/海拔/心率/步频与 25 Hz CIQ `SensorLogger` 加速度，并在实测基准中证实上臂 6 轴刚体杠杆臂补偿（`lever_arm_compensate()`）可将起跑/冲刺 RMSE 压至 `0.37 m/s²`（追平腰部真值）；
-  - **8 大主流专业运动科学算法（`pro_sports.py`）**：覆盖跑步/越野/徒步/骑行/力量/球类的 **Minetti (2002) GAP/NGP/VAM**、**Friel `Pa:Hr` 有氧解耦与步态漂移**、**ACSM+Swain 亚极量 $\text{VO}_2\max$ & Uth 基线**、**Daniels VDOT 与 5K–全马预测**、**MMP 与临界速度 CS/$D'$**、**Di Prampero 通用代谢功率 & Martin (1998) 骑行功率/Coggan NP**、**Coggan PMC（CTL 42d / ATL 7d / TSB）+ Foster 单调性/应变** 及 **Seiler 3 区间 TID & Treff 极化指数**；
+  - **8 大主流专业运动科学算法与审计方法学升级（`pro_sports.py` / `xiaomi_sports.py` / `football_store.py` / `intervention_agent.py`）**：覆盖跑步/越野/徒步/骑行/力量/球类的 **Minetti (2002) GAP/NGP/VAM**、**Friel `Pa:Hr` 有氧解耦与步态漂移**、**ACSM+Swain 亚极量 $\text{VO}_2\max$ & Uth 基线**、**Daniels VDOT 与 5K–全马预测**、**MMP 与临界速度 CS/$D'$**、**Di Prampero 通用代谢功率 & Martin (1998) 骑行功率/Coggan NP**、**Coggan PMC（CTL 42d / ATL 7d / TSB）+ Foster 单调性/应变**、**Seiler 3 区间 TID & Treff 极化指数**，并完成 **默认 10 Hz 兼容 Kalman-RTS 轨迹平滑、1 Hz 手环心率自动融 GPX、84 天零初始化内外分离 ACWR 与 3 档情景分离 Brage 心率-动作残差**；
   - **手机一键双路闭环（`中枢 v1.5.15`）**：支持 SAF 自动目录监控、文件导入与系统「分享 → 中枢」直入 `.FIT`/`.GPX`，NAS 侧与 ±10 分钟手环 11 自动合并去重后立刻触发 Google Health Connect 原地更新，零重复记账。
 
 - **基于生理遥测证据的睡眠校准引擎与双端数据留存加固（`v2.2.0` 新增）**：
@@ -293,7 +293,7 @@ miband-sync install-rpk path/to/com.jason.healthband.debug.0.5.13.rpk
 
 | 验证层级 | 证据来源 | 覆盖内容 |
 | :--- | :--- | :--- |
-| **自动化单测（160 pytest + Kotlin/ESM 套件）** | `miband-sync/tests/`（`pytest -q`，160 passed）+ `android-bridge/` 跨语言协议测试 + `rpk-shared/` ESM 断言 | SPPv2 帧拼包/断帧/CRC 重同步、跨语言 HKDF/AES-CCM/CTR/`GET_SPO2` 黄金向量、`SleepDetails v6`（含 10 ms `0x01` IBI 频域/RSA 与 1Hz `0x00` 腕动解码）、`DailySummary v5`（含零翻滚与哨兵边界防护）、`DailyDetails v4`、原生「呼吸」提取、`TYPE_SPORTS` 1 Hz `Details v9` + Kalman-RTS/ZUPT GPS 去噪、`sleep_calibrator.py`、`LnRMSSD`/14d `SRI`、Phone ⇄ NAS 自动主站租约、Health Connect v2、8 源全天时间轴、`DeskCoach`、`SmartSpo2Scheduler`、WatchFace V2 编译门禁、`miband-mcp v2.2.0` 3 工具与物理回滚治理、Google 时间轴/Apple Health 导入、只读家庭隔离看板、**三端无损主库合拢（`vault_merger.py`）、Garmin `.FIT`/25 Hz IMU 与上臂刚体摆臂去噪（`garmin_fit.py`/`imu_denoiser.py`）以及 `pro_sports.py` 全套专业运动科学算法（Minetti GAP/NGP/VAM、`Pa:Hr`、亚极量 $\text{VO}_2\max$、Daniels VDOT、CS/$D'$、骑行功率/NP、Coggan PMC + Foster 单调性/应变、Seiler TID/PI）** |
+| **自动化单测（162 pytest + Kotlin/ESM 套件）** | `miband-sync/tests/`（`pytest -q`，162 passed）+ `android-bridge/` 跨语言协议测试 + `rpk-shared/` ESM 断言 | SPPv2 帧拼包/断帧/CRC 重同步、跨语言 HKDF/AES-CCM/CTR/`GET_SPO2` 黄金向量、`SleepDetails v6`（含 10 ms `0x01` IBI 频域/RSA 与 1Hz `0x00` 腕动解码）、`DailySummary v5`（含零翻滚与哨兵边界防护）、`DailyDetails v4`、原生「呼吸」提取、`TYPE_SPORTS` 1 Hz `Details v9` + 默认 10 Hz 兼容 Kalman-RTS/步幅耦合 ZUPT GPS 去噪与 1 Hz 手环心率融 GPX、`sleep_calibrator.py`、`LnRMSSD`/14d `SRI`、84 天零初始化内外分离 ACWR 与 3 档情景分离 Brage 残差、Phone ⇄ NAS 自动主站租约、Health Connect v2、8 源全天时间轴、`DeskCoach`、`SmartSpo2Scheduler`、WatchFace V2 编译门禁、`miband-mcp v2.2.0` 3 工具与物理回滚治理、Google 时间轴/Apple Health 导入、只读家庭隔离看板、**三端无损主库合拢（`vault_merger.py`）、Garmin `.FIT`/25 Hz IMU 与上臂刚体摆臂去噪（`garmin_fit.py`/`imu_denoiser.py`）以及 `pro_sports.py` 全套专业运动科学算法（Minetti GAP/NGP/VAM、`Pa:Hr`、亚极量 $\text{VO}_2\max$、Daniels VDOT、CS/$D'$、骑行功率/NP、Coggan PMC + Foster 单调性/应变、Seiler TID/PI）** |
 | **临床 PSG 双基准离线验证（49 例 / 305.4h）** | PhysioNet **Walch 2019**（N=31 / 220.4h）+ PhysioNet **SLPDB 呼吸暂停 PSG**（18 例 / 16 患者 / 85.0h / 36.8 万心拍） | 严格留一受试者（LOSO）交叉验证：**1 Hz 2-bit 腕动（Walch）与 10 ms `0x01` IBI（SLPDB，`r=0.996–1.000`）均实证零量化损失**；加入逐拍 `0x01` IBI 频域/RSA 使纯心率 4 阶段 $\kappa$ 翻倍（`+99.8%` / 3 阶段 `+108.8%`）；双数据集独立复现 `tw=0.25–0.50` 在健康与重度呼吸暂停碎片化睡眠下均为最优平衡点 |
 | **实机验证（Mi Band 11 + Android 15 + NAS + PC）** | 物理小米手环 11 (`4.100.161`) + vivo X Fold5 (Android 15 / OriginOS 5) + 家庭 NAS | 手机 SPPv2（`中枢 v1.4.13/v1.4.14`）稳定直连并退役 Gadgetbridge；手机通知亮屏转发、无头 RPK/表盘无线 OTA（实刷 `band-health-rpk v0.5.13`）、原生「呼吸」正念连续两日入库导出、**12-16 睡眠去滞回（清醒 `113m→6m`）与 12-17 1 Hz 边界精修 + HMM 重建（`01:57→05:57 / 240m`，13 点 HRV `46ms`）实机同步 Google Health**、**12-17 户外健走 Connected-GPS 实跑取证（拆包 40 KB `01_16_00_v9.bin` 两段 1,595 秒 1 Hz 遥测对齐入库 `sport_workout_samples`、状态机优先根治 60s 断流与 `PAUSE` 关 GPS、`25m/8kmh` + ZUPT 重锚两层消融将峰值毛刺 `10.86→8.00 km/h` 且消除运动/外出叠片）**、NAS `miband-ble-daemon` 实盘自动进入 `STANDBY` 热备零抢链、主睡眠切换自动归零补给/饮水、`GET_SPO2` 现场排障关闭粘滞 `mode=2`、**NAS 实机 `miband-mcp v2.2.0`（3 工具）stdio 与 `/api/agent/{status,evaluate}` 联调** |
 

@@ -18,7 +18,7 @@
 | **6. 通用代谢功率 & 公路骑行机械功率（NP/VI）** | 跑步 / 球类 / 间歇 / 骑行 | Di Prampero (2005) & Osgnach (2010); Martin et al. (1998) *J Appl Biomech*; Coggan NP | `avgPowerWkg`, `peakPowerWkg`, `highPowerSec`; `avgPowerW`, `normalizedPowerW`, `variabilityIndex` | 1 Hz 速度 + 加速度 + 坡度 + 体重 | `pro_sports.py`: `compute_metabolic_power_profile`, `estimate_cycling_power` |
 | **7. PMC 体能-疲劳模型（CTL/ATL/TSB）与 Foster 单调性/应变** | **全运动跨设备统一** | Banister Impulse-Response / Coggan PMC (`42d/7d`); Foster (1998) Monotony & Strain | `hrTss`, `ctl`, `atl`, `tsb`, `ctlRamp7d`, `peakCtlAllTime`, `monotony7d`, `strain7d` | 历史+实时 `sport_workouts`（自动兼容 8 年合并主库） | `pro_sports.py`: `compute_hr_tss`, `compute_pmc_and_foster` |
 | **8. Seiler 3 区间强度分布（TID）与极化指数（PI）** | **全运动周期训练结构** | Stephen Seiler 3-Zone Model; Treff et al. (2019 / 2024) Polarization Index | `z1Pct/z2Pct/z3Pct`, `polarizationIndex`, `classification (polarized/pyramidal/threshold)` | 1 Hz 心率区间或场次均心率 | `pro_sports.py`: `compute_seiler_tid` |
-| **9. 1 Hz 基础遥测、GPS 滤波与高频 IMU 去噪底座** | 全运动（含手环 11 / FR935 / 未来 Pod） | Banister TRIMP / Edwards 5-Zone / Firstbeat EPOC / Kalman-RTS + ZUPT / 低 $\beta$ Madgwick + 刚体杠杆臂补偿 / Plews `LnRMSSD` / Phillips `SRI` | `banisterTrimp`, `hrr60/120`, `PlayerLoad`, 上臂 6 轴补偿线加速度 (`RMSE 0.37 m/s²`), `LnRMSSD SWC/CV`, `SRI` | 手环 11 1 Hz v9 / Garmin 25 Hz IMU / 100 Hz 6 轴 Pod | `xiaomi_sports.py`, `imu_denoiser.py`, `garmin_fit.py`, `intervention_agent.py` |
+| **9. 1 Hz 基础遥测、GPS 滤波与高频 IMU 去噪底座** | 全运动（含手环 11 / FR935 / 未来 Pod） | Banister TRIMP / Edwards 5-Zone / Firstbeat EPOC / 尾段门控 HRR60 / **默认 10Hz 兼容 Kalman-RTS + 步幅耦合 ZUPT** / 3 档情景分离 Brage 残差 / 84 天零初始化 EWMA ACWR（内外分离）/ 低 $\beta$ Madgwick + 上臂刚体杠杆臂补偿 / Plews `LnRMSSD` / Phillips `SRI` | `banisterTrimp`, `hrr60/120`, `PlayerLoad`, 上臂 6 轴补偿线加速度 (`RMSE 0.37 m/s²`), `SLEEP_HR_ELEV`, `84d ACWR`, `LnRMSSD SWC/CV`, `SRI` | 手环 11 1 Hz v9 / Garmin 25 Hz IMU / 100 Hz 6 轴 Pod | `xiaomi_sports.py`, `imu_denoiser.py`, `garmin_fit.py`, `football_store.py`, `intervention_agent.py` |
 
 ---
 
@@ -84,4 +84,4 @@ Garmin Forerunner 935 等专业运动表配备气压高度计，直接给出 1 H
 | `GET /api/mobile/sports/pro-profile?days=90` | Owner / Mobile Bearer Token | 拉取个人 8 年统一主库的完整进阶运动画像（`anchors`、`pmc`、`monotony7d/strain7d`、`seilerTid28d/90d`、`vo2max`、`vdot`、`sportMix90d`、`aerobicDecouplingHistory`、`recentProWorkouts`） |
 | `GET /api/sports/pro-profile?days=90` | 局域网/本机只读（同 `/api/data`） | 供 NAS 本地看板直读同一份进阶运动画像 |
 
-> 另见：[PRO_SPORTS_TELEMETRY_ROADMAP.md](PRO_SPORTS_TELEMETRY_ROADMAP.md)（四阶段落地路线与摆臂去噪基准实测）与 [FOOTBALL_POD_HARDWARE_SPEC.md](FOOTBALL_POD_HARDWARE_SPEC.md)（Phase 3 便携 10Hz GNSS + 100Hz 6轴运动 Pod 硬件规范）。
+> 另见：[PRO_SPORTS_TELEMETRY_ROADMAP.md](PRO_SPORTS_TELEMETRY_ROADMAP.md)（四阶段落地路线与摆臂去噪基准实测）、[REAL_WORLD_MERGE_AND_CALIBRATION_CASES.md](REAL_WORLD_MERGE_AND_CALIBRATION_CASES.md)（真实后台合拢/校准实证案例集）与 [FOOTBALL_POD_HARDWARE_SPEC.md](FOOTBALL_POD_HARDWARE_SPEC.md)（Phase 3 便携 10Hz GNSS + 100Hz 6轴运动 Pod 硬件规范）。
