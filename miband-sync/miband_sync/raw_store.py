@@ -195,6 +195,8 @@ CREATE TABLE IF NOT EXISTS sport_workout_samples (
     heart_rate         INTEGER,
     dist_dm            INTEGER,
     stride_cm          INTEGER,
+    cadence_spm        INTEGER,
+    pace_sec_km        INTEGER,
     lat                REAL,
     lon                REAL,
     alt_m              REAL,
@@ -356,6 +358,8 @@ class SportWorkoutSampleRow:
     speed_mps: float | None = None
     is_stationary: int = 0
     source: str = "band_sport"
+    cadence_spm: int | None = None
+    pace_sec_km: int | None = None
 
 
 @dataclass(frozen=True)
@@ -418,6 +422,13 @@ class HealthRawStore:
             ):
                 if cname not in sl_cols:
                     conn.execute(f"ALTER TABLE sleep_sessions ADD COLUMN {cname} {ctype}")
+            sws_cols = {r[1] for r in conn.execute("PRAGMA table_info(sport_workout_samples)").fetchall()}
+            for cname, ctype in (
+                ("cadence_spm", "INTEGER"),
+                ("pace_sec_km", "INTEGER"),
+            ):
+                if cname not in sws_cols:
+                    conn.execute(f"ALTER TABLE sport_workout_samples ADD COLUMN {cname} {ctype}")
 
     def upsert_sleep_sessions(self, rows: Iterable[SleepSessionRow]) -> int:
         now = utc_now_iso()
@@ -1348,6 +1359,8 @@ class HealthRawStore:
                 int(r.heart_rate) if r.heart_rate is not None and 25 <= int(r.heart_rate) <= 240 else None,
                 int(r.dist_dm) if r.dist_dm is not None and 0 <= int(r.dist_dm) <= 5000 else None,
                 int(r.stride_cm) if r.stride_cm is not None and 15 <= int(r.stride_cm) <= 250 else None,
+                int(r.cadence_spm) if r.cadence_spm is not None and 0 <= int(r.cadence_spm) <= 260 else None,
+                int(r.pace_sec_km) if r.pace_sec_km is not None and 90 <= int(r.pace_sec_km) <= 3600 else None,
                 float(r.lat) if r.lat is not None else None,
                 float(r.lon) if r.lon is not None else None,
                 float(r.alt_m) if r.alt_m is not None else None,
@@ -1365,14 +1378,17 @@ class HealthRawStore:
         sql = """
         INSERT INTO sport_workout_samples (
             device_id, workout_start_ms, ts_sec, segment_idx, steps, heart_rate, dist_dm, stride_cm,
+            cadence_spm, pace_sec_km,
             lat, lon, alt_m, acc_m, speed_mps, is_stationary, source, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(device_id, workout_start_ms, ts_sec) DO UPDATE SET
             segment_idx   = CASE WHEN excluded.steps IS NOT NULL THEN excluded.segment_idx ELSE sport_workout_samples.segment_idx END,
             steps         = COALESCE(excluded.steps, sport_workout_samples.steps),
             heart_rate    = COALESCE(excluded.heart_rate, sport_workout_samples.heart_rate),
             dist_dm       = COALESCE(excluded.dist_dm, sport_workout_samples.dist_dm),
             stride_cm     = COALESCE(excluded.stride_cm, sport_workout_samples.stride_cm),
+            cadence_spm   = COALESCE(excluded.cadence_spm, sport_workout_samples.cadence_spm),
+            pace_sec_km   = COALESCE(excluded.pace_sec_km, sport_workout_samples.pace_sec_km),
             lat           = COALESCE(excluded.lat, sport_workout_samples.lat),
             lon           = COALESCE(excluded.lon, sport_workout_samples.lon),
             alt_m         = COALESCE(excluded.alt_m, sport_workout_samples.alt_m),
@@ -1422,6 +1438,23 @@ class HealthRawStore:
                 (device_id, int(workout_start_ms)),
             ).fetchall()
             return {int(r["ts_sec"]): int(r["steps"]) for r in rows}
+
+    def get_workout_cadence_by_sec(
+        self,
+        device_id: str,
+        workout_start_ms: int,
+    ) -> dict[int, int]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT ts_sec, cadence_spm
+                FROM sport_workout_samples
+                WHERE device_id = ? AND workout_start_ms = ? AND cadence_spm IS NOT NULL
+                ORDER BY ts_sec ASC
+                """,
+                (device_id, int(workout_start_ms)),
+            ).fetchall()
+            return {int(r["ts_sec"]): int(r["cadence_spm"]) for r in rows}
 
     def list_hrv_samples(
         self,

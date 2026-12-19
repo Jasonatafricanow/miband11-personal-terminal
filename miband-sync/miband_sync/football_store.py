@@ -76,6 +76,7 @@ CREATE TABLE IF NOT EXISTS matches (
     coverage_pct      REAL,
     covered_area_m2   INTEGER,
     geo_json          TEXT NOT NULL DEFAULT '{}',
+    metabolic_json    TEXT NOT NULL DEFAULT '{}',
     created_at        TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_matches_start ON matches (start_ts_ms DESC);
@@ -99,6 +100,10 @@ MAX_HUMAN_SPEED_MPS = 10.6
 MAX_HUMAN_ACCEL_MPS2 = 5.8
 HSR_SPEED_MPS = 4.17
 SPRINT_SPEED_MPS = 5.50
+SMALL_SIDED_PITCH_MAX_LEN_M = 52.0    # 5v5/6v6 small-sided pitches (<52m); 7v7/8v8/11v11 >=52m
+SMALL_SIDED_HSR_SPEED_MPS = 3.61      # 13.0 km/h for 5v5/6v6 small-sided pitches (<52m)
+SMALL_SIDED_SPRINT_SPEED_MPS = 4.58   # 16.5 km/h for 5v5/6v6 small-sided pitches (<52m)
+SMALL_SIDED_ACCEL_MPS2 = 1.60         # 1.6 m/s^2 for tight-space bursts
 MOVING_SPEED_MPS = 1.20
 
 _GCJ_A = 6378245.0
@@ -278,6 +283,7 @@ class FootballStore:
                 ("coverage_pct", "REAL"),
                 ("covered_area_m2", "INTEGER"),
                 ("geo_json", "TEXT NOT NULL DEFAULT '{}'"),
+                ("metabolic_json", "TEXT NOT NULL DEFAULT '{}'"),
             ]
             for col_name, col_def in migrations:
                 if col_name not in cols:
@@ -519,9 +525,70 @@ class FootballStore:
         return self._match_row_to_dict(updated)
 
     # ---------------- Matches ----------------
+    def has_session_id(self, session_id: str) -> bool:
+        with self._connect() as conn:
+            row = conn.execute("SELECT 1 FROM matches WHERE session_id = ? LIMIT 1", (str(session_id),)).fetchone()
+            return row is not None
+
     def upsert_match(self, m: dict[str, Any]) -> dict[str, Any]:
-        # If GPX match has geo & is not yet manually calibrated, auto-apply saved nearby pitch preset (within 300m)
+        # Preserve existing manual pitch calibration / HR / RPE on re-ingest unless incoming explicitly supplies them
+        m = dict(m)
         geo = dict(m.get("geo") or {})
+        with self._connect() as conn:
+            existing_row = conn.execute("SELECT * FROM matches WHERE session_id = ?", (m["session_id"],)).fetchone()
+        if existing_row is not None:
+            ex_geo = json.loads(existing_row["geo_json"] or "{}") if "geo_json" in existing_row.keys() else {}
+            if ex_geo.get("calibrated") and not geo.get("calibrated") and "center_lat" in geo:
+                for gk in (
+                    "offset_east_m",
+                    "offset_north_m",
+                    "pitch_dx_m",
+                    "pitch_dy_m",
+                    "pitch_len_m",
+                    "pitch_wid_m",
+                    "pitch_rot_deg",
+                    "tile_source",
+                    "pitch_name",
+                ):
+                    if gk in ex_geo:
+                        geo[gk] = ex_geo[gk]
+                # Rebase pitch_dx_m / pitch_dy_m if re-analysis shifted center_lat/center_lon
+                if "center_lat" in ex_geo and "center_lon" in ex_geo:
+                    new_c_lat = float(geo["center_lat"])
+                    new_c_lon = float(geo["center_lon"])
+                    old_c_lat = float(ex_geo["center_lat"])
+                    old_c_lon = float(ex_geo["center_lon"])
+                    m_lat_r = 111132.0
+                    m_lon_r = 111320.0 * math.cos(math.radians(new_c_lat))
+                    geo["pitch_dx_m"] = round(float(geo.get("pitch_dx_m") or 0.0) + (old_c_lon - new_c_lon) * m_lon_r, 2)
+                    geo["pitch_dy_m"] = round(float(geo.get("pitch_dy_m") or 0.0) + (old_c_lat - new_c_lat) * m_lat_r, 2)
+                geo["calibrated"] = True
+                hm, cov_pct, cov_area = project_pitch_heatmap_and_coverage(
+                    geo.get("track_xy") or [],
+                    pitch_dx_m=float(geo.get("pitch_dx_m") or 0.0),
+                    pitch_dy_m=float(geo.get("pitch_dy_m") or 0.0),
+                    pitch_len_m=float(geo.get("pitch_len_m") or 62.0),
+                    pitch_wid_m=float(geo.get("pitch_wid_m") or 42.0),
+                    pitch_rot_deg=float(geo.get("pitch_rot_deg") or 0.0),
+                )
+                m["heatmap"] = hm
+                m["coverage_pct"] = cov_pct
+                m["covered_area_m2"] = cov_area
+                m["geo"] = geo
+            if m.get("rpe") is None and existing_row["rpe"] is not None:
+                m["rpe"] = existing_row["rpe"]
+            if m.get("avg_hr") is None and existing_row["avg_hr"] is not None:
+                m["avg_hr"] = existing_row["avg_hr"]
+                m["max_hr"] = existing_row["max_hr"]
+                m["hr_zones"] = json.loads(existing_row["hr_zones_json"] or "{}")
+                m["cardio_load"] = float(existing_row["cardio_load"])
+                m["load_method"] = str(existing_row["load_method"])
+                if m.get("dist_km") is None and float(m.get("mech_load") or 0.0) == 0.0:
+                    m["total_load"] = round(float(m["cardio_load"]), 1)
+                else:
+                    m["total_load"] = round(0.55 * float(m["cardio_load"]) + 0.45 * float(m.get("mech_load") or 0.0), 1)
+
+        # If GPX match has geo & is not yet manually calibrated, auto-apply saved nearby pitch preset (within 300m)
         if geo and "center_lat" in geo and not geo.get("calibrated"):
             preset = self.find_nearby_pitch_preset(float(geo["center_lat"]), float(geo["center_lon"]), max_dist_m=300.0)
             if preset:
@@ -567,8 +634,8 @@ class FootballStore:
                        load_method, conf_level, conf_score, summary,
                        heatmap_json, hr_zones_json, half_json, degradations_json, rpe,
                        moving_min, peak_accel_mps2, launch_accel_mps2, coverage_pct, covered_area_m2, geo_json,
-                       created_at
-                   ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                       metabolic_json, created_at
+                   ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(session_id) DO UPDATE SET
                        title=excluded.title, active_min=excluded.active_min,
                        stripped_idle_min=excluded.stripped_idle_min, dist_km=excluded.dist_km,
@@ -584,7 +651,8 @@ class FootballStore:
                        degradations_json=excluded.degradations_json, rpe=excluded.rpe,
                        moving_min=excluded.moving_min, peak_accel_mps2=excluded.peak_accel_mps2,
                        launch_accel_mps2=excluded.launch_accel_mps2, coverage_pct=excluded.coverage_pct,
-                       covered_area_m2=excluded.covered_area_m2, geo_json=excluded.geo_json""",
+                       covered_area_m2=excluded.covered_area_m2, geo_json=excluded.geo_json,
+                       metabolic_json=excluded.metabolic_json""",
                 (
                     m["session_id"],
                     m["date_str"],
@@ -624,6 +692,7 @@ class FootballStore:
                     m.get("coverage_pct"),
                     m.get("covered_area_m2"),
                     json.dumps(geo, ensure_ascii=False),
+                    json.dumps(m.get("metabolic") or {}, ensure_ascii=False),
                     _utc_now(),
                 ),
             )
@@ -684,6 +753,7 @@ class FootballStore:
             "coverage_pct": r["coverage_pct"],
             "covered_area_m2": r["covered_area_m2"],
             "geo": json.loads(r["geo_json"] or "{}") if "geo_json" in r.keys() else {},
+            "metabolic": json.loads(r["metabolic_json"] or "{}") if "metabolic_json" in r.keys() else {},
         }
 
 
@@ -721,6 +791,24 @@ def _bannister_trimp(active_min: float, avg_hr: float, hr_rest: float = 57.0, hr
     return active_min * hrr * 0.64 * math.exp(1.92 * hrr)
 
 
+def _metabolic_power_wkg(speed_mps: float, accel_mps2: float, *, kt_grass: float = 1.29) -> float:
+    """di Prampero (2005) / Osgnach (2010) instantaneous metabolic power on grass (W/kg)."""
+    if speed_mps <= 0.0:
+        return 0.0
+    a = max(-4.5, min(4.5, float(accel_mps2)))
+    es = a / 9.81
+    em = math.sqrt(es * es + 1.0)
+    ec = (
+        155.4 * (es ** 5)
+        - 30.4 * (es ** 4)
+        - 43.3 * (es ** 3)
+        + 46.3 * (es ** 2)
+        + 19.5 * es
+        + 3.6
+    ) * em * kt_grass
+    return min(65.0, max(0.0, max(0.5, ec) * float(speed_mps)))
+
+
 def analyze_gpx_bytes(
     raw_bytes: bytes,
     *,
@@ -729,10 +817,12 @@ def analyze_gpx_bytes(
     tz: ZoneInfo = ZoneInfo("Asia/Shanghai"),
     hr_rest: float = 57.0,
     hr_max: float = 188.0,
+    body_mass_kg: float = 75.0,
+    pitch_len_override_m: float | None = None,
 ) -> dict[str, Any]:
-    """Parse real GPX track, filter GPS/HR noise, project relative pitch heatmap, and build match record."""
+    """Parse real GPX track, filter GPS/HR noise, compute di Prampero metabolic power & small-sided metrics."""
     root = ET.fromstring(raw_bytes)
-    pts: list[tuple[datetime, float, float, float | None]] = []
+    raw_pts: list[tuple[datetime, float, float, float | None, float | None, float | None]] = []
     for trkpt in root.iter():
         if not trkpt.tag.endswith("trkpt"):
             continue
@@ -740,6 +830,8 @@ def analyze_gpx_bytes(
         lon = float(trkpt.attrib["lon"])
         dt_val: datetime | None = None
         hr_val: float | None = None
+        spd_val: float | None = None
+        hacc_val: float | None = None
         for ch in trkpt.iter():
             tag = ch.tag.split("}")[-1].lower()
             if tag == "time" and ch.text:
@@ -749,46 +841,128 @@ def analyze_gpx_bytes(
                     hr_val = float(ch.text.strip())
                 except ValueError:
                     pass
+            elif tag == "speed" and ch.text:
+                try:
+                    sv = float(ch.text.strip())
+                    if math.isfinite(sv) and 0.0 <= sv <= MAX_HUMAN_SPEED_MPS:
+                        spd_val = sv
+                except ValueError:
+                    pass
+            elif tag == "hacc" and ch.text:
+                try:
+                    hv = float(ch.text.strip())
+                    if math.isfinite(hv) and hv > 0.0:
+                        hacc_val = hv
+                except ValueError:
+                    pass
         if dt_val is not None:
-            pts.append((dt_val, lat, lon, hr_val))
+            raw_pts.append((dt_val, lat, lon, hr_val, spd_val, hacc_val))
 
-    if len(pts) < 10:
+    if len(raw_pts) < 10:
         raise ValueError("GPX 轨迹点太少（少于 10 个有效点）")
 
-    # QC + speed calculation
+    # Sort stably by timestamp and deduplicate identical/jitter timestamps BEFORE velocity math!
+    # Preserves 5-10 Hz GPS pods while deduplicating AWU/Garmin dt=0.0s (or <0.25s on 1 Hz tracks) pairs.
+    raw_pts.sort(key=lambda p: p[0])
+    pos_dts = [
+        (raw_pts[i][0] - raw_pts[i - 1][0]).total_seconds()
+        for i in range(1, len(raw_pts))
+        if (raw_pts[i][0] - raw_pts[i - 1][0]).total_seconds() > 0.0
+    ]
+    med_dt = statistics.median(pos_dts) if pos_dts else 1.0
+    dedup_min_dt = 0.25 if med_dt >= 0.8 else 0.02
+
+    def _pick_valid_f(a: float | None, b: float | None) -> float | None:
+        if a is not None and math.isfinite(a):
+            return a
+        if b is not None and math.isfinite(b):
+            return b
+        return a if a is not None else b
+
+    pts: list[tuple[datetime, float, float, float | None, float | None, float | None]] = []
+    dup_ts_dropped = 0
+    for item in raw_pts:
+        if pts and (item[0] - pts[-1][0]).total_seconds() < dedup_min_dt:
+            dup_ts_dropped += 1
+            prev = pts[-1]
+            # Keep the duplicate with strictly better hAcc; preserve finite non-null HR/speed from either
+            prev_acc, cur_acc = prev[5], item[5]
+            if cur_acc is not None and (prev_acc is None or cur_acc < prev_acc):
+                pts[-1] = (
+                    prev[0],
+                    item[1],
+                    item[2],
+                    _pick_valid_f(item[3], prev[3]),
+                    _pick_valid_f(item[4], prev[4]),
+                    cur_acc,
+                )
+            else:
+                pts[-1] = (
+                    prev[0],
+                    prev[1],
+                    prev[2],
+                    _pick_valid_f(prev[3], item[3]),
+                    _pick_valid_f(prev[4], item[4]),
+                    prev_acc,
+                )
+        else:
+            pts.append(item)
+
+    good_acc_pts = [p for p in pts if p[5] is None or p[5] <= 25.0]
+    acc_dropped = (len(pts) - len(good_acc_pts)) if len(good_acc_pts) >= 10 else 0
+    if acc_dropped:
+        pts = good_acc_pts
+
+    if len(pts) < 10:
+        raise ValueError("GPX 去重后有效轨迹点太少（少于 10 个）")
+
+    # QC + velocity calculation (cross-check Doppler <speed> against positional displacement)
     cleaned: list[tuple[float, float | None, float | None, float, float | None]] = []
     gps_dropped = 0
     hr_dropped = 0
     hr_total = 0
+    doppler_used = 0
     t0 = pts[0][0]
     last_gps: tuple[float, float, float] | None = None
     last_hr: tuple[float, float] | None = None
 
-    for dt_v, lat, lon, hr in pts:
+    for dt_v, lat, lon, hr, dop_spd, _hacc in pts:
         el = (dt_v - t0).total_seconds()
         spd = 0.0
         g_lat: float | None = lat
         g_lon: float | None = lon
         if last_gps is not None:
-            dt_s = max(0.2, el - last_gps[0])
+            dt_s = el - last_gps[0]
             dist = _haversine_m(last_gps[1], last_gps[2], lat, lon)
-            cand_spd = dist / dt_s
-            if cand_spd > MAX_HUMAN_SPEED_MPS:
+            pos_spd = dist / max(0.05, dt_s)
+            if pos_spd > MAX_HUMAN_SPEED_MPS:
                 gps_dropped += 1
                 g_lat, g_lon, spd = None, None, 0.0
             else:
-                spd = cand_spd
+                if dop_spd is not None:
+                    # Cross-check Doppler against positional speed; after >3s pause gaps reset velocity to 0
+                    # so an un-corroborated single-sample post-gap Doppler glitch cannot fabricate max_spd.
+                    if dt_s > 3.0:
+                        spd = 0.0
+                    elif dop_spd > max(pos_spd * 1.8 + 2.0, 4.5):
+                        spd = pos_spd
+                    else:
+                        spd = dop_spd
+                        doppler_used += 1
+                else:
+                    spd = 0.0 if dt_s > 5.0 else pos_spd
                 last_gps = (el, lat, lon)
         else:
+            # First trackpoint (i=0) has no positional cross-check yet -> leave spd=0.0
             last_gps = (el, lat, lon)
 
         c_hr = hr
         if hr is not None:
             hr_total += 1
-            bad_hr = hr < 42.0 or hr > 210.0
+            bad_hr = (not math.isfinite(hr)) or hr < 42.0 or hr > 210.0
             if not bad_hr and last_hr is not None:
-                dt_s = max(0.5, el - last_hr[0])
-                if abs(hr - last_hr[1]) / dt_s > 35.0:
+                dt_s_hr = max(0.5, el - last_hr[0])
+                if abs(hr - last_hr[1]) / dt_s_hr > 35.0:
                     bad_hr = True
             if bad_hr:
                 hr_dropped += 1
@@ -797,14 +971,15 @@ def analyze_gpx_bytes(
                 last_hr = (el, hr)
         cleaned.append((el, g_lat, g_lon, spd, c_hr))
 
-    # Active play mask (rolling 30-point window)
+    # Active play mask (time-scaled ~±15s rolling window, supporting both 1 Hz and 5-10 Hz tracks)
     n = len(cleaned)
+    half_win = max(15, min(150, int(round(15.0 / max(0.1, med_dt)))))
     prefix = [0.0] * (n + 1)
     for i, item in enumerate(cleaned):
         prefix[i + 1] = prefix[i] + item[3]
     active_mask = [False] * n
     for i in range(n):
-        lo, hi = max(0, i - 15), min(n, i + 16)
+        lo, hi = max(0, i - half_win), min(n, i + half_win + 1)
         avg_sp = (prefix[hi] - prefix[lo]) / max(1, hi - lo)
         hr_v = cleaned[i][4] or 0.0
         if avg_sp >= 0.75 or (avg_sp >= 0.45 and hr_v >= 122.0):
@@ -816,7 +991,7 @@ def analyze_gpx_bytes(
         active_idx = list(range(n))
     mid_split = active_idx[len(active_idx) // 2]
 
-    # Local ENU projection + PCA pitch estimation + China GCJ-02 coordinates for satellite overlay
+    # Local ENU projection + PCA pitch estimation FIRST so small-sided (<52m) thresholds adapt cleanly
     valid_geo = [(x[1], x[2]) for i, x in enumerate(cleaned) if active_mask[i] and x[1] is not None and x[2] is not None]
     if not valid_geo:
         valid_geo = [(x[1], x[2]) for x in cleaned if x[1] is not None and x[2] is not None]
@@ -828,14 +1003,39 @@ def analyze_gpx_bytes(
     in_cn = is_in_china(c_lat, c_lon)
     gcj_lat, gcj_lon = wgs84_to_gcj02(c_lat, c_lon)
 
-    # 3-point smoothed speed to suppress single-sample GPS jitter in top speed & launch acceleration
+    pre_active_xy = [
+        ((x[2] - c_lon) * m_lon, (x[1] - c_lat) * m_lat)
+        for i, x in enumerate(cleaned)
+        if active_mask[i] and x[1] is not None and x[2] is not None
+    ]
+    pitch_dx_m, pitch_dy_m, pitch_len_m, pitch_wid_m, pitch_rot_deg = _estimate_pitch_geometry(pre_active_xy)
+    eff_pitch_len = float(pitch_len_override_m) if pitch_len_override_m is not None else pitch_len_m
+    is_small_sided = eff_pitch_len < SMALL_SIDED_PITCH_MAX_LEN_M
+    hsr_thresh = SMALL_SIDED_HSR_SPEED_MPS if is_small_sided else HSR_SPEED_MPS
+    sprint_thresh = SMALL_SIDED_SPRINT_SPEED_MPS if is_small_sided else SPRINT_SPEED_MPS
+    accel_thresh = SMALL_SIDED_ACCEL_MPS2 if is_small_sided else 2.0
+    sprint_min_dur = 0.8 if is_small_sided else 1.0
+
+    # Velocity smoothing ONLY across valid non-dropped GPS samples (never blend spd=0.0 from dropped spikes!)
+    use_doppler = doppler_used >= max(5, int(n * 0.5))
+    w_side = 0.15 if use_doppler else 0.25
+    w_mid = 1.0 - 2.0 * w_side
     raw_spds = [x[3] for x in cleaned]
-    smooth_spds: list[float] = []
+    smooth_spds: list[float] = [0.0] * n
     for i in range(n):
-        if i == 0 or i == n - 1:
-            smooth_spds.append(raw_spds[i])
+        if cleaned[i][1] is None:
+            smooth_spds[i] = 0.0
+            continue
+        if (
+            0 < i < n - 1
+            and cleaned[i - 1][1] is not None
+            and cleaned[i + 1][1] is not None
+            and (cleaned[i][0] - cleaned[i - 1][0]) <= 3.0
+            and (cleaned[i + 1][0] - cleaned[i][0]) <= 3.0
+        ):
+            smooth_spds[i] = w_side * raw_spds[i - 1] + w_mid * raw_spds[i] + w_side * raw_spds[i + 1]
         else:
-            smooth_spds.append(0.25 * raw_spds[i - 1] + 0.50 * raw_spds[i] + 0.25 * raw_spds[i + 1])
+            smooth_spds[i] = raw_spds[i]
 
     total_dist_m = 0.0
     hsr_m = 0.0
@@ -856,33 +1056,52 @@ def analyze_gpx_bytes(
     last_acc_t = -10.0
     last_dec_t = -10.0
     active_xy_spd: list[tuple[float, float, float]] = []
+    total_energy_j_kg = 0.0
+    hmpd_m = 0.0
+    vhmpd_m = 0.0
+    active_powers: list[tuple[float, float]] = []
 
     for i, (el, lat, lon, spd, hr) in enumerate(cleaned):
         if not active_mask[i]:
             in_sprint = False
             sp_dur = 0.0
             continue
-        dt_s = max(0.2, min(5.0, (el - cleaned[i - 1][0]) if i > 0 else 1.0))
+        raw_dt = (el - cleaned[i - 1][0]) if i > 0 else 1.0
+        # On signal dropout / pause gaps (>5s), do NOT fabricate 5s of distance, sprints, or metabolic power
+        is_gap = i > 0 and raw_dt > 5.0
+        if is_gap:
+            in_sprint = False
+            sp_dur = 0.0
+            dt_s = 0.0
+        else:
+            dt_s = max(0.05, min(5.0, raw_dt))
+
+        if hr is not None and dt_s > 0.0:
+            hr_pairs.append((hr, dt_s))
+        if lat is None or lon is None:
+            # Dropped GPS teleport point: never feed spd=0 into acceleration or metabolic power
+            in_sprint = False
+            sp_dur = 0.0
+            continue
+
         sm_spd = smooth_spds[i]
         active_sec += dt_s
         if sm_spd >= MOVING_SPEED_MPS:
             moving_sec += dt_s
-        if hr is not None:
-            hr_pairs.append((hr, dt_s))
         d_m = spd * dt_s
         total_dist_m += d_m
-        if sm_spd > max_spd:
+        if not is_gap and i > 0 and sm_spd > max_spd:
             max_spd = sm_spd
         is_h1 = i <= mid_split
-        if sm_spd >= HSR_SPEED_MPS:
+        if sm_spd >= hsr_thresh:
             hsr_m += d_m
             if is_h1:
                 h1_hsr += d_m
             else:
                 h2_hsr += d_m
-        if sm_spd >= SPRINT_SPEED_MPS:
+        if sm_spd >= sprint_thresh and not is_gap:
             sp_dur += dt_s
-            if not in_sprint and sp_dur >= 1.0:
+            if not in_sprint and sp_dur >= sprint_min_dur:
                 in_sprint = True
                 if is_h1:
                     h1_sp += 1
@@ -891,27 +1110,55 @@ def analyze_gpx_bytes(
         else:
             in_sprint = False
             sp_dur = 0.0
-        if i > 0 and active_mask[i - 1] and 0.4 <= dt_s <= 2.5:
-            acc = (sm_spd - smooth_spds[i - 1]) / dt_s
-            if 0.6 <= acc <= MAX_HUMAN_ACCEL_MPS2:
-                pos_accels.append(acc)
-                if smooth_spds[i - 1] <= 2.8 and acc >= 1.0:
-                    launch_accels.append(acc)
-            if MAX_HUMAN_ACCEL_MPS2 >= acc >= 2.0 and el - last_acc_t >= 2.5:
-                accels += 1
-                last_acc_t = el
-            elif -MAX_HUMAN_ACCEL_MPS2 <= acc <= -2.0 and el - last_dec_t >= 2.5:
-                decels += 1
-                last_dec_t = el
-        if lat is not None and lon is not None:
-            ex = (lon - c_lon) * m_lon
-            ny = (lat - c_lat) * m_lat
-            active_xy_spd.append((ex, ny, sm_spd))
 
-    # Estimate pitch rectangle & orientation from active GPS footprint
-    pitch_dx_m, pitch_dy_m, pitch_len_m, pitch_wid_m, pitch_rot_deg = _estimate_pitch_geometry(
-        [(p[0], p[1]) for p in active_xy_spd]
-    )
+        acc_for_power = 0.0
+        if i > 0 and not is_gap:
+            # Find nearest prior valid sample with 0.4 <= dt <= 2.5s (1 sample back on 1 Hz; ~5 samples on 10 Hz!)
+            prev_i: int | None = None
+            for back in range(i - 1, max(-1, i - 35), -1):
+                if not active_mask[back]:
+                    break
+                if back + 1 <= i and (cleaned[back + 1][0] - cleaned[back][0]) > 5.0:
+                    break
+                if cleaned[back][1] is None:
+                    # Do not differentiate across a dropped GPS spike
+                    break
+                dt_win = el - cleaned[back][0]
+                if dt_win > 2.5:
+                    break
+                if dt_win >= 0.4:
+                    prev_i = back
+                    break
+            if prev_i is not None:
+                dt_acc = el - cleaned[prev_i][0]
+                v_cur_a = raw_spds[i] if use_doppler else sm_spd
+                v_prev_a = raw_spds[prev_i] if use_doppler else smooth_spds[prev_i]
+                acc = (v_cur_a - v_prev_a) / dt_acc
+                if abs(acc) <= MAX_HUMAN_ACCEL_MPS2:
+                    acc_for_power = acc
+                    if acc >= 0.6:
+                        pos_accels.append(acc)
+                        if v_prev_a <= 2.8 and acc >= 1.0:
+                            launch_accels.append(acc)
+                    if acc >= accel_thresh and el - last_acc_t >= 2.5:
+                        accels += 1
+                        last_acc_t = el
+                    elif acc <= -accel_thresh and el - last_dec_t >= 2.5:
+                        decels += 1
+                        last_dec_t = el
+
+        if dt_s > 0.0:
+            p_wkg = _metabolic_power_wkg(sm_spd, acc_for_power)
+            total_energy_j_kg += p_wkg * dt_s
+            active_powers.append((el, p_wkg))
+            if p_wkg >= 20.0:
+                hmpd_m += d_m
+            if p_wkg >= 35.0:
+                vhmpd_m += d_m
+
+        ex = (lon - c_lon) * m_lon
+        ny = (lat - c_lat) * m_lat
+        active_xy_spd.append((ex, ny, sm_spd))
 
     # Downsample ENU track to <= 500 points for instant browser satellite rendering & live recalibration
     max_pts = 500
@@ -952,6 +1199,36 @@ def analyze_gpx_bytes(
     else:
         launch_accel_mps2 = peak_accel_mps2
 
+    avg_power_wkg = total_energy_j_kg / max(1.0, active_sec)
+    contig_pair_powers = [
+        0.5 * (active_powers[k][1] + active_powers[k - 1][1])
+        for k in range(1, len(active_powers))
+        if 0.0 < (active_powers[k][0] - active_powers[k - 1][0]) <= 2.5
+    ]
+    if contig_pair_powers:
+        peak_power_wkg = max(contig_pair_powers)
+    elif active_powers:
+        peak_power_wkg = max(p for _, p in active_powers)
+    else:
+        peak_power_wkg = 0.0
+    hmpd_int = int(round(hmpd_m))
+    vhmpd_int = int(round(vhmpd_m))
+    metabolic_obj = {
+        "pitch_mode": "small_sided" if is_small_sided else "full_pitch",
+        "hsr_thresh_kmh": round(hsr_thresh * 3.6, 1),
+        "sprint_thresh_kmh": round(sprint_thresh * 3.6, 1),
+        "accel_thresh_mps2": accel_thresh,
+        "speed_source": "doppler_gpx" if use_doppler else "position_diff",
+        "avg_power_wkg": round(avg_power_wkg, 2),
+        "peak_power_wkg": round(peak_power_wkg, 1),
+        "hmpd_m": hmpd_int,
+        "vhmpd_m": vhmpd_int,
+        "total_energy_kj_kg": round(total_energy_j_kg / 1000.0, 2),
+        "metabolic_kcal": round(total_energy_j_kg * float(body_mass_kg) / 4184.0, 1),
+        "dup_ts_dropped": dup_ts_dropped,
+        "acc_dropped": acc_dropped,
+    }
+
     moving_min = round(moving_sec / 60.0, 1)
     geo_obj = {
         "center_lat": round(c_lat, 6),
@@ -988,6 +1265,10 @@ def analyze_gpx_bytes(
     gps_valid_pct = round(100.0 * (len(pts) - gps_dropped) / len(pts), 1)
 
     degs: list[str] = []
+    if dup_ts_dropped:
+        degs.append(f"已去重 {dup_ts_dropped} 个同秒重复 GPS 点")
+    if acc_dropped:
+        degs.append(f"已过滤 {acc_dropped} 个低精度 (>25m) GPS 点")
     if gps_dropped:
         degs.append(f"已拦截 {gps_dropped} 个 GPS 漂移异常点")
     if hr_dropped:
@@ -1005,10 +1286,10 @@ def analyze_gpx_bytes(
         cardio = active_min * 1.15
         load_method = "GPS 时长估算 (无心率)"
 
-    mech = (hsr_int / 10.0) * 0.72 + (accels + decels) * 1.15 + sprint_cnt * 1.8
+    mech = (hsr_int / 10.0) * 0.55 + (hmpd_int / 10.0) * 0.35 + (accels + decels) * 1.15 + sprint_cnt * 1.8
     total_load = round(0.55 * cardio + 0.45 * mech, 1)
     high_hr_min = hr_zones["Z4 阈值"] + hr_zones["Z5 极限"]
-    burnout = int(max(42, min(99, round(54 + 18 * (dist_km / 6.5) + 12 * (hsr_int / 700.0) + min(12, high_hr_min * 0.35)))))
+    burnout = int(max(42, min(99, round(54 + 18 * (dist_km / 6.5) + 12 * (max(hsr_int, hmpd_int) / 700.0) + min(12, high_hr_min * 0.35)))))
     burst = int(max(45, min(99, round(55 + min(28, sprint_cnt * 1.4) + min(16, accels * 0.35)))))
     stamina = int(max(45, min(99, round(92 - drop_pct * 0.75))))
     conf_score = int(round(0.65 * gps_valid_pct + 0.35 * (hr_valid_pct if hr_total else gps_valid_pct)))
@@ -1019,9 +1300,11 @@ def analyze_gpx_bytes(
     sid = "gpx_" + hashlib.sha256(raw_bytes).hexdigest()[:12]
     clean_title = title.strip() or f"{date_str[5:]} 球赛 ({Path(filename).stem[:14]})"
 
+    mode_tag = "小场模式" if is_small_sided else "标准场"
     summary = (
-        f"跑动 {dist_km:.2f}km（纯移动 {moving_min:.0f}分 / 在场 {active_min:.0f}分），"
+        f"跑动 {dist_km:.2f}km（纯移动 {moving_min:.0f}分 / 在场 {active_min:.0f}分，{mode_tag}），"
         f"最大速度 {round(max_spd * 3.6, 1)}km/h，启动峰值 {peak_accel_mps2:.2f}m/s²，"
+        f"高代谢跑 {hmpd_int}m（峰值 {peak_power_wkg:.1f}W/kg），"
         f"覆盖球场 {coverage_pct:.0f}%（{covered_area_m2}m²）。"
     )
 
@@ -1049,6 +1332,7 @@ def analyze_gpx_bytes(
         "coverage_pct": coverage_pct,
         "covered_area_m2": covered_area_m2,
         "geo": geo_obj,
+        "metabolic": metabolic_obj,
         "burnout": burnout,
         "burst": burst,
         "stamina": stamina,
@@ -1178,9 +1462,16 @@ def build_quick_match_from_band_hr(
     }
 
 
-def compute_28d_load_trend(matches: list[dict[str, Any]], *, tz: ZoneInfo) -> dict[str, Any]:
-    """Compute real 7d vs 28d EWMA load trend from stored matches."""
-    if not matches:
+def compute_28d_load_trend(
+    matches: list[dict[str, Any]],
+    *,
+    tz: ZoneInfo,
+    extra_sessions: list[dict[str, Any]] | None = None,
+    as_of_date: str | None = None,
+) -> dict[str, Any]:
+    """Compute real 7d vs 28d EWMA load trend across football matches + optional multi-sport sessions."""
+    extras = list(extra_sessions or [])
+    if not matches and not extras:
         return {
             "acute_7d": 0.0,
             "chronic_28d": 0.0,
@@ -1188,13 +1479,25 @@ def compute_28d_load_trend(matches: list[dict[str, Any]], *, tz: ZoneInfo) -> di
             "label": "暂无真实球赛负荷",
             "expl": "上传一场 GPX 轨迹或点击「补录一场球」后，自动建立 28 天个人负荷常态。",
             "consecutive_high": 0,
+            "sessions_28d": 0,
+            "active_days_28d": 0,
+            "multisport": False,
             "history": [],
         }
 
-    today_local = datetime.now(timezone.utc).astimezone(tz).date()
+    if as_of_date:
+        today_local = datetime.strptime(as_of_date, "%Y-%m-%d").date()
+    else:
+        today_local = datetime.now(timezone.utc).astimezone(tz).date()
     daily = [0.0] * 29  # 0 = 28d ago ... 28 = today
     recent_list: list[dict[str, Any]] = []
+    match_ranges: list[tuple[int, int]] = []
+
     for m in reversed(matches):
+        st_m = int(m.get("start_ts_ms") or 0)
+        en_m = int(m.get("end_ts_ms") or 0)
+        if st_m > 0 and en_m > st_m:
+            match_ranges.append((st_m, en_m))
         try:
             d = datetime.strptime(m["date"], "%Y-%m-%d").date()
         except ValueError:
@@ -1206,6 +1509,7 @@ def compute_28d_load_trend(matches: list[dict[str, Any]], *, tz: ZoneInfo) -> di
                 {
                     "date": m["date"],
                     "title": m["title"],
+                    "sport": "football",
                     "total": round(float(m["total_load"]), 1),
                     "cardio": round(float(m["cardio_load"]), 1),
                     "mech": round(float(m["mech_load"]), 1),
@@ -1213,23 +1517,56 @@ def compute_28d_load_trend(matches: list[dict[str, Any]], *, tz: ZoneInfo) -> di
                 }
             )
 
+    used_extra = False
+    for ex in extras:
+        st_e = int(ex.get("start_ts_ms") or 0)
+        en_e = int(ex.get("end_ts_ms") or 0)
+        # Anti-double-count: skip multi-sport session if overlapping an existing football match (±10 min)
+        if st_e > 0 and en_e > st_e and any(st_e <= b + 600_000 and en_e >= a - 600_000 for a, b in match_ranges):
+            continue
+        try:
+            d = datetime.strptime(str(ex["date"]), "%Y-%m-%d").date()
+        except (KeyError, ValueError):
+            continue
+        days_ago = (today_local - d).days
+        load_val = float(ex.get("total_load") or 0.0)
+        if 0 <= days_ago <= 28 and load_val > 0.0:
+            daily[28 - days_ago] += load_val
+            used_extra = True
+            recent_list.append(
+                {
+                    "date": str(ex["date"]),
+                    "title": str(ex.get("title") or "综合训练"),
+                    "sport": str(ex.get("sport") or "workout"),
+                    "total": round(load_val, 1),
+                    "cardio": round(float(ex.get("cardio_load") or load_val), 1),
+                    "mech": round(float(ex.get("mech_load") or 0.0), 1),
+                    "burnout": int(ex.get("burnout") or 50),
+                }
+            )
+
+    recent_list.sort(key=lambda x: x["date"])
+
     la, lc = 2.0 / 8.0, 2.0 / 29.0
     ea, ec = daily[0], daily[0]
     for v in daily[1:]:
         ea = v * la + ea * (1.0 - la)
         ec = v * lc + ec * (1.0 - lc)
 
-    acute_7d = round(ea * 7.0, 1)
-    chronic_28d = round(max(1.0, ec * 7.0), 1)
-    ratio = round(acute_7d / chronic_28d, 2) if sum(daily) > 0 else 1.0
+    has_recent = sum(daily) > 0.0
+    active_days_28d = len({x["date"] for x in recent_list})
+    acute_7d = round(ea * 7.0, 1) if has_recent else 0.0
+    chronic_28d = round(max(1.0, ec * 7.0), 1) if has_recent else 0.0
+    ratio = round(acute_7d / chronic_28d, 2) if (has_recent and chronic_28d > 0) else 1.0
     delta_pct = int(round((ratio - 1.0) * 100))
+    unit_noun = "次综合训练" if used_extra else "场真实球赛"
 
-    if len(recent_list) < 2:
+    if len(recent_list) < 3 or active_days_28d < 3:
         label = "基线积累中"
-        expl = f"近 28 天已记录 {len(recent_list)} 场真实球赛，累计 3 场以上后常态对比会更稳。"
+        expl = f"近 28 天已记录 {len(recent_list)} {unit_noun}（{active_days_28d} 个训练日），累计满 3 个训练日后常态对比会更稳。"
     elif ratio >= 1.25:
         label = "近期负荷明显上冲"
-        expl = f"近 7 天负荷比你过去一个月常态高 +{delta_pct}%，下一场前建议预留 48–72 小时恢复窗口。"
+        expl = f"近 7 天负荷比你过去一个月常态高 +{delta_pct}%，下一次高强度前建议预留 48–72 小时恢复窗口。"
     elif ratio >= 1.08:
         label = "近期负荷温和上升"
         expl = f"近 7 天负荷略高于过去一个月常态（{delta_pct:+d}%），处于良性加量区间。"
@@ -1246,18 +1583,25 @@ def compute_28d_load_trend(matches: list[dict[str, Any]], *, tz: ZoneInfo) -> di
         "ratio": ratio,
         "label": label,
         "expl": expl,
+        "sessions_28d": len(recent_list),
+        "active_days_28d": active_days_28d,
+        "multisport": used_extra,
         "history": recent_list[-12:],
     }
 
 
 def scan_football_inbox(inbox_dir: Path, fb_store: FootballStore, *, tz: ZoneInfo) -> list[dict[str, Any]]:
-    """Auto-ingest any .gpx files dropped into <data_dir>/football_inbox/."""
+    """Auto-ingest any new .gpx files dropped into <data_dir>/football_inbox/ without overwriting existing matches."""
     if not inbox_dir.is_dir():
         return []
     imported: list[dict[str, Any]] = []
     for p in sorted(inbox_dir.glob("*.gpx")):
         try:
-            rec = analyze_gpx_bytes(p.read_bytes(), filename=p.name, tz=tz)
+            raw = p.read_bytes()
+            sid = "gpx_" + hashlib.sha256(raw).hexdigest()[:12]
+            if fb_store.has_session_id(sid):
+                continue
+            rec = analyze_gpx_bytes(raw, filename=p.name, tz=tz)
             imported.append(fb_store.upsert_match(rec))
         except Exception:
             continue
