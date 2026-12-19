@@ -527,6 +527,9 @@
 2. **Garmin Forerunner 935 硬件锁边界**：原厂固件与 Connect IQ 封锁第三方读取陀螺仪，软件侧最高可挖掘 `25 Hz 3 轴加速度 + 1 Hz GPS + 外接 BLE 0x180D 心率 + HRV`；完整 10Hz GNSS + 100Hz 6 轴高动态运动需留给 Phase 3 便携 Pod。
 
 ### 2. 下一阶段改进方案（详见 [docs/PRO_SPORTS_TELEMETRY_ROADMAP.md](docs/PRO_SPORTS_TELEMETRY_ROADMAP.md)）
+- **优先待办（前端交互与信息架构二次重构）**：
+  1. 一体化健康检视台（`/app/health/`）的后端多用户隔离、服务内置通用 Agent 解读指引（MCP `instructions` + `health://guide/interpretation` Resource + HTTP `/api/agent/interpretation-guide`）及宿主 App `v1.5.17` 路由已收口上线；
+  2. **待办**：结合手机端与桌面端实机使用体验，对前端交互动线、信息层级、移动端手势与高频录入流程做二次重构（视觉原型与演示截图继续严格仅使用模拟数据，不动现有后端接口与隔离契约）。
 - **Phase 1（旧 FR935 数据线到货即执行）**：
   1. 挂载 FR935 原机存储全量扫描并增量补齐官网导出包遗漏的原始 `.FIT`；
   2. 侧载自研极简 25 Hz CIQ 录制器，在同一场跑步与变向冲刺中实测手腕 vs 上臂 25 Hz 去噪下限，并验证外接小米手环 11 BLE 心率广播。
