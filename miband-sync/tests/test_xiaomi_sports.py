@@ -932,6 +932,204 @@ def test_audit_v2_xiaomi_sports_fixes(tmp_path: Path) -> None:
     assert tel_swim["totalDistanceM"] == 72.0
 
 
+def test_v3_gps_coverage_integral_and_authoritative_exercise_other(tmp_path: Path) -> None:
+    """v3 regressions: Major-2 good_acc bounded coverage (0.2Hz, indoor junk, all-junk trap) & Minor-3 exercise_other."""
+    from miband_sync.raw_store import SportWorkoutRow
+    from miband_sync.xiaomi_sports import parse_workout_gps_with_samples
+
+    st_sec = 1797700000
+
+    def _build_custom_gps_v2(pts_spec: list[tuple[int, float, float, float, float]]) -> tuple[bytes, bytes]:
+        flags = (1 << 7) | (0x16 << 2) | 2
+        fid_b = struct.pack("<IbBB", st_sec, 32, 2, flags)
+        body = bytearray(fid_b + b"\x00\x01")
+        for ts_s, lat, lon, acc_m, spd_mps in pts_spec:
+            spd_raw = (int(round(spd_mps * 10.0)) << 4) & 0xFFF0
+            body += struct.pack("<IfffH", ts_s, lon, lat, acc_m, spd_raw)
+        return fid_b, _with_crc(bytes(body))
+
+    # 1) Mode 1: 0.2 Hz full-session valid GPS (every 5s for 1800s -> 361 valid pts) MUST qualify (>=85%)
+    pts_02hz = [(st_sec + i * 5, 39.93 + i * 0.000065, 116.447, 3.0, 1.44) for i in range(361)]
+    fid_b1, raw_g1 = _build_custom_gps_v2(pts_02hz)
+    row_02hz, _, _, st_02hz = parse_workout_gps_with_samples(ActivityFileId.from_bytes(fid_b1), raw_g1, device_id="d1")
+    assert row_02hz is not None
+    assert st_02hz["validGpsCoverageSec"] == 1800
+    assert row_02hz.gps_valid_sec == 1800
+    assert row_02hz.duration_sec == 1800
+    assert row_02hz.speed_max_kmh is not None and row_02hz.speed_max_kmh < 7.0
+
+    # Both Summary->GPS and GPS->Summary arrival orders overwrite cold-start Summary 26.8 km/h!
+    for order in ("sum_first", "gps_first"):
+        db_m1 = HealthRawStore(tmp_path / f"m1_{order}.db")
+        sum_row = SportWorkoutRow(
+            device_id="d1", start_ts_ms=st_sec * 1000, end_ts_ms=(st_sec + 1800) * 1000,
+            duration_sec=1800, file_subtype=0x16, xiaomi_type=2, exercise_type="walking", title="户外健走",
+            distance_m=2600, speed_max_kmh=26.8, has_gps=0, source="sum",
+        )
+        seq = [sum_row, row_02hz] if order == "sum_first" else [row_02hz, sum_row]
+        for item in seq:
+            db_m1.upsert_sport_workouts([item])
+        w1 = db_m1.list_sport_workouts("d1")[0]
+        assert w1["speed_max_kmh"] < 7.0, f"0.2 Hz valid GPS failed to override 26.8 in {order}"
+
+    # 2) Mode 2: 60s outdoor + 1535s indoor accM=300m junk + 5s outdoor MUST NOT fake 85% coverage or wipe distance
+    pts_junk = (
+        [(st_sec + s, 39.93 + s * 0.000012, 116.447, 3.0, 1.3) for s in range(60)]
+        + [(st_sec + s, 39.93 + 60 * 0.000012 + (s % 2) * 0.0005, 116.447, 300.0, 0.0) for s in range(60, 1595)]
+        + [(st_sec + s, 39.93 + 60 * 0.000012 + (s - 1595) * 0.000012, 116.447, 3.0, 1.3) for s in range(1595, 1600)]
+    )
+    fid_b2, raw_g2 = _build_custom_gps_v2(pts_junk)
+    row_junk, _, _, st_junk = parse_workout_gps_with_samples(ActivityFileId.from_bytes(fid_b2), raw_g2, device_id="d1")
+    assert row_junk is not None
+    assert st_junk["validGpsCoverageSec"] == 63  # 59s + 4s (1536s dropout contributes 0s!)
+    assert row_junk.gps_valid_sec == 63
+
+    # 3) All-indoor accM=300m trap (len(good_acc) == 0 -> work=dedup fallback MUST yield validGpsCoverageSec == 0
+    #    AND suppress spiderweb distance_m / speed_max_kmh completely even if Summary lacks them!)
+    pts_all_junk = [(st_sec + s, 39.93 + (s % 2) * 0.0004, 116.447, 300.0, 0.0) for s in range(1600)]
+    fid_b3, raw_g3 = _build_custom_gps_v2(pts_all_junk)
+    row_all_junk, _, _, st_all_junk = parse_workout_gps_with_samples(ActivityFileId.from_bytes(fid_b3), raw_g3, device_id="d1")
+    assert row_all_junk is not None
+    assert st_all_junk["validGpsCoverageSec"] == 0
+    assert row_all_junk.gps_valid_sec == 0
+    assert row_all_junk.distance_m is None and row_all_junk.speed_max_kmh is None
+
+    # 3b) Dedicated gps_valid_sec prevents revised Summary 2 from being blocked after partial GPS + Summary 1!
+    db_rev = HealthRawStore(tmp_path / "m2_revised_sum.db")
+    db_rev.upsert_sport_workouts([
+        SportWorkoutRow(
+            device_id="d1", start_ts_ms=st_sec * 1000, end_ts_ms=(st_sec + 1600) * 1000,
+            duration_sec=1600, file_subtype=0x16, xiaomi_type=2, exercise_type="walking", title="户外健走",
+            distance_m=None, speed_max_kmh=None, has_gps=0, source="sum1",
+        ),
+        row_junk,  # gps_valid_sec=63 (<85% of 1600)
+    ])
+    db_rev.upsert_sport_workouts([
+        SportWorkoutRow(
+            device_id="d1", start_ts_ms=st_sec * 1000, end_ts_ms=(st_sec + 1600) * 1000,
+            duration_sec=1600, file_subtype=0x16, xiaomi_type=2, exercise_type="walking", title="户外健走",
+            distance_m=4200, speed_max_kmh=11.2, has_gps=0, source="sum2",
+        )
+    ])
+    w_rev = db_rev.list_sport_workouts("d1")[0]
+    assert w_rev["distance_m"] == 4200 and w_rev["speed_max_kmh"] == 11.2
+
+    # 3c) denoise_gps_track single-point early return includes validGpsCoverageSec & smootherMode
+    _, st_one = denoise_gps_track([{"tsSec": st_sec, "lat": 39.93, "lon": 116.447, "accM": 3.0}])
+    assert st_one["validGpsCoverageSec"] == 0 and st_one["smootherMode"] == "kalman_rts"
+
+    # 3d) Cycle-2: Halftime-paused outdoor GPS (active_sec=300s, wall-clock 420s with 120s pause) MUST qualify >=85%
+    #     AND preserve Summary active_sec=300 (never inflated to 420s!)
+    pts_pause = (
+        [(st_sec + s, 39.93 + s * 0.000018, 116.447, 4.0, 2.0) for s in range(150)]
+        + [(st_sec + 270 + s, 39.93 + (150 + s) * 0.000018, 116.447, 4.0, 2.0) for s in range(150)]
+    )
+    fid_bp, raw_gp = _build_custom_gps_v2(pts_pause)
+    row_pause, _, _, _ = parse_workout_gps_with_samples(ActivityFileId.from_bytes(fid_bp), raw_gp, device_id="d1")
+    assert row_pause is not None and row_pause.gps_valid_sec == 298
+    for order in ("sum_first", "gps_first"):
+        db_p = HealthRawStore(tmp_path / f"pause_{order}.db")
+        sum_p = SportWorkoutRow(
+            device_id="d1", start_ts_ms=st_sec * 1000, end_ts_ms=(st_sec + 420) * 1000,
+            duration_sec=300, file_subtype=0x16, xiaomi_type=600, exercise_type="soccer", title="足球",
+            distance_m=1200, speed_max_kmh=34.0, has_gps=0, source="sum",
+        )
+        for item in ([sum_p, row_pause] if order == "sum_first" else [row_pause, sum_p]):
+            db_p.upsert_sport_workouts([item])
+        wp = db_p.list_sport_workouts("d1")[0]
+        assert wp["duration_sec"] == 300  # Active duration preserved, NOT inflated to 420s!
+        assert wp["speed_max_kmh"] < 15.0  # Valid paused GPS overrode 34.0 multipath spike!
+
+    # 3d-2) Cycle-3 Major #2: Legacy 0x01 v4 Summary (has_gps=0, xiaomi_type=None, active_sec=300) + paused GPS
+    for order in ("sum_first", "gps_first"):
+        db_p01 = HealthRawStore(tmp_path / f"pause01_{order}.db")
+        sum_p01 = SportWorkoutRow(
+            device_id="d1", start_ts_ms=st_sec * 1000, end_ts_ms=(st_sec + 420) * 1000,
+            duration_sec=300, file_subtype=0x01, xiaomi_type=None, exercise_type="running", title="户外跑步",
+            calories=320, hr_avg=156, distance_m=1200, speed_max_kmh=28.0, has_gps=0, source="sum_v4",
+        )
+        for item in ([sum_p01, row_pause] if order == "sum_first" else [row_pause, sum_p01]):
+            db_p01.upsert_sport_workouts([item])
+        wp01 = db_p01.list_sport_workouts("d1")[0]
+        assert wp01["duration_sec"] == 300 and wp01["speed_max_kmh"] < 15.0
+
+    # 3e) Cycle-2: Mixed 100s outdoor + 1700s indoor accM=300m MUST preserve full end_ts_ms (not truncate to 99s!)
+    pts_tail_junk = (
+        [(st_sec + s, 39.93 + s * 0.000012, 116.447, 4.0, 1.3) for s in range(100)]
+        + [(st_sec + s, 39.93 + (s % 2) * 0.0004, 116.447, 300.0, 0.0) for s in range(100, 1800)]
+    )
+    fid_bt, raw_gt = _build_custom_gps_v2(pts_tail_junk)
+    row_tail, _, _, _ = parse_workout_gps_with_samples(ActivityFileId.from_bytes(fid_bt), raw_gt, device_id="d1")
+    assert row_tail is not None
+    assert row_tail.gps_valid_sec == 99
+    assert row_tail.duration_sec == 1799
+    assert row_tail.end_ts_ms == (st_sec + 1799) * 1000
+
+    for label, g_row in (("mixed_junk", row_junk), ("all_junk", row_all_junk)):
+        for order in ("sum_first", "gps_first"):
+            db_m2 = HealthRawStore(tmp_path / f"m2_{label}_{order}.db")
+            sum_r = SportWorkoutRow(
+                device_id="d1", start_ts_ms=st_sec * 1000, end_ts_ms=(st_sec + 1600) * 1000,
+                duration_sec=1600, file_subtype=0x16, xiaomi_type=2, exercise_type="walking", title="户外健走",
+                distance_m=1850, speed_max_kmh=8.0, has_gps=0, source="sum",
+            )
+            for item in ([sum_r, g_row] if order == "sum_first" else [g_row, sum_r]):
+                db_m2.upsert_sport_workouts([item])
+            w2 = db_m2.list_sport_workouts("d1")[0]
+            assert w2["distance_m"] == 1850, f"Summary distance 1850 wiped under {label}/{order}: got {w2['distance_m']}"
+
+    # 4) Minor-3: 0x16 container with xiaomi_type=17 (Triathlon -> exercise_other) MUST trigger cross-batch re-denoise
+    #    and lift the 8.0 km/h walking speed cap (preserving ~25 km/h cycling leg!)
+    cfg = _cfg(tmp_path / "tri_cfg")
+    store_tri = HealthRawStore(cfg.raw_db_path)
+    tri_st = st_sec + 10000
+    # 60s of ~7.0 m/s (~25.2 km/h) cycling leg under subtype 0x16
+    lat_step = 7.0 / 111132.0
+    pts_tri = [(tri_st + s, 31.23 + s * lat_step, 121.47, 3.0, 7.0) for s in range(60)]
+    fid_tri_gps = struct.pack("<IbBB", tri_st, 32, 2, (1 << 7) | (0x16 << 2) | 2)
+    body_tg = bytearray(fid_tri_gps + b"\x00\x01")
+    for ts_s, lat, lon, acc_m, spd_mps in pts_tri:
+        body_tg += struct.pack("<IfffH", ts_s, lon, lat, acc_m, (int(round(spd_mps * 10.0)) << 4) & 0xFFF0)
+    raw_tri_gps = _with_crc(bytes(body_tg))
+
+    # Build 0x16 v9 Summary with xiaomi_type=17 (铁人三项 -> exercise_other)
+    fid_tri_sum = struct.pack("<IbBB", tri_st, 32, 9, (1 << 7) | (0x16 << 2) | 1)
+    sum_pay = bytearray(fid_tri_sum + b"\x00" + b"\x00" * 13)
+    sum_pay += struct.pack("<H", 17)  # xiaomi_type = 17 (Triathlon -> exercise_other)
+    sum_pay += struct.pack("<IIII", tri_st, tri_st + 60, 60, 60)
+    sum_pay += struct.pack("<I", 420)  # distance_m
+    sum_pay += struct.pack("<HH", 20, 18)  # cal
+    sum_pay += struct.pack("<III", 142, 140, 150)  # pace avg/max/min
+    sum_pay += struct.pack("<ff", 7.0, 7.2)  # speed avg/max (m/s)
+    sum_pay += struct.pack("<IHHHBBB", 0, 0, 0, 0, 150, 165, 130)
+    sum_pay += b"\x00" * 20
+    sum_pay += struct.pack("<fB", 2.0, 0) + struct.pack("<f", 1.0) + b"\x00" * 10
+    raw_tri_sum = _with_crc(bytes(sum_pay))
+
+    # Batch 1: GPS arrives BEFORE Summary -> defaults to 0x16 walking (8.0 km/h cap!)
+    ingest_mobile_raw_bins(
+        store_tri,
+        cfg,
+        [{"fileIdB64": base64.b64encode(fid_tri_gps).decode(), "dataB64": base64.b64encode(raw_tri_gps).decode()}],
+    )
+    w_before = store_tri.list_sport_workouts(cfg.device_id)[0]
+    assert w_before["exercise_type"] == "walking"
+    assert w_before["speed_max_kmh"] <= 8.1
+
+    # Batch 2: 01_16_01_v9 Summary (xiaomi_type=17 -> exercise_other) arrives -> MUST trigger cross-batch re-denoise!
+    ingest_mobile_raw_bins(
+        store_tri,
+        cfg,
+        [{"fileIdB64": base64.b64encode(fid_tri_sum).decode(), "dataB64": base64.b64encode(raw_tri_sum).decode()}],
+    )
+    w_after = store_tri.list_sport_workouts(cfg.device_id)[0]
+    assert w_after["exercise_type"] == "exercise_other"
+    assert w_after["title"] == "铁人三项"
+    assert w_after["speed_max_kmh"] >= 23.0  # Walking 8 km/h cap lifted!
+    assert store_tri.get_workout_exercise_type(cfg.device_id, tri_st * 1000) == "exercise_other"
+
+
+
 
 
 

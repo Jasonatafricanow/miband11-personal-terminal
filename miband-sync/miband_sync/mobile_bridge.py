@@ -1242,10 +1242,23 @@ def ingest_mobile_raw_bins(
         )
         parsed_files.append(pf)
         if fid.file_type == 1 and fid.detail_type == 1:
-            ex_s = next((sw.exercise_type for sw in pf.sport_workouts if sw.exercise_type != "exercise_other"), None)
+            # For multi-sport subtype 0x16, only treat exercise_type as authoritative when xiaomi_type is parsed
+            # (prevents an unknown future 0x16 layout defaulting to "walking" from masking DB's real soccer type!).
+            ex_s = next(
+                (
+                    sw.exercise_type
+                    for sw in pf.sport_workouts
+                    if sw.exercise_type
+                    and (
+                        sw.xiaomi_type is not None
+                        or (int(fid.subtype) != 0x16 and sw.exercise_type != "exercise_other")
+                    )
+                ),
+                None,
+            )
             if ex_s:
                 batch_summary_ex.append((int(fid.subtype), int(fid.ts_sec), str(ex_s)))
-                if ex_s not in ("walking", "hiking", "exercise_other"):
+                if ex_s not in ("walking", "hiking"):
                     redenoise_triggers.append(fid)
         elif fid.file_type == 1 and fid.detail_type == 0 and bool(pf.workout_details):
             batch_details_list.append((int(fid.subtype), int(fid.ts_sec), dict(pf.workout_details)))
@@ -1321,6 +1334,44 @@ def ingest_mobile_raw_bins(
                         shutil.copy2(gp, dest)
         except Exception as exc:
             logger.debug("Soccer GPX auto-copy skipped: %s", exc)
+    # Upgrade any pending HR-less or 1-min-fallback matches (e.g. FR935 `.fit` uploaded before Mi Band `00_v9` sync)
+    if counts.get("sport_workouts") or counts.get("sport_workout_samples") or counts.get("activity_minutes"):
+        try:
+            from .football_bridge import get_football_store
+
+            fb_path = config.data_dir / "football.db"
+            if fb_path.is_file():
+                ts_cands: list[int] = []
+                for pf in parsed_files:
+                    for sw in getattr(pf, "sport_workouts", ()) or ():
+                        if getattr(sw, "start_ts_ms", None):
+                            ts_cands.append(int(sw.start_ts_ms))
+                        if getattr(sw, "end_ts_ms", None):
+                            ts_cands.append(int(sw.end_ts_ms))
+                    sws_list = getattr(pf, "sport_workout_samples", ()) or ()
+                    if sws_list:
+                        sws_ts = [int(s.ts_sec) * 1000 for s in sws_list if getattr(s, "ts_sec", None)]
+                        if sws_ts:
+                            ts_cands.append(min(sws_ts))
+                            ts_cands.append(max(sws_ts))
+                    for am in getattr(pf, "activity_minutes", ()) or ():
+                        if getattr(am, "ts_ms", None):
+                            ts_cands.append(int(am.ts_ms))
+                now_ms = int(time.time() * 1000)
+                min_bf_ms = min(min(ts_cands) - 3_600_000, now_ms - 48 * 3_600_000) if ts_cands else (now_ms - 48 * 3_600_000)
+                max_bf_ms = max(max(ts_cands) + 3_600_000, now_ms + 3_600_000) if ts_cands else 0
+                rhr_bf, hrmax_bf = resolve_personal_hrr_baseline(store, config.device_id)
+                get_football_store(config).backfill_pending_match_hr(
+                    store,
+                    device_id=config.device_id,
+                    tz=config.tzinfo,
+                    min_ts_ms=max(0, min_bf_ms),
+                    max_ts_ms=max_bf_ms,
+                    hr_rest=rhr_bf,
+                    hr_max=hrmax_bf,
+                )
+        except Exception as exc:
+            logger.debug("Pending football match HR backfill skipped: %s", exc)
     affected = list(counts.get("affected_dates") or [])
     # Automatically optimize/calibrate any newly settled raw firmware sleep sessions using our
     # PSG-calibrated HMM + 1 Hz motion + 10 ms IBI engine BEFORE returning to the phone bridge so
@@ -3101,20 +3152,28 @@ def ingest_garmin_fit_upload(
     # Pull Mi Band 11 HR fallback when FIT has no HR (e.g., watch worn over sleeve without BLE HR broadcast)
     hr_from_fit = [r.hr for r in parsed.records if r.hr is not None]
     band_hr_map: dict[int, int] = {}
+    band_hr_is_1hz = False
     if len(hr_from_fit) < max(5, len(parsed.records) // 5):
+        min_1hz_samples = max(5, int(dur_sec * 0.25))
         try:
             with store._connect() as conn:
-                for row in conn.execute(
+                s_hr_rows = conn.execute(
                     """
-                    SELECT ts_sec, heart_rate FROM sport_workout_samples
+                    SELECT ts_sec, CAST(ROUND(AVG(heart_rate)) AS INTEGER) AS heart_rate
+                    FROM sport_workout_samples
                     WHERE device_id = ? AND ts_sec >= ? AND ts_sec <= ?
                       AND heart_rate BETWEEN 40 AND 220
+                      AND source != 'garmin_935_fit'
+                    GROUP BY ts_sec
                     ORDER BY ts_sec ASC
                     """,
                     (config.device_id, int(st_sec) - 60, int(en_sec) + 60),
-                ).fetchall():
-                    band_hr_map[int(row["ts_sec"])] = int(row["heart_rate"])
-                if not band_hr_map:
+                ).fetchall()
+                if len(s_hr_rows) >= min_1hz_samples:
+                    for row in s_hr_rows:
+                        band_hr_map[int(row["ts_sec"])] = int(row["heart_rate"])
+                    band_hr_is_1hz = True
+                else:
                     for row in conn.execute(
                         """
                         SELECT ts_ms, heart_rate FROM activity_minutes
@@ -3125,6 +3184,8 @@ def ingest_garmin_fit_upload(
                         (config.device_id, st_ms - 60_000, en_ms + 60_000),
                     ).fetchall():
                         band_hr_map[int(row["ts_ms"]) // 1000] = int(row["heart_rate"])
+                    for row in s_hr_rows:
+                        band_hr_map[int(row["ts_sec"])] = int(row["heart_rate"])
         except Exception:
             band_hr_map = {}
 
@@ -3140,13 +3201,18 @@ def ingest_garmin_fit_upload(
     # 3. Build 1 Hz samples & optional GPX mirror
     gps_pts: list[tuple[int, float, float, float | None, float | None, int | None]] = []
     sample_rows: list[SportWorkoutSampleRow] = []
+    pro_sample_hrs: list[int | None] = []
     merged_hrs: list[int] = []
     max_spd_mps = 0.0
     for rec in parsed.records:
         ts_i = int(round(rec.ts_utc))
         hr_i = int(round(rec.hr)) if rec.hr is not None else _lookup_band_hr(ts_i)
+        # Never persist upsampled 1-minute passive HR into 1 Hz `sport_workout_samples`
+        # (prevents poisoning subsequent 1 Hz `00_v9` detection / `hr_resolution="1hz_band"` false lock!)
+        persisted_sample_hr = int(round(rec.hr)) if rec.hr is not None else (hr_i if band_hr_is_1hz else None)
         if hr_i is not None and 35 <= hr_i <= 225:
             merged_hrs.append(hr_i)
+        pro_sample_hrs.append(hr_i)
         spd = rec.speed_mps if (rec.speed_mps is not None and 0.0 <= rec.speed_mps <= 12.0) else None
         if spd is not None and spd > max_spd_mps:
             max_spd_mps = spd
@@ -3157,7 +3223,7 @@ def ingest_garmin_fit_upload(
                 device_id=config.device_id,
                 workout_start_ms=target_start_ms,
                 ts_sec=ts_i,
-                heart_rate=hr_i,
+                heart_rate=persisted_sample_hr,
                 cadence_spm=int(round(rec.cadence_spm)) if rec.cadence_spm is not None else None,
                 lat=rec.lat,
                 lon=rec.lon,
@@ -3222,12 +3288,12 @@ def ingest_garmin_fit_upload(
                 [
                     {
                         "ts_sec": sr.ts_sec,
-                        "heart_rate": sr.heart_rate,
+                        "heart_rate": hr_eff,
                         "cadence_spm": sr.cadence_spm,
                         "alt_m": sr.alt_m,
                         "speed_mps": sr.speed_mps,
                     }
-                    for sr in sample_rows
+                    for sr, hr_eff in zip(sample_rows, pro_sample_hrs)
                 ],
                 exercise_type=ex_type,
                 rhr_bpm=rhr_p,
@@ -3259,6 +3325,15 @@ def ingest_garmin_fit_upload(
         "pitchDetect": pitch_detect,
     }
     src_tag = "merged_garmin935_miband11" if (merged_with_band or bool(band_hr_map)) else "garmin_935_fit"
+    fit_gps_valid_sec = (
+        sum(
+            b[0] - a[0]
+            for a, b in zip(gps_pts, gps_pts[1:])
+            if 0 < (b[0] - a[0]) <= 15
+        )
+        if len(gps_pts) >= 5
+        else (int(overlap.get("gps_valid_sec") or 0) if overlap else 0)
+    )
     workout_row = SportWorkoutRow(
         device_id=config.device_id,
         start_ts_ms=target_start_ms,
@@ -3275,6 +3350,7 @@ def ingest_garmin_fit_upload(
         speed_max_kmh=round(max_spd_mps * 3.6, 1) if max_spd_mps > 0 else None,
         hr_zones_json=json.dumps(meta_blob, ensure_ascii=False),
         has_gps=1 if len(gps_pts) >= 5 else (int(overlap.get("has_gps") or 0) if overlap else 0),
+        gps_valid_sec=fit_gps_valid_sec,
         gpx_path=saved_gpx_path or (overlap.get("gpx_path") if overlap else None),
         source=src_tag,
     )
@@ -3297,7 +3373,16 @@ def ingest_garmin_fit_upload(
             raw_store=store,
             device_id=config.device_id,
         )
-        fb_match = fb.upsert_match(rec_fb)
+        rec_geo = dict(rec_fb.get("geo") or {})
+        rec_geo["source_path"] = f"raw_sports/{arch_path.name}"
+        rec_fb["geo"] = rec_geo
+        fb_match = fb.upsert_match(
+            rec_fb,
+            raw_bytes=raw_bytes,
+            filename=arch_path.name,
+            raw_store=store,
+            device_id=config.device_id,
+        )
 
     return {
         "ok": True,

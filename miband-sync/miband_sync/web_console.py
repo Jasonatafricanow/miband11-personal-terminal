@@ -29,6 +29,7 @@ from .football_bridge import build_football_dashboard_data, get_football_store
 from .football_store import (
     analyze_fit_bytes,
     analyze_gpx_bytes,
+    archive_raw_track_file,
     build_quick_match_from_band_hr,
     generate_demo_gpx_bytes,
 )
@@ -360,7 +361,22 @@ def make_console_handler(config: Config, store: HealthRawStore):
                             raw_store=store,
                             device_id=config.device_id,
                         )
-                        saved = fb.upsert_match(rec)
+                        try:
+                            rel_sp = archive_raw_track_file(
+                                config.data_dir, raw, start_ts_ms=int(rec["start_ts_ms"]), ext=".gpx"
+                            )
+                            rec_geo = dict(rec.get("geo") or {})
+                            rec_geo["source_path"] = rel_sp
+                            rec["geo"] = rec_geo
+                        except Exception as exc:
+                            logger.debug("GPX archive skipped for %s: %s", fname, exc)
+                        saved = fb.upsert_match(
+                            rec,
+                            raw_bytes=raw,
+                            filename=fname,
+                            raw_store=store,
+                            device_id=config.device_id,
+                        )
                         self._send_json(200, {"ok": True, "match": saved})
                     return
 
@@ -398,7 +414,22 @@ def make_console_handler(config: Config, store: HealthRawStore):
                             raw_store=store,
                             device_id=config.device_id,
                         )
-                        saved = fb.upsert_match(rec)
+                        try:
+                            rel_sp = archive_raw_track_file(
+                                config.data_dir, file_bytes, start_ts_ms=int(rec["start_ts_ms"]), ext=".gpx"
+                            )
+                            rec_geo = dict(rec.get("geo") or {})
+                            rec_geo["source_path"] = rel_sp
+                            rec["geo"] = rec_geo
+                        except Exception as exc:
+                            logger.debug("Mobile GPX archive skipped for %s: %s", fname, exc)
+                        saved = fb.upsert_match(
+                            rec,
+                            raw_bytes=file_bytes,
+                            filename=fname,
+                            raw_store=store,
+                            device_id=config.device_id,
+                        )
                         self._send_json(200, {"ok": True, "match": saved})
                     return
 
@@ -482,7 +513,22 @@ def make_console_handler(config: Config, store: HealthRawStore):
                         title="演示球赛 · 卫星校准测试",
                         tz=config.tzinfo,
                     )
-                    saved = fb.upsert_match(rec)
+                    try:
+                        rel_sp = archive_raw_track_file(
+                            config.data_dir, demo_bytes, start_ts_ms=int(rec["start_ts_ms"]), ext=".gpx"
+                        )
+                        rec_geo = dict(rec.get("geo") or {})
+                        rec_geo["source_path"] = rel_sp
+                        rec["geo"] = rec_geo
+                    except Exception as exc:
+                        logger.debug("Demo GPX archive skipped: %s", exc)
+                    saved = fb.upsert_match(
+                        rec,
+                        raw_bytes=demo_bytes,
+                        filename="demo_pitch.gpx",
+                        raw_store=store,
+                        device_id=config.device_id,
+                    )
                     self._send_json(200, {"ok": True, "match": saved})
                     return
 
@@ -499,6 +545,8 @@ def make_console_handler(config: Config, store: HealthRawStore):
                         tile_source=str(body.get("tile_source") or "gaode"),
                         pitch_name=str(body.get("pitch_name") or ""),
                         save_preset=bool(body.get("save_preset", True)),
+                        raw_store=store,
+                        device_id=config.device_id,
                     )
                     self._send_json(200, {"ok": True, "match": updated})
                     return

@@ -208,8 +208,6 @@ def build_football_dashboard_data(
 ) -> dict[str, Any]:
     """Assemble full structured dataset for the Porcelain Light NAS Web Console."""
     fb = get_football_store(config)
-    scan_football_inbox(config.data_dir / "football_inbox", fb, tz=config.tzinfo, raw_store=store, device_id=config.device_id)
-
     now_local = datetime.now(timezone.utc).astimezone(config.tzinfo)
     dates = store.list_all_dates(device_id=config.device_id)
     if as_of_date:
@@ -232,6 +230,32 @@ def build_football_dashboard_data(
             }
         )
     rhr_base = round(sum(rhr_vals) / len(rhr_vals), 1) if rhr_vals else None
+
+    # Only mutate football.db (backfill pending HR + scan inbox) on live dashboard requests (`as_of_date is None`)
+    # using consistent personal (hr_rest, hr_max) from `resolve_personal_hrr_baseline`, so historical `as_of_date`
+    # queries remain strictly read-only and never compute TRIMP under stale historical baselines.
+    if as_of_date is None:
+        from .mobile_bridge import resolve_personal_hrr_baseline
+
+        rhr_p, hrmax_p = resolve_personal_hrr_baseline(store, config.device_id)
+        fb.backfill_pending_match_hr(
+            store,
+            device_id=config.device_id,
+            tz=config.tzinfo,
+            min_ts_ms=max(0, int((now_local - timedelta(days=7)).timestamp() * 1000)),
+            max_ts_ms=int((now_local + timedelta(hours=2)).timestamp() * 1000),
+            hr_rest=rhr_p,
+            hr_max=hrmax_p,
+        )
+        scan_football_inbox(
+            config.data_dir / "football_inbox",
+            fb,
+            tz=config.tzinfo,
+            raw_store=store,
+            device_id=config.device_id,
+            hr_rest=rhr_p,
+            hr_max=hrmax_p,
+        )
 
     sleep_h = latest_day.sleep_hours if latest_day else None
     deep_pct = latest_day.deep_sleep_pct if latest_day else None

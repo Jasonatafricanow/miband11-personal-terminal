@@ -947,7 +947,13 @@ def load_companion_sport_meta(
                 continue
             comp_fid = _decode_companion_fid(raw, p.name, file_id)
             w_row = parse_workout_summary(comp_fid, raw, device_id="_probe", source="_probe")
-            if w_row is not None and w_row.exercise_type and w_row.exercise_type != "exercise_other":
+            # Subtype 0x16 is Xiaomi's multi-sport container that defaults to "walking" when xiaomi_type is None;
+            # treat 0x16 as authoritative ONLY when xiaomi_type is explicitly parsed!
+            is_auth_meta = w_row is not None and bool(w_row.exercise_type) and (
+                w_row.xiaomi_type is not None
+                or (int(comp_fid.subtype) != SUBTYPE_OUTDOOR_WALKING_V2 and w_row.exercise_type != "exercise_other")
+            )
+            if is_auth_meta:
                 return str(w_row.exercise_type), str(w_row.title)
         except Exception as exc:
             logger.warning("Failed probing companion summary %s: %s", p.name, exc)
@@ -1715,8 +1721,10 @@ def denoise_gps_track(
     if len(points) < 2:
         return list(points), {
             "layerMode": "layer1_2_zupt" if (enable_zupt and steps_by_sec) else "layer1_acc_speed",
+            "smootherMode": "kalman_rts" if use_kalman_rts else "ma3",
             "rawPoints": len(points),
             "cleanPoints": len(points),
+            "validGpsCoverageSec": 0,
             "accDropped": 0,
             "stationaryClamped": 0,
             "reanchoredCount": 0,
@@ -1757,6 +1765,18 @@ def denoise_gps_track(
 
     good_acc = [p for p in dedup if p.get("accM") is None or float(p["accM"]) <= max_accuracy_m]
     acc_dropped = (len(dedup) - len(good_acc)) if len(good_acc) >= 2 else 0
+    # Integrate valid GPS coverage ONLY across points that genuinely passed Layer 1a accuracy filtering (`good_acc`),
+    # NEVER across the fallback `work = dedup` when all fixes are >max_accuracy_m indoor junk!
+    # Accumulate only adjacent intervals 0 < dt <= 15s so 0.2–1.0 Hz valid sparse tracks qualify while >15s indoor
+    # dropouts contribute 0s (never gifting 15 free seconds per dropout).
+    if len(good_acc) >= 2:
+        valid_gps_coverage_sec = 0
+        for ga, gb in zip(good_acc, good_acc[1:]):
+            dt_g = int(gb["tsSec"]) - int(ga["tsSec"])
+            if 0 < dt_g <= 15:
+                valid_gps_coverage_sec += dt_g
+    else:
+        valid_gps_coverage_sec = 0
     work = good_acc if len(good_acc) >= 2 else dedup
 
     # Layer 2: Zero-Cadence Stationary Anchor Clamping (ZUPT) + First-Valid-Fix Re-Anchor on Resume
@@ -2035,6 +2055,7 @@ def denoise_gps_track(
         "smootherMode": "kalman_rts" if use_kalman_rts else "ma3",
         "rawPoints": len(ordered),
         "cleanPoints": len(smoothed),
+        "validGpsCoverageSec": valid_gps_coverage_sec,
         "accDropped": acc_dropped,
         "stationaryClamped": stationary_clamped,
         "reanchoredCount": reanchored_count,
@@ -2117,24 +2138,27 @@ def parse_workout_gps_with_samples(
         return None, points, [], {}
 
     ex_type, title_cn = resolve_sport_meta(file_id.subtype, None)
-    if exercise_type_override and exercise_type_override != "exercise_other":
+    if exercise_type_override:
         ex_type = str(exercise_type_override)
-        matched_title = next(
-            (t for sl, t in XIAOMI_WORKOUT_TYPE_MAP.values() if sl == ex_type),
-            None,
-        ) or next(
-            (t for sl, t in SPORTS_SUBTYPE_DEFAULT_MAP.values() if sl == ex_type),
-            None,
-        )
-        if matched_title:
-            title_cn = matched_title
+        comp_ex, comp_title = load_companion_sport_meta(raw_dir, file_id)
+        if comp_ex == ex_type and comp_title:
+            title_cn = comp_title
+        else:
+            matched_title = next(
+                (t for sl, t in XIAOMI_WORKOUT_TYPE_MAP.values() if sl == ex_type),
+                None,
+            ) or next(
+                (t for sl, t in SPORTS_SUBTYPE_DEFAULT_MAP.values() if sl == ex_type),
+                None,
+            )
+            if matched_title:
+                title_cn = matched_title
     else:
         comp_ex, comp_title = load_companion_sport_meta(raw_dir, file_id)
         if comp_ex:
             ex_type = comp_ex
         if comp_title:
             title_cn = comp_title
-    raw_pts_before_denoise = len(points)
     stats: dict[str, Any] = {}
     eff_steps = steps_by_sec
     eff_cad = cadence_spm_by_sec
@@ -2150,6 +2174,11 @@ def parse_workout_gps_with_samples(
             eff_hr = comp_hr
         if eff_stride is None:
             eff_stride = comp_stride
+    # Capture full raw GPS time span BEFORE Layer 1a drops >25m indoor junk fixes so mixed outdoor+indoor
+    # tracks never truncate `end_ts_ms`/`raw_span_sec` to an early outdoor fragment and fake 100% coverage!
+    raw_start_sec = int(file_id.ts_sec) if file_id.ts_sec > 0 else min(int(p["tsSec"]) for p in points)
+    raw_end_sec = max(max(int(p["tsSec"]) for p in points), raw_start_sec + 1)
+
     if denoise:
         points, stats = denoise_gps_track(
             points,
@@ -2164,15 +2193,21 @@ def parse_workout_gps_with_samples(
         clean_max_kmh = float(stats["cleanMaxSpeedKmh"])
     else:
         points.sort(key=lambda p: p["tsSec"])
+        good_raw_pts = [p for p in points if p.get("accM") is None or float(p["accM"]) <= 25.0]
         dist_m = 0.0
-        for a, b in zip(points, points[1:]):
+        good_max_spd = 0.0
+        for a, b in zip(good_raw_pts, good_raw_pts[1:]):
             seg = _haversine_m(a["lat"], a["lon"], b["lat"], b["lon"])
             if seg < 250.0:
                 dist_m += seg
-        clean_max_kmh = round(max_spd_mps * 3.6, 2) if max_spd_mps > 0.2 else 0.0
+            if a.get("speedMps") is not None and 0.0 <= float(a["speedMps"]) < 45.0:
+                good_max_spd = max(good_max_spd, float(a["speedMps"]))
+        if good_raw_pts and good_raw_pts[-1].get("speedMps") is not None and 0.0 <= float(good_raw_pts[-1]["speedMps"]) < 45.0:
+            good_max_spd = max(good_max_spd, float(good_raw_pts[-1]["speedMps"]))
+        clean_max_kmh = round(good_max_spd * 3.6, 2) if good_max_spd > 0.2 else 0.0
 
-    start_sec = int(file_id.ts_sec) if file_id.ts_sec > 0 else points[0]["tsSec"]
-    end_sec = max(points[-1]["tsSec"], start_sec + 1)
+    start_sec = raw_start_sec
+    end_sec = max(raw_end_sec, points[-1]["tsSec"]) if points else raw_end_sec
 
     saved_gpx: str | None = None
     if gpx_dir is not None:
@@ -2186,20 +2221,33 @@ def parse_workout_gps_with_samples(
         saved_gpx = str(gpx_file)
 
     raw_span_sec = max(1, end_sec - start_sec)
-    # Count raw 1 Hz fixes BEFORE accM>25m outlier drops so full-session GPS tracks with overpass noise still qualify
-    gps_eff_dur_sec = min(raw_span_sec, max(1, raw_pts_before_denoise))
+    # Use bounded valid post-accM-filter GPS coverage integral (0 < dt <= 15s on good_acc points; 0 if <2 valid fixes)
+    # stored in dedicated `gps_valid_sec` (never overloading wall-clock `duration_sec`), AND suppress spiderweb
+    # distance/speed completely when <2 fixes passed Layer 1a accuracy filtering (`gps_valid_sec == 0`).
+    if denoise:
+        gps_valid_sec = min(raw_span_sec, max(0, int(stats.get("validGpsCoverageSec") or 0)))
+    else:
+        good_raw = [p for p in points if p.get("accM") is None or float(p["accM"]) <= 25.0]
+        cov_raw = 0
+        if len(good_raw) >= 2:
+            for ga, gb in zip(good_raw, good_raw[1:]):
+                dt_g = int(gb["tsSec"]) - int(ga["tsSec"])
+                if 0 < dt_g <= 15:
+                    cov_raw += dt_g
+        gps_valid_sec = min(raw_span_sec, cov_raw)
     row = SportWorkoutRow(
         device_id=device_id,
         start_ts_ms=start_sec * 1000,
         end_ts_ms=end_sec * 1000,
-        duration_sec=gps_eff_dur_sec,
+        duration_sec=raw_span_sec,
         file_subtype=int(file_id.subtype),
         xiaomi_type=None,
         exercise_type=ex_type,
         title=title_cn,
-        distance_m=int(round(dist_m)) if dist_m >= 5.0 else None,
-        speed_max_kmh=round(clean_max_kmh, 2) if clean_max_kmh > 0.7 else None,
+        distance_m=(int(round(dist_m)) if (gps_valid_sec > 0 and dist_m >= 5.0) else None),
+        speed_max_kmh=(round(clean_max_kmh, 2) if (gps_valid_sec > 0 and clean_max_kmh > 0.7) else None),
         has_gps=1,
+        gps_valid_sec=gps_valid_sec,
         gpx_path=saved_gpx,
         source=source,
     )

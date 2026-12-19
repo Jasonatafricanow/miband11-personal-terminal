@@ -20,6 +20,7 @@ import json
 import logging
 import math
 import os
+import sqlite3
 import statistics
 import time
 from datetime import datetime, timedelta, timezone
@@ -1154,6 +1155,62 @@ def evaluate_hr_motion_residuals(
             ).fetchall()
             if r["start_ts_ms"] and r["end_ts_ms"] and int(r["end_ts_ms"]) > int(r["start_ts_ms"])
         ]
+    # Also include external football matches (`football.db`, read-only) & kettlebell sets (`focus_state.json`)
+    # so post-workout 45-min EPOC recovery after FR935 / AWU matches or KB sessions is never flagged as resting stress.
+    fb_path = config.data_dir / "football.db"
+    if fb_path.is_file():
+        fb_uri = fb_path.resolve().as_uri()
+        fb_sql = """
+            SELECT start_ts_ms, end_ts_ms
+            FROM matches
+            WHERE end_ts_ms >= ? AND start_ts_ms < ?
+            ORDER BY start_ts_ms ASC
+        """
+        fb_rows = None
+        for uri_opts in ("mode=ro", "mode=ro&immutable=1"):
+            fb_conn: sqlite3.Connection | None = None
+            try:
+                fb_conn = sqlite3.connect(f"{fb_uri}?{uri_opts}", uri=True, timeout=30.0)
+                fb_rows = fb_conn.execute(fb_sql, (start_ms - 3_600_000, end_ms)).fetchall()
+                break
+            except sqlite3.OperationalError:
+                fb_rows = None
+                continue
+            except Exception as exc:
+                logger.debug("Skipping football.db workout_windows for Brage residuals: %s", exc)
+                fb_rows = None
+                break
+            finally:
+                if fb_conn is not None:
+                    fb_conn.close()
+        for fb_row in fb_rows or ():
+            st_f, en_f = int(fb_row[0] or 0), int(fb_row[1] or 0)
+            if st_f > 0 and en_f > st_f:
+                workout_windows.append((st_f, en_f))
+    focus_path = config.data_dir / "focus_state.json"
+    if focus_path.is_file():
+        try:
+            focus_raw = json.loads(focus_path.read_text(encoding="utf-8"))
+            for item in focus_raw.get("kbHistory") or []:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    end_ts = float(item.get("ts") or 0.0)
+                    if not math.isfinite(end_ts) or end_ts <= 1_700_000_000:
+                        continue
+                    dur_val = float(item.get("durationSec") or 120.0)
+                    if not math.isfinite(dur_val):
+                        dur_val = 120.0
+                    dur_sec = max(15, min(7200, int(round(dur_val))))
+                    en_k = int(round(end_ts * 1000))
+                    st_k = max(0, en_k - dur_sec * 1000)
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if en_k >= start_ms - 3_600_000 and st_k < end_ms and en_k > st_k:
+                    workout_windows.append((st_k, en_k))
+        except Exception as exc:
+            logger.debug("Skipping focus_state.json kbHistory for Brage residuals: %s", exc)
+    workout_windows.sort(key=lambda w: w[0])
     return compute_hr_motion_residuals(
         act_rows,
         tz=config.tzinfo,
@@ -2213,6 +2270,17 @@ def _deterministic_policy_decision(
         hint = "结合历史记录，今日改为轻度拉伸与补水" if (prefers_deload or prefers_hydration) else "今日避免高强度冲刺，提前补水休息"
         body = f"HRV {detection['current'].get('sleepHrvMs', '--')}ms、静息心率偏高；{hint}。"
         launch_rpk = "com.jason.focus" if prefers_breathing else ""
+    elif "sleep_hr_elevation" in codes:
+        sh = next(a for a in anomalies if a["code"] == "sleep_hr_elevation")
+        action = "rest_and_monitor"
+        title = "夜间心率偏高"
+        obs_hr = sh.get("observed")
+        base_hr = sh.get("baseline")
+        if obs_hr is not None and base_hr is not None and float(obs_hr) > 0.0 and float(base_hr) > 0.0:
+            body = f"夜间睡眠心率均{obs_hr}（基线{base_hr}bpm），今日减量并留意体温与恢复。"
+        else:
+            body = "夜间睡眠心率异常抬高，今日建议减量休息并留意体温与恢复状态。"
+        launch_rpk = ""
     elif "acute_stress_sedentary" in codes:
         action = "breathing_1min" if prefers_breathing else "hydrate_and_stretch"
         title = "高压力久坐·起身"
