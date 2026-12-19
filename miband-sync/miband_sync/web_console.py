@@ -11,6 +11,7 @@ Serves:
 
 from __future__ import annotations
 
+import base64
 import hmac
 import json
 import logging
@@ -25,7 +26,12 @@ from .config import Config
 from .desk_coach import DeskCoach, load_pc_presence, save_pc_presence
 from .family_vault import build_family_member_overview, list_family_members
 from .football_bridge import build_football_dashboard_data, get_football_store
-from .football_store import analyze_gpx_bytes, build_quick_match_from_band_hr, generate_demo_gpx_bytes
+from .football_store import (
+    analyze_fit_bytes,
+    analyze_gpx_bytes,
+    build_quick_match_from_band_hr,
+    generate_demo_gpx_bytes,
+)
 from .geo_calibration import (
     batch_calibrate_clusters,
     build_tracks_overview,
@@ -64,6 +70,7 @@ from .mobile_bridge import (
     append_mobile_timeline_events,
     build_day_activity_timeline,
     export_health_connect_delta,
+    ingest_garmin_fit_upload,
     ingest_mobile_raw_bins,
     proxy_mobile_rpk_command,
     read_mobile_artifact_json,
@@ -313,9 +320,47 @@ def make_console_handler(config: Config, store: HealthRawStore):
                 if path == "/api/upload-gpx":
                     fname = urllib.parse.unquote(self.headers.get("X-Filename") or "match.gpx")
                     title = urllib.parse.unquote(self.headers.get("X-Title") or "")
-                    rec = analyze_gpx_bytes(raw, filename=fname, title=title, tz=config.tzinfo)
-                    saved = fb.upsert_match(rec)
-                    self._send_json(200, {"ok": True, "match": saved})
+                    is_fit = fname.lower().endswith(".fit") or (len(raw) >= 12 and raw[8:12] == b".FIT")
+                    if is_fit:
+                        res_fit = ingest_garmin_fit_upload(
+                            store, config, raw, filename=fname, title=title, force_football=True
+                        )
+                        self._send_json(200, {"ok": True, "match": res_fit.get("footballMatch"), "fit": res_fit})
+                    else:
+                        rec = analyze_gpx_bytes(raw, filename=fname, title=title, tz=config.tzinfo)
+                        saved = fb.upsert_match(rec)
+                        self._send_json(200, {"ok": True, "match": saved})
+                    return
+
+                if path in ("/api/mobile/sports/upload-track", "/api/mobile/football/upload-track"):
+                    if not self._check_mobile_auth():
+                        self._send_json(401, {"ok": False, "error": "unauthorized"})
+                        return
+                    ctype = (self.headers.get("Content-Type") or "").lower()
+                    if "application/json" in ctype or raw[:1] == b"{":
+                        jbody = json.loads(raw.decode("utf-8"))
+                        fname = str(jbody.get("filename") or "track.fit").strip()
+                        title = str(jbody.get("title") or "").strip()
+                        force_fb = bool(jbody.get("forceFootball", False))
+                        file_bytes = base64.b64decode(str(jbody.get("dataB64") or ""))
+                    else:
+                        fname = urllib.parse.unquote(self.headers.get("X-Filename") or "track.fit")
+                        title = urllib.parse.unquote(self.headers.get("X-Title") or "")
+                        force_fb = (self.headers.get("X-Force-Football") or "").strip().lower() in ("1", "true", "yes")
+                        file_bytes = raw
+                    if not file_bytes:
+                        self._send_json(400, {"ok": False, "error": "empty track payload"})
+                        return
+                    is_fit = fname.lower().endswith(".fit") or (len(file_bytes) >= 12 and file_bytes[8:12] == b".FIT")
+                    if is_fit:
+                        res_fit = ingest_garmin_fit_upload(
+                            store, config, file_bytes, filename=fname, title=title, force_football=force_fb
+                        )
+                        self._send_json(200, res_fit)
+                    else:
+                        rec = analyze_gpx_bytes(file_bytes, filename=fname, title=title, tz=config.tzinfo)
+                        saved = fb.upsert_match(rec)
+                        self._send_json(200, {"ok": True, "match": saved})
                     return
 
                 if path == "/api/tracks/mines/import":

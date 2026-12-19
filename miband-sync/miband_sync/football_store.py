@@ -861,8 +861,150 @@ def analyze_gpx_bytes(
     if len(raw_pts) < 10:
         raise ValueError("GPX 轨迹点太少（少于 10 个有效点）")
 
+    return analyze_track_points(
+        raw_pts,
+        raw_bytes=raw_bytes,
+        filename=filename,
+        title=title,
+        source="gpx_upload",
+        sid_prefix="gpx_",
+        tz=tz,
+        hr_rest=hr_rest,
+        hr_max=hr_max,
+        body_mass_kg=body_mass_kg,
+        pitch_len_override_m=pitch_len_override_m,
+    )
+
+
+def analyze_fit_bytes(
+    raw_bytes: bytes,
+    *,
+    filename: str = "match.fit",
+    title: str = "",
+    tz: ZoneInfo = ZoneInfo("Asia/Shanghai"),
+    hr_rest: float = 57.0,
+    hr_max: float = 188.0,
+    body_mass_kg: float = 75.0,
+    pitch_len_override_m: float | None = None,
+    raw_store: HealthRawStore | None = None,
+    device_id: str = "",
+) -> dict[str, Any]:
+    """Parse Garmin `.FIT` track (with optional 25 Hz SensorLogger IMU & Mi Band 11 HR fallback)."""
+    from .garmin_fit import parse_fit_bytes
+    from .imu_denoiser import clean_arm_swing_imu
+
+    parsed = parse_fit_bytes(raw_bytes)
+    raw_pts = parsed.to_track_points()
+    if len(raw_pts) < 10:
+        raise ValueError("FIT 轨迹点太少（少于 10 个有效 GPS 点）")
+
+    hr_present = sum(1 for p in raw_pts if p[3] is not None)
+    fused_band_hr = False
+    # If Garmin FIT lacks HR (e.g. optical sensor disabled or off-wrist), fill from Mi Band 11 health_raw.db
+    if hr_present < max(5, len(raw_pts) // 5) and raw_store is not None and device_id:
+        st_ms = int(raw_pts[0][0].timestamp() * 1000) - 60_000
+        en_ms = int(raw_pts[-1][0].timestamp() * 1000) + 60_000
+        band_hr_pts: list[tuple[float, float]] = []
+        try:
+            with raw_store._connect() as conn:
+                # Prefer 1 Hz sport_workout_samples if band also recorded a workout
+                s_rows = conn.execute(
+                    """
+                    SELECT ts_sec, heart_rate FROM sport_workout_samples
+                    WHERE device_id = ? AND ts_sec >= ? AND ts_sec <= ?
+                      AND heart_rate BETWEEN 40 AND 220
+                    ORDER BY ts_sec ASC
+                    """,
+                    (device_id, st_ms // 1000, en_ms // 1000),
+                ).fetchall()
+                for r in s_rows:
+                    band_hr_pts.append((float(r["ts_sec"]), float(r["heart_rate"])))
+                if len(band_hr_pts) < 5:
+                    m_rows = conn.execute(
+                        """
+                        SELECT ts_ms, heart_rate FROM activity_minutes
+                        WHERE device_id = ? AND ts_ms >= ? AND ts_ms <= ?
+                          AND heart_rate BETWEEN 40 AND 220
+                        ORDER BY ts_ms ASC
+                        """,
+                        (device_id, st_ms, en_ms),
+                    ).fetchall()
+                    band_hr_pts = [(float(r["ts_ms"]) / 1000.0, float(r["heart_rate"])) for r in m_rows]
+        except Exception:
+            band_hr_pts = []
+
+        if band_hr_pts:
+            bi = 0
+            bn = len(band_hr_pts)
+            enriched: list[tuple[datetime, float, float, float | None, float | None, float | None]] = []
+            for p in raw_pts:
+                if p[3] is not None:
+                    enriched.append(p)
+                    continue
+                ts_s = p[0].timestamp()
+                while bi + 1 < bn and abs(band_hr_pts[bi + 1][0] - ts_s) <= abs(band_hr_pts[bi][0] - ts_s):
+                    bi += 1
+                hr_fill = band_hr_pts[bi][1] if abs(band_hr_pts[bi][0] - ts_s) <= 90.0 else None
+                enriched.append((p[0], p[1], p[2], hr_fill, p[4], p[5]))
+            raw_pts = enriched
+            fused_band_hr = any(p[3] is not None for p in raw_pts)
+
+    extra_meta: dict[str, Any] = {
+        "fitSport": parsed.sport,
+        "fitCrcValid": parsed.crc_valid,
+        "hrFusedFromMiBand11": fused_band_hr,
+    }
+    if len(parsed.accel_samples) >= 50:
+        ax = [s.ax_mps2 for s in parsed.accel_samples]
+        ay = [s.ay_mps2 for s in parsed.accel_samples]
+        az = [s.az_mps2 for s in parsed.accel_samples]
+        dur = parsed.accel_samples[-1].ts_utc - parsed.accel_samples[0].ts_utc
+        fs = round((len(parsed.accel_samples) - 1) / dur, 2) if dur > 0.2 else 25.0
+        has_g = all(s.gx_rads is not None for s in parsed.accel_samples)
+        gx = [float(s.gx_rads or 0.0) for s in parsed.accel_samples] if has_g else None
+        gy = [float(s.gy_rads or 0.0) for s in parsed.accel_samples] if has_g else None
+        gz = [float(s.gz_rads or 0.0) for s in parsed.accel_samples] if has_g else None
+        imu_res = clean_arm_swing_imu(ax, ay, az, fs, gx=gx, gy=gy, gz=gz)
+        extra_meta["imu_25hz"] = imu_res.summary()
+
+    return analyze_track_points(
+        raw_pts,
+        raw_bytes=raw_bytes,
+        filename=filename,
+        title=title,
+        source="garmin_fit_fused_miband" if fused_band_hr else "garmin_fit_upload",
+        sid_prefix="fit_",
+        tz=tz,
+        hr_rest=hr_rest,
+        hr_max=hr_max,
+        body_mass_kg=body_mass_kg,
+        pitch_len_override_m=pitch_len_override_m,
+        extra_metabolic=extra_meta,
+    )
+
+
+def analyze_track_points(
+    raw_pts: list[tuple[datetime, float, float, float | None, float | None, float | None]],
+    *,
+    raw_bytes: bytes,
+    filename: str = "match.gpx",
+    title: str = "",
+    source: str = "gpx_upload",
+    sid_prefix: str = "gpx_",
+    tz: ZoneInfo = ZoneInfo("Asia/Shanghai"),
+    hr_rest: float = 57.0,
+    hr_max: float = 188.0,
+    body_mass_kg: float = 75.0,
+    pitch_len_override_m: float | None = None,
+    extra_metabolic: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Format-agnostic football trajectory & sports-science analyzer (supports GPX, FIT, and 5-10 Hz pods)."""
+    if len(raw_pts) < 10:
+        raise ValueError("轨迹点太少（少于 10 个有效点）")
+
     # Sort stably by timestamp and deduplicate identical/jitter timestamps BEFORE velocity math!
     # Preserves 5-10 Hz GPS pods while deduplicating AWU/Garmin dt=0.0s (or <0.25s on 1 Hz tracks) pairs.
+    raw_pts = list(raw_pts)
     raw_pts.sort(key=lambda p: p[0])
     pos_dts = [
         (raw_pts[i][0] - raw_pts[i - 1][0]).total_seconds()
@@ -1297,8 +1439,10 @@ def analyze_gpx_bytes(
 
     local_start = t0.astimezone(tz)
     date_str = local_start.strftime("%Y-%m-%d")
-    sid = "gpx_" + hashlib.sha256(raw_bytes).hexdigest()[:12]
+    sid = sid_prefix + hashlib.sha256(raw_bytes).hexdigest()[:12]
     clean_title = title.strip() or f"{date_str[5:]} 球赛 ({Path(filename).stem[:14]})"
+    if extra_metabolic:
+        metabolic_obj = {**metabolic_obj, **extra_metabolic}
 
     mode_tag = "小场模式" if is_small_sided else "标准场"
     summary = (
@@ -1314,7 +1458,7 @@ def analyze_gpx_bytes(
         "start_ts_ms": int(t0.timestamp() * 1000),
         "end_ts_ms": int(pts[-1][0].timestamp() * 1000),
         "title": clean_title,
-        "source": "gpx_upload",
+        "source": source,
         "active_min": active_min,
         "moving_min": moving_min,
         "stripped_idle_min": stripped_min,
@@ -1590,18 +1734,30 @@ def compute_28d_load_trend(
     }
 
 
-def scan_football_inbox(inbox_dir: Path, fb_store: FootballStore, *, tz: ZoneInfo) -> list[dict[str, Any]]:
-    """Auto-ingest any new .gpx files dropped into <data_dir>/football_inbox/ without overwriting existing matches."""
+def scan_football_inbox(
+    inbox_dir: Path,
+    fb_store: FootballStore,
+    *,
+    tz: ZoneInfo,
+    raw_store: HealthRawStore | None = None,
+    device_id: str = "",
+) -> list[dict[str, Any]]:
+    """Auto-ingest any new .gpx or .fit files dropped into <data_dir>/football_inbox/ without overwriting."""
     if not inbox_dir.is_dir():
         return []
     imported: list[dict[str, Any]] = []
-    for p in sorted(inbox_dir.glob("*.gpx")):
+    for p in sorted(list(inbox_dir.glob("*.gpx")) + list(inbox_dir.glob("*.fit")) + list(inbox_dir.glob("*.FIT"))):
         try:
             raw = p.read_bytes()
-            sid = "gpx_" + hashlib.sha256(raw).hexdigest()[:12]
+            is_fit = p.suffix.lower() == ".fit" or (len(raw) >= 12 and raw[8:12] == b".FIT")
+            prefix = "fit_" if is_fit else "gpx_"
+            sid = prefix + hashlib.sha256(raw).hexdigest()[:12]
             if fb_store.has_session_id(sid):
                 continue
-            rec = analyze_gpx_bytes(raw, filename=p.name, tz=tz)
+            if is_fit:
+                rec = analyze_fit_bytes(raw, filename=p.name, tz=tz, raw_store=raw_store, device_id=device_id)
+            else:
+                rec = analyze_gpx_bytes(raw, filename=p.name, tz=tz)
             imported.append(fb_store.upsert_match(rec))
         except Exception:
             continue

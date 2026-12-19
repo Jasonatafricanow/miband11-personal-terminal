@@ -188,9 +188,9 @@
       </div>
 
       <div class="card">
-        <h3>📤 导入真实球赛 GPX 轨迹</h3>
+        <h3>📤 导入真实球赛 GPX / FIT 轨迹</h3>
         <div class="form-row">
-          <div><label>选择 .gpx 文件（Garmin / Apple Watch / Keep）</label><input type="file" id="gpx-file" accept=".gpx" /></div>
+          <div><label>选择 .gpx 或佳明 .fit 文件（Garmin / Apple Watch / Keep）</label><input type="file" id="gpx-file" accept=".gpx,.fit,.FIT" /></div>
         </div>
         <div class="form-row">
           <div><label>可选场次名称</label><input type="text" id="gpx-title" placeholder="留空则按日期文件名生成" /></div>
@@ -200,7 +200,7 @@
           <button class="btn sec" onclick="importDemoGpx()">🧪 生成演示 GPX（测卫星校准）</button>
         </div>
         <span class="msg" id="gpx-msg"></span>
-        <div class="muted" style="margin-top:8px;">也可直接把 <code>.gpx</code> 丢进 NAS 目录 <code id="inbox-path"></code> 自动解析。</div>
+        <div class="muted" style="margin-top:8px;">也可直接把 <code>.gpx</code> / <code>.fit</code> 丢进 NAS 目录 <code id="inbox-path"></code> 自动解析。</div>
       </div>
     </div>
 
@@ -1061,8 +1061,8 @@ async function submitQuickMatch() {
 async function uploadGpx() {
   const f = document.getElementById('gpx-file').files[0];
   const msg = document.getElementById('gpx-msg');
-  if (!f) { msg.textContent = '请先选择 .gpx 文件'; return; }
-  msg.textContent = '正在解析 GPX…';
+  if (!f) { msg.textContent = '请先选择 .gpx 或 .fit 文件'; return; }
+  msg.textContent = '正在解析轨迹文件…';
   const buf = await f.arrayBuffer();
   const res = await fetch('/api/upload-gpx', {
     method: 'POST',
@@ -1073,7 +1073,13 @@ async function uploadGpx() {
     body: buf
   });
   const out = await res.json();
-  msg.textContent = out.ok ? `✅ 已解析（${out.match.dist_km}km，燃尽 ${out.match.burnout}）` : ('❌ ' + out.error);
+  if (out.ok && out.match) {
+    msg.textContent = `✅ 已解析（${out.match.dist_km}km，燃尽 ${out.match.burnout}）`;
+  } else if (out.ok && out.fit) {
+    msg.textContent = `✅ 已归档入库（${out.fit.title}，GPS点 ${out.fit.gpsPoints}）`;
+  } else {
+    msg.textContent = '❌ ' + (out.error || '上传失败');
+  }
   if (out.ok) await loadData();
 }
 

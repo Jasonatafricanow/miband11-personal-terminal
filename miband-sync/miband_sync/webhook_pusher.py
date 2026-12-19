@@ -44,7 +44,11 @@ def push_days_to_nutrition(
     now_dt: datetime | None = None,
 ) -> PushSummary:
     """Aggregate days from HealthRawStore and push changed days to nutrition-tracker-mcp."""
-    target_dates = dates if dates is not None else store.list_all_dates(device_id=config.device_id, since=since)
+    target_dates = (
+        dates
+        if dates is not None
+        else store.list_all_dates(device_id=config.device_id, since=since, exclude_archive=(since is None))
+    )
     pending: list[tuple[DailyHealthRecord, dict[str, Any], str]] = []
     skipped_unchanged = 0
     skipped_empty = 0
