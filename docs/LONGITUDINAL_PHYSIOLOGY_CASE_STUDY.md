@@ -131,3 +131,5 @@ flowchart TB
 A `$30` stock wearable coupled with an open, raw-preserving NAS pipeline beats a `$800` closed-cloud ecosystem on the single property that matters most over a 10-to-30-year healthspan: **continuous, auditable, cryptographically verified custody of your own physiological truth**.
 
 Hardware generations come and go every 2–4 years. Your resting heart rate, vagal tone, sleep architecture, and training-response curves belong to **you** — not to whichever cloud subscription you happened to pay in 2023.
+
+> **Further Empirical Evidence:** For anonymized before/after reconciliation tables of the real 3-device 8-year lossless merge (`vault_merger.py`), production Mi Band 11 sleep dehysteresis/HMM/IBI calibration nights, Connected-GPS ZUPT ablation, multi-site arm-swing denoising benchmarks, and exact cross-repo commit traceability, see **[REAL_WORLD_MERGE_AND_CALIBRATION_CASES.md](REAL_WORLD_MERGE_AND_CALIBRATION_CASES.md)**.

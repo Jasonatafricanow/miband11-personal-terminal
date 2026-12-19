@@ -117,24 +117,23 @@ flowchart LR
 
 ---
 
-## 系统架构（v2.2.0 手机主站 + NAS 单一真相源 + 睡眠校准与 AI 闭环）
+## 系统架构（v2.4.0 手机主站 + 多设备合拢 + NAS 单一真相源与 AI 闭环）
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────┐
 │                    Xiaomi Smart Band 11 (固件 4.100.161)                 │
 │  • 「个人中枢 v4.16」Lua+LVGL 表盘（电量弧 / 心氧步 / 距睡 / 轻压力）       │
-│  • 个人健康 v0.5.13 / WorkBench v0.1.10 / 专注起身 v0.2.9 / 足球 v0.2.1   │
+│  • 个人健康 v0.5.13 / WorkBench v0.1.10 / 专注起身 v0.2.13 / 足球 v0.2.1 │
 │  • 原生通知亮屏 + 原生应用折叠入「更多」+ 后台全天 HRV 压力 + 系统运动       │
 └────────────────────────────────────▲────────────────────────────────────┘
                                      │ BT Classic SPP RFCOMM Ch5
                                      │ SPPv2 (0xA5A5 + CRC16) · HKDF + AES-CCM/CTR
 ┌────────────────────────────────────▼────────────────────────────────────┐
-│    Android 手机无头桥（android-bridge/ · 中枢 v1.4.14 · CDM + 前台保活）  │
-│  • 20m 分页拉取 .bin（本地 30d 保险箱留存 + 离线待传队列）→ raw-bin 上传    │
-│  • RPK 实时透传 → POST /api/mobile/band/rpk（离线队列断网兜底）            │
-│  • 3m 心跳拉取指令 → 原生通知 / launch_rpk / SET_SPO2 / 无线 OTA 刷包     │
-│  • 重连主动 GET_SPO2 自愈巡检 / 手机通知转发 / PAUSE 真关 Connected-GPS    │
-│  • WorkManager 每 30m 幂等双写 Google Health Connect (含睡眠原位重绘)     │
+│  Android 手机无头桥（android-bridge/ · 中枢 v1.5.15 · CDM + 前台保活）    │
+│  • 20m 分页增量拉取 .bin（本地 30d 保险箱 + 采集期防重跳过）→ raw-bin    │
+│  • Garmin .FIT/.GPX 自动目录扫描 & 系统分享直入 → NAS 合拢 + 双推 HC     │
+│  • RPK 实时透传 / 3m 心跳指令 / 重连 GET_SPO2 巡检 / PAUSE 真关 GPS     │
+│  • WorkManager 每 30m 幂等双写 Google Health Connect (含睡眠原位重绘)    │
 └────────────────────────────────────▲────────────────────────────────────┘
                                      │ LAN / Tailscale HTTPS/HTTP（统一网关鉴权）
 ┌────────────────────────────────────▼────────────────────────────────────┐
@@ -234,6 +233,7 @@ miband11-personal-terminal/
 ├── docs/
 │   ├── screenshots/              # README 高保真展示图
 │   ├── LONGITUDINAL_PHYSIOLOGY_CASE_STUDY.md # 8 年跨三代设备脱敏纵向体征案例：论证连续生理监测与本地数据私有化的必要性
+│   ├── REAL_WORLD_MERGE_AND_CALIBRATION_CASES.md # 真实三端合并对账、睡眠校准、ZUPT/摆臂去噪与跨仓 Commit 溯源案例集（脱敏版）
 │   ├── PRO_SPORTS_ALGORITHMS.md  # 全场景专业运动科学算法参考（GAP/NGP/VAM、Pa:Hr、VO2max、VDOT、CS、骑行功率、PMC/Foster、Seiler TID/PI）
 │   ├── PRO_SPORTS_TELEMETRY_ROADMAP.md # 进阶与专业运动数据体系四阶段演进方案（含多部位摆臂去噪下限实测结论）
 │   ├── PSG_VALIDATION_REPORT.md  # 双基准临床 PSG 离线交叉验证报告（Walch N=31 + SLPDB N=18 呼吸暂停 / 305.4h）
@@ -302,6 +302,7 @@ miband-sync install-rpk path/to/com.jason.healthband.debug.0.5.13.rpk
 ## 延伸阅读
 
 - **[docs/LONGITUDINAL_PHYSIOLOGY_CASE_STUDY.md](docs/LONGITUDINAL_PHYSIOLOGY_CASE_STUDY.md)** — 8 年跨三代穿戴设备脱敏纵向体征案例：用实证数据揭示厂商云四大结构性缺陷与小米手环 11 私有化管线的必要性
+- **[docs/REAL_WORLD_MERGE_AND_CALIBRATION_CASES.md](docs/REAL_WORLD_MERGE_AND_CALIBRATION_CASES.md)** — 真实后台三端无损合并对账、实盘睡眠去滞回/HMM 校准、Connected-GPS ZUPT 消融、多部位摆臂去噪与跨仓 Commit 溯源案例集（已严格脱敏）
 - **[docs/PRO_SPORTS_ALGORITHMS.md](docs/PRO_SPORTS_ALGORITHMS.md)** — 全场景进阶专业运动科学算法参考手册（Minetti GAP/NGP/VAM、`Pa:Hr` 有氧解耦、亚极量 $\text{VO}_2\max$、VDOT、临界速度、骑行功率/NP、Coggan PMC + Foster 单调性/应变、Seiler TID/PI 与 API 契约）
 - **[docs/PRO_SPORTS_TELEMETRY_ROADMAP.md](docs/PRO_SPORTS_TELEMETRY_ROADMAP.md)** — 进阶与专业运动数据体系四阶段演进方案与多部位摆臂去噪下限实测结论
 - **[docs/PSG_VALIDATION_REPORT.md](docs/PSG_VALIDATION_REPORT.md)** — 双基准临床 PSG 离线交叉验证报告（PhysioNet Walch N=31 + SLPDB 18 例呼吸暂停 / 305.4h、1 Hz 2-bit 与 10 ms IBI 零量化损失消融与过平滑审计）

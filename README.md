@@ -3,9 +3,14 @@
 **English** | [简体中文完整文档](README.zh-CN.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/release-v2.4.0-0284c7.svg)](DEV_LOG.md)
+[![Version](https://img.shields.io/badge/main-v2.4.0-0284c7.svg)](DEV_LOG.md)
+[![Android Host](https://img.shields.io/badge/HomeHub--Android-v1.5.15-0f766e.svg)](docs/ANDROID_BRIDGE_SPEC.md)
 [![Device](https://img.shields.io/badge/Mi%20Band%2011-4.100.161-334155.svg)](#verification-matrix)
 [![Tests](https://img.shields.io/badge/pytest-160%20passed-059669.svg)](#verification-matrix)
+
+> **Versioning & Two-Repo Boundary (to avoid version confusion):**
+> - **This repo (`miband11-personal-terminal` / `miband-sync`)**: **`v2.4.0`** on `main` (latest tagged GitHub Release: `v2.2.0`; MCP protocol stays **`miband-mcp v2.2.0`**).
+> - **Companion Android Host App (`HomeHub-Android`, separate repo)**: versioned independently (**`v1.4.13` → `v1.5.15`**). `android-bridge/` in *this* repo holds the pure-Kotlin SPPv2 protocol library (synced with capture-age incremental skip), while Android UI, Connected-GPS lifecycle (`BandWorkoutGpsBridge.kt`: `cb27733` / `bafe9df` / `b8e1c95`), Health Connect v2 sync, and `.FIT`/`.GPX` dual-push (`ce24579`) live in `HomeHub-Android`. See the **[Cross-Repo Commit & Empirical Casebook](docs/REAL_WORLD_MERGE_AND_CALIBRATION_CASES.md)** for full diff traceability.
 
 **Turn a $30 stock Xiaomi Smart Band 11 into a cloud-free, local-first personal terminal & AI health pipeline — direct SPPv2 Bluetooth, 10 ms beat-to-beat IBI / 1 Hz motion sleep calibration, custom Lua/LVGL watchfaces, and a 3-tool MCP server on your own NAS.**
 
@@ -19,7 +24,7 @@
 
 ## Stock Mi Fitness App vs. `miband11-personal-terminal`
 
-| Dimension | Official Mi Fitness Cloud App | **`miband11-personal-terminal` (`v2.2.0`)** |
+| Dimension | Official Mi Fitness Cloud App | **`miband11-personal-terminal` (`v2.4.0`)** |
 | --- | --- | --- |
 | **Data Ownership & Cloud** | Vendor cloud account required; raw `.bin` files locked | **Zero vendor cloud**; raw `.bin` vault + SQLite (`health_raw.db`) live on your NAS |
 | **Hidden High-Freq Telemetry** | Only coarse summary charts exposed | Extracts `SleepDetails v6` **10 ms beat-to-beat IBI (`0x01`)**, **1 Hz 2-bit wrist motion (`0x00`)**, native breathing streams, and 1 Hz `Details v9` workouts |
@@ -49,7 +54,7 @@ pytest -q
 
 ---
 
-## System Architecture (`v2.2.0`)
+## System Architecture (`v2.4.0`)
 
 ```mermaid
 flowchart LR
@@ -122,6 +127,7 @@ This project is calibrated specifically for **Xiaomi Smart Band 11 (`miwear.watc
 - `band-{health,workbench,focus,football}-rpk/` & `rpk-shared/` — 4 Vela QuickApps + shared interconnect library
 - `scripts/` — `demo_agent_closed_loop.py` · `eval_walch_psg.py` (Walch N=31 LOSO) · `eval_slpdb_psg.py` (SLPDB 16-patient apnea & 10ms IBI LOSO) · `render_showcase.py` · `miband-sync/scripts/import_apple_health.py`
 - [docs/LONGITUDINAL_PHYSIOLOGY_CASE_STUDY.md](docs/LONGITUDINAL_PHYSIOLOGY_CASE_STUDY.md) — Anonymized 8-year 3-wearable physiological trajectory & empirical case for local-first data ownership
+- [docs/REAL_WORLD_MERGE_AND_CALIBRATION_CASES.md](docs/REAL_WORLD_MERGE_AND_CALIBRATION_CASES.md) — Anonymized production casebook: 3-device 8-year lossless merge reconciliation, real sleep dehysteresis/HMM/IBI calibration, Connected-GPS ZUPT ablation, multi-site arm-swing denoising, & cross-repo commit traceability matrix
 - [docs/PRO_SPORTS_ALGORITHMS.md](docs/PRO_SPORTS_ALGORITHMS.md) — Peer-reviewed multi-sport telemetry algorithm reference (Minetti GAP/NGP/VAM, `Pa:Hr`, submax $\text{VO}_2\max$, VDOT, Critical Speed, Cycling Power/NP, Coggan PMC + Foster Monotony/Strain, Seiler TID/PI)
 - [docs/PRO_SPORTS_TELEMETRY_ROADMAP.md](docs/PRO_SPORTS_TELEMETRY_ROADMAP.md) — Multi-sport pro telemetry roadmap (Garmin `.FIT`/25 Hz IMU fusion, upper-arm lever-arm denoising, dual NAS + Health Connect sync, and Phase 3 10 Hz GNSS/100 Hz 6-axis Pod)
 - [docs/FOOTBALL_POD_HARDWARE_SPEC.md](docs/FOOTBALL_POD_HARDWARE_SPEC.md) — Phase 3 portable 10 Hz GNSS + 100 Hz 6-axis multi-sport Pod hardware & BLE protocol spec
@@ -135,7 +141,7 @@ This project is calibrated specifically for **Xiaomi Smart Band 11 (`miwear.watc
 
 ## Safety, Versioning & License
 
-1. **Versioning scheme**: Repository, `miband-sync` package, and `miband-mcp` server follow semver (`v2.2.0`, published under GitHub Releases). Wrist UI components evolve on their own counters — e.g., the custom Lua watchface "Personal Hub" started at `v4.2` in the initial commit and is currently `v4.16`.
+1. **Versioning scheme**: Repository and `miband-sync` package follow semver (**`v2.4.0`** on `main`; latest GitHub Release tag `v2.2.0`), while the MCP wire contract stays **`miband-mcp v2.2.0`**, the companion Android host app (`HomeHub-Android`) versions independently (**`v1.5.15`**), and wrist UI components evolve on their own counters — e.g., the custom Lua watchface "Personal Hub" started at `v4.2` in the initial commit and is currently `v4.16`.
 2. **AuthKey recovery**: Factory-resetting the band or unpairing in Mi Fitness does **not** brick the device — it only rotates the 16-byte AuthKey; re-pairing and updating your local key file restores full operation.
 3. **Privacy**: All MAC addresses, LAN IPs, device IDs, and sample metrics in this public repo are anonymized placeholders; real credentials live strictly in local `.env` / restricted key files.
 4. **Credits**: Bluetooth handshake framing, Protobuf field IDs, and chunking mechanics build on research from [Gadgetbridge](https://codeberg.org/Freeyourgadget/Gadgetbridge) and community WatchFace V2 documentation.

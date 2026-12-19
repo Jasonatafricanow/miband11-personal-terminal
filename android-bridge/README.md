@@ -42,6 +42,12 @@ Zero-dependency Kotlin port of the Mi Band 11 (`miwear.watch.q66cn`, firmware `4
    }
    ```
 
+## Repository Boundary: Protocol Library vs. Android Host App
+
+This directory (`android-bridge/`) intentionally houses **only the pure-Kotlin, zero-dependency SPPv2 protocol library** (`MiWearCrypto`, `MiWearV2Frame`, `MiWearProto`, `MiWearSppSession` incl. capture-age incremental skip, plus `AndroidRfcommProbe`).
+
+Android UI, foreground service keep-alive, notification listener, **Connected-GPS lifecycle (`BandWorkoutGpsBridge.kt`: 60s watchdog removal, `PAUSE` GPS stop, `25m` accuracy & walking-jogging speed gate in `v1.4.13` / `v1.5.14`)**, Health Connect v2 sync, and **Garmin `.FIT`/`.GPX` SAF directory/share dual-push (`SportsTrackSyncManager.kt`, `v1.5.15`)** live in the companion Android host app repository (`HomeHub-Android`, versioned independently at `v1.5.15`).
+
 ## OriginOS 5 / Android 15 Keep-Alive Checklist
 
 - Declare `BLUETOOTH_CONNECT`, `BLUETOOTH_SCAN`, `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_CONNECTED_DEVICE`, and `POST_NOTIFICATIONS` (`foregroundServiceType="connectedDevice"`).
