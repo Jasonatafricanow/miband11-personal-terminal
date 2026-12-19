@@ -74,12 +74,13 @@ flowchart LR
 
 ## 三、四阶段落地路线（Phase 0 → Phase 3）
 
-### Phase 0：底座上线与手机一键双推闭环（✅ 已完成并上线）
-- **后端核心模块**（`miband-sync/miband_sync/`）：
+### Phase 0：底座上线、专业算法栈与手机一键双推闭环（✅ 已完成并上线）
+- **后端核心模块**（`miband-sync/miband_sync/`，算法细节与公式见 [PRO_SPORTS_ALGORITHMS.md](PRO_SPORTS_ALGORITHMS.md)）：
   - `garmin_fit.py`：零依赖纯 Python `.FIT` 解码器（CRC-16 校验、1 Hz GPS/心率/速度/步频/HRV、25 Hz CIQ `SensorLogger` 高频加速度与开发者字段）；
   - `imu_denoiser.py`：零相位双二阶滤波、自适应步频谐波陷波、低 $\beta$（`0.02`）姿态解算、`lever_arm_compensate()` 上臂刚体杠杆臂补偿、双臂反相滞后对齐、`PlayerLoad` 机械负荷；
+  - `pro_sports.py`：全场景专业运动科学算法引擎（Minetti 2002 GAP/NGP/VAM、Joe Friel `Pa:Hr` 有氧解耦与步态漂移、ACSM+Swain 亚极量 $\text{VO}_2\max$ 与 Uth 静息基线、Jack Daniels VDOT 跑力与完赛预测、MMP 与 2 参数临界速度 CS/$D'$、Di Prampero 通用代谢功率与 Martin 1998 公路骑行机械功率/NP、Coggan PMC `CTL 42d/ATL 7d/TSB` + Foster 1998 单调性/应变 + Seiler 3 区间 TID & Treff 极化指数），已接入 `POST /api/mobile/sports/upload-track` 自动回写及 `GET /api/mobile/sports/pro-profile`（`GET /api/sports/pro-profile`）全史画像接口；
   - `vault_merger.py`：三端历史库无损去重合并器（含完整审计表 `vault_merge_audit`）；
-  - `POST /api/mobile/sports/upload-track`（及 Web 控制台 `.FIT`/`.GPX` 自动识别上传）：单次上传完成归档 → 合并手环 11 → 25 Hz IMU 分析 → 自动场景识别 → 暴露给 Health Connect。
+  - `POST /api/mobile/sports/upload-track`（及 Web 控制台 `.FIT`/`.GPX` 自动识别上传）：单次上传完成归档 → 合并手环 11 → 25 Hz IMU 分析 → 全运动进阶指标计算 → 自动场景识别 → 暴露给 Health Connect。
 - **手机端闭环**（`HomeHub-Android v1.5.15`）：
   - 新增「**进阶运动合拢（.FIT / .GPX）**」卡片：支持绑定 SAF 自动目录（如 Gadgetbridge 导出文件夹）、手动选文件导入，以及从任意文件管理器/App 直接「**分享 → 中枢**」；
   - SHA-256 本地防重 + `HealthConnectSyncWorker` 30 分钟后台静默扫描；每次成功合拢后**立即触发 Health Connect 增量同步**，实现“一路入 NAS 主库，一路推 Google Health Connect”。
@@ -91,15 +92,14 @@ flowchart LR
    - 同步验证 FR935 通过 BLE 订阅小米手环 11 心率广播的稳定性（高耗电可接受，仅运动时开启）；
 3. **确定个人运动传感器长期分工**：评估 FR935 25 Hz 3 轴 + 1 Hz GPS 是否已满足当前跑步/球类/综合训练需求，或触发 Phase 3 定制 10 Hz GNSS + 100 Hz 6 轴运动 Pod。
 
-### Phase 2：全场景进阶运动分析看板与跨运动统一负荷模型（🔜 下一迭代）
-将 NAS 复盘界面升级为**多运动通用进阶数据面板**（不再以足球作为唯一主入口，足球作为其中一个专项战术子视图）：
-- **跑步 / 越野 / 徒步**：
-  - 心脏效率与有氧解耦（前半程 vs 后半程 配速/心率比 `Pa:Hr` 漂移）；
-  - 坡度调整配速（GAP）、步频-步幅动力学曲线与高频 `PlayerLoad` 机械负荷；
-- **骑行**：速度/爬升/踏频（若有传感器）与个性化 `%HRR` 五区间时间分布；
-- **力量 / 壶铃 / HIIT**：训练总容量、峰值爆发加速度、组间 60 秒心率恢复率（`HRR60`）；
-- **球类对抗（足球等专项子视图）**：保留自动球场几何识别、卫星图平行矫正热力图、高速跑距离、急加速/急减速次数与燃尽指数；
-- **跨运动统一状态引擎**：将所有运动的心肺 TRIMP 与高频机械负荷统一汇入 28 天 EWMA ACWR，结合手环 11 夜间 `LnRMSSD` 与睡眠规律性（SRI），输出每日恢复与训练强度建议。
+### Phase 2：全场景进阶运动可视化看板（🔜 下一迭代）
+核心算法层（`pro_sports.py`）与数据接口（`/api/sports/pro-profile`）已在 Phase 0 提前上线，Phase 2 聚焦在 NAS Web 端补齐**多运动通用可视化看板**（不再以足球作为唯一主入口，足球保留为专项战术子视图）：
+- **全局体能与周期监控面板**：直接渲染 8 年 + 近 90 天 **Coggan PMC（CTL/ATL/TSB）曲线**、**Foster 7 日单调性/应变风险条**、**Seiler 3 区间极化分布环图**与 28 天 ACWR / 7 天 `LnRMSSD` 恢复联动；
+- **分运动专项卡片**：
+  - **跑步 / 越野 / 徒步**：展示 Minetti GAP/NGP、`Pa:Hr` 有氧解耦曲线、步频/步幅漂移、亚极量 $\text{VO}_2\max$ 与 VDOT/临界速度预测；
+  - **骑行**：展示 Martin 估算机械功率、30s `NP`/`VI`、爬升 `VAM` 与心率区间分布；
+  - **力量 / 壶铃 / HIIT**：展示训练容量、爆发加速度峰值与组间 `HRR60` 恢复率；
+  - **球类对抗（足球等专项子视图）**：保留自动球场几何识别、卫星图平行矫正热力图、高代谢功率时间、急加速/急减速次数与燃尽指数。
 
 ### Phase 3：自研 10Hz GNSS + 100Hz 6轴专业运动 Pod（📦 硬件按需演进）
 详细 BOM、电路堆叠与 BLE GATT 协议见 **[专业运动 Pod 硬件方案书](FOOTBALL_POD_HARDWARE_SPEC.md)**：

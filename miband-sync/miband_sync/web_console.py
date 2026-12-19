@@ -77,6 +77,7 @@ from .mobile_bridge import (
     record_mobile_command_result,
     record_mobile_heartbeat_and_poll_outbox,
 )
+from .pro_sports import compute_athlete_performance_profile
 from .raw_store import HealthRawStore
 from .sleep_calibrator import apply_sleep_calibration, find_sleep_start_for_date
 
@@ -282,6 +283,29 @@ def make_console_handler(config: Config, store: HealthRawStore):
                         hrv_since_ms=hrv_since_ms,
                         limit=limit,
                         include_diet=inc_diet,
+                    ),
+                )
+                return
+
+            if path in ("/api/sports/pro-profile", "/api/mobile/sports/pro-profile"):
+                if path.startswith("/api/mobile/") and not self._check_mobile_auth():
+                    self._send_json(401, {"ok": False, "error": "unauthorized"})
+                    return
+                days_raw = (qs.get("days") or ["90"])[0]
+                try:
+                    days_i = max(7, min(3650, int(days_raw)))
+                except ValueError:
+                    days_i = 90
+                as_of = (qs.get("date") or [""])[0].strip() or None
+                self._send_json(
+                    200,
+                    compute_athlete_performance_profile(
+                        store,
+                        config.device_id,
+                        tz=config.tzinfo,
+                        hr_max_fallback=getattr(config, "user_hr_max", 190),
+                        history_days=days_i,
+                        as_of_date=as_of,
                     ),
                 )
                 return

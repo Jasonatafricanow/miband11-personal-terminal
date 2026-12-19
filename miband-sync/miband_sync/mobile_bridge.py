@@ -2980,6 +2980,7 @@ def ingest_garmin_fit_upload(
     from .garmin_fit import parse_fit_bytes
     from .geo_calibration import classify_pitch_football_track
     from .imu_denoiser import clean_arm_swing_imu
+    from .pro_sports import analyze_pro_workout
     from .raw_store import SportWorkoutRow, SportWorkoutSampleRow
     from .xiaomi_sports import write_workout_gpx
 
@@ -3130,12 +3131,48 @@ def ingest_garmin_fit_upload(
     hr_max = max(merged_hrs) if merged_hrs else (int(round(parsed.max_hr)) if parsed.max_hr else (overlap.get("hr_max") if overlap else None))
     dist_m = int(round(parsed.total_distance_m)) if parsed.total_distance_m else (overlap.get("distance_m") if overlap else None)
 
+    pro_metrics: dict[str, Any] | None = None
+    if len(sample_rows) >= 30:
+        try:
+            rhr_p, hrmax_p = resolve_personal_hrr_baseline(store, config.device_id)
+            pro_full = analyze_pro_workout(
+                [
+                    {
+                        "ts_sec": sr.ts_sec,
+                        "heart_rate": sr.heart_rate,
+                        "cadence_spm": sr.cadence_spm,
+                        "alt_m": sr.alt_m,
+                        "speed_mps": sr.speed_mps,
+                    }
+                    for sr in sample_rows
+                ],
+                exercise_type=ex_type,
+                rhr_bpm=rhr_p,
+                hr_max_bpm=hrmax_p,
+            )
+            pro_metrics = {
+                "hrTss": pro_full.get("hrTss"),
+                "banisterTrimp": pro_full.get("banisterTrimp"),
+                "seilerTid": pro_full.get("seilerTid"),
+                "gap": pro_full.get("gap"),
+                "aerobicDecoupling": pro_full.get("aerobicDecoupling"),
+                "vo2maxSubmax": pro_full.get("vo2maxSubmax"),
+                "vdotBestEffort": pro_full.get("vdotBestEffort"),
+                "criticalSpeed": pro_full.get("criticalSpeed"),
+                "metabolicPower": pro_full.get("metabolicPower"),
+                "cyclingPower": pro_full.get("cyclingPower"),
+                "hrr60": pro_full.get("hrr60"),
+            }
+        except Exception as exc:
+            logger.debug("Skipping pro_sports enrichment on FIT upload: %s", exc)
+
     meta_blob: dict[str, Any] = {
         "fitFile": arch_path.name,
         "fitSha256": sha[:16],
         "fitCrcValid": parsed.crc_valid,
         "mergedWithMiBand11": merged_with_band or bool(band_hr_map),
         "imu25Hz": imu_summary,
+        "proMetrics": pro_metrics,
         "pitchDetect": pitch_detect,
     }
     src_tag = "merged_garmin935_miband11" if (merged_with_band or bool(band_hr_map)) else "garmin_935_fit"
@@ -3192,6 +3229,7 @@ def ingest_garmin_fit_upload(
         "hrMax": hr_max,
         "distanceM": dist_m,
         "imu25Hz": imu_summary,
+        "proMetrics": pro_metrics,
         "footballMatch": fb_match,
         "healthConnectRecordId": f"miband11:sport:{target_start_ms}",
     }
