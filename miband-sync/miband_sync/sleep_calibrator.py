@@ -58,18 +58,69 @@ def _last_phone_screen_off_before(data_dir: Path, lo_ms: int, hi_ms: int) -> int
         return None
     best: int | None = None
     try:
-        for line in path.read_text(encoding="utf-8", errors="ignore").splitlines()[-500:]:
-            if "phone_screen_off" not in line:
-                continue
+        lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()[-4000:]
+    except OSError:
+        return None
+    for line in lines:
+        if "phone_screen_off" not in line:
+            continue
+        try:
             obj = json.loads(line)
-            if str(obj.get("kind") or "") != "phone_screen_off":
+            if not isinstance(obj, dict) or str(obj.get("kind") or "") != "phone_screen_off":
                 continue
             ts = int(obj.get("tsMs") or 0)
-            if lo_ms <= ts <= hi_ms and (best is None or ts > best):
-                best = ts
-    except Exception:
-        return None
+        except Exception:
+            continue
+        if lo_ms <= ts <= hi_ms and (best is None or ts > best):
+            best = ts
     return best
+
+
+def _first_phone_screen_on_after(data_dir: Path, lo_ms: int, hi_ms: int) -> int | None:
+    """Return earliest active `phone_screen_on` guarding wakeup extension.
+
+    Checks both:
+    - Whether the phone screen was ALREADY turned ON shortly before `lo_ms` (within 90 min) with no
+      subsequent `phone_screen_off` before `lo_ms` — in which case returns that pre-wake `screen_on`
+      timestamp so wakeup will NOT extend into motionless bed phone scrolling.
+    - Otherwise returns the earliest `phone_screen_on` timestamp inside `[lo_ms, hi_ms]`.
+    """
+    path = Path(data_dir) / "mobile_timeline.jsonl"
+    if not path.is_file():
+        return None
+    try:
+        lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()[-4000:]
+    except OSError:
+        return None
+
+    pre_lo_ms = lo_ms - 90 * 60_000
+    last_pre_on: int | None = None
+    last_pre_off: int | None = None
+    earliest_post_on: int | None = None
+
+    for line in lines:
+        if "phone_screen_" not in line:
+            continue
+        try:
+            obj = json.loads(line)
+            if not isinstance(obj, dict):
+                continue
+            kind = str(obj.get("kind") or "")
+            ts = int(obj.get("tsMs") or 0)
+        except Exception:
+            continue
+        if kind == "phone_screen_on":
+            if pre_lo_ms <= ts < lo_ms and (last_pre_on is None or ts > last_pre_on):
+                last_pre_on = ts
+            elif lo_ms <= ts <= hi_ms and (earliest_post_on is None or ts < earliest_post_on):
+                earliest_post_on = ts
+        elif kind == "phone_screen_off":
+            if pre_lo_ms <= ts <= lo_ms and (last_pre_off is None or ts > last_pre_off):
+                last_pre_off = ts
+
+    if last_pre_on is not None and (last_pre_off is None or last_pre_on > last_pre_off):
+        return last_pre_on
+    return earliest_post_on
 
 
 def detect_calibrated_boundaries(
@@ -82,6 +133,7 @@ def detect_calibrated_boundaries(
     max_wake_extend_min: int = 60,
     v6_highfreq: dict[str, Any] | None = None,
     phone_screen_off_ms: int | None = None,
+    phone_screen_on_ms: int | None = None,
 ) -> dict[str, Any]:
     """Scan persisted minute telemetry (+ optional v6 1Hz motion) before/after raw bounds for missed sleep."""
     lo_ms = raw_start_ms - max_onset_extend_min * 60_000
@@ -199,22 +251,44 @@ def detect_calibrated_boundaries(
                 best_start_min = cand_start
                 break
 
-    # Walk forward from raw_wake_ms while user stays completely motionless at low HR
+    # Walk forward from raw_wake_ms while user stays worn & completely motionless at low HR
+    # Never extend past verified phone screen-on (including screen already ON right before raw_wake_ms),
+    # unworn band (`is_worn == 0`), or v6 1Hz active movement.
     best_wake_min = raw_wake_ms // 60_000
     max_allowed_min = hi_ms // 60_000
+    if phone_screen_on_ms is not None:
+        sc_on = int(phone_screen_on_ms)
+        if (raw_wake_ms - 90 * 60_000) <= sc_on < raw_wake_ms:
+            max_allowed_min = best_wake_min
+        elif raw_wake_ms <= sc_on <= hi_ms:
+            max_allowed_min = max(best_wake_min, min(max_allowed_min, (sc_on // 60_000) - 1))
     m = best_wake_min + 1
     bad_streak = 0
     while m <= max_allowed_min:
         r = by_min.get(m)
         if r is None:
             break
+        worn = r.get("is_worn")
+        if worn is not None and int(worn) == 0:
+            break
         steps = int(r.get("steps") or 0)
         intensity = int(r.get("raw_intensity") or 0)
         hr = int(r["heart_rate"]) if r.get("heart_rate") else None
         kind = int(r["raw_kind"]) if r.get("raw_kind") is not None else None
+        m1 = mot1hz.get(m)
+        wake_1hz_motion = bool(
+            m1
+            and (
+                float(m1.get("activePct") or 0.0) >= 0.20
+                or float(m1.get("maxBoutSec") or 0.0) >= 12.0
+                or float(m1.get("motionPct") or 0.0) >= 0.25
+            )
+        )
         is_still_asleep = (
             steps == 0
             and intensity == 0
+            and (worn is None or int(worn) == 1)
+            and not wake_1hz_motion
             and (
                 (kind in (0, 7, None) and (hr is None or hr <= sleep_hr_med + 9.0))
                 or (kind == 1 and (hr is None or hr <= sleep_hr_med + 6.0))
@@ -225,7 +299,13 @@ def detect_calibrated_boundaries(
             bad_streak = 0
         else:
             bad_streak += 1
-            if steps > 0 or intensity >= 2 or (hr is not None and hr >= sleep_hr_med + 12.0) or bad_streak >= 2:
+            if (
+                steps > 0
+                or intensity >= 2
+                or wake_1hz_motion
+                or (hr is not None and hr >= sleep_hr_med + 12.0)
+                or bad_streak >= 2
+            ):
                 break
         m += 1
 
@@ -390,6 +470,189 @@ def dehysteresis_firmware_stages(
     return _collapse_minute_labels_to_stages(device_id, start_min, labels, source=source)
 
 
+def _ramp(val: float, lo: float, hi: float) -> float:
+    """Smooth piecewise-linear ramp mapping `val <= lo -> 0.0`, `val >= hi -> 1.0`."""
+    if hi <= lo:
+        return 1.0 if val >= hi else 0.0
+    if val <= lo:
+        return 0.0
+    if val >= hi:
+        return 1.0
+    return (val - lo) / (hi - lo)
+
+
+def _quantile(sorted_vals: list[float], q: float) -> float:
+    """Linear-interpolated quantile on a non-empty pre-sorted list."""
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return sorted_vals[0]
+    pos = max(0.0, min(1.0, q)) * float(len(sorted_vals) - 1)
+    lo = int(math.floor(pos))
+    hi = min(len(sorted_vals) - 1, lo + 1)
+    frac = pos - float(lo)
+    return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
+
+
+def _theil_sen_fit(
+    pts: list[tuple[int, float]],
+    *,
+    max_slope_bpm_per_min: float = 2.5 / 60.0,
+) -> tuple[float, float]:
+    """Robust Theil-Sen linear regression `(slope_bpm_per_min, intercept)` with strict slope clamping."""
+    if not pts:
+        return (0.0, 62.0)
+    if len(pts) < 6:
+        return (0.0, float(statistics.median(y for _, y in pts)))
+
+    ordered = sorted(pts, key=lambda xy: xy[0])
+    # Evenly subsample to <= 96 points so pairwise slope count stays <= 4,560 (<1 ms in pure Python)
+    if len(ordered) > 96:
+        step = float(len(ordered) - 1) / 95.0
+        sample = [ordered[int(round(k * step))] for k in range(96)]
+    else:
+        sample = ordered
+
+    slopes: list[float] = []
+    m = len(sample)
+    for i in range(m):
+        xi, yi = sample[i]
+        for j in range(i + 1, m):
+            dx = sample[j][0] - xi
+            if dx >= 10:
+                slopes.append((sample[j][1] - yi) / float(dx))
+
+    raw_slope = float(statistics.median(slopes)) if slopes else 0.0
+    slope = max(-max_slope_bpm_per_min, min(max_slope_bpm_per_min, raw_slope))
+    intercept = float(statistics.median(y - slope * float(x) for x, y in ordered))
+    return (slope, intercept)
+
+
+def _trim_iqr_pts(pts: list[tuple[int, float]], k_iqr: float = 2.2, min_keep: int = 10) -> list[tuple[int, float]]:
+    if len(pts) < min_keep:
+        return pts
+    ys = sorted(y for _, y in pts)
+    med = _quantile(ys, 0.50)
+    iqr = max(2.0, _quantile(ys, 0.75) - _quantile(ys, 0.25))
+    lo = med - k_iqr * iqr
+    hi = med + k_iqr * iqr
+    kept = [(x, y) for x, y in pts if lo <= y <= hi]
+    return kept if len(kept) >= min_keep else pts
+
+
+def _compute_detrended_hr_baseline(
+    total_mins: int,
+    clean_pts: list[tuple[int, float]],
+    fallback_hr: float,
+    *,
+    max_slope_bpm_per_hour: float | None = None,
+    already_stage_filtered: bool = False,
+) -> tuple[list[float], float]:
+    """Compute circadian-detrended HR baseline & residual scale (`hr_scale`) for a sleep session.
+
+    - Slope bound ramps smoothly with session duration: `0.75 bpm/h` for `<= 240 min` (<= 4 h, where
+      1–2 sleep cycles with early DEEP and late LIGHT/REM can otherwise masquerade as circadian drift),
+      rising smoothly to `2.50 bpm/h` at `>= 420 min` (or caller override).
+    - Sessions `<= 300 min` (<= 5 h): global clamped Theil-Sen linear trend (trimming `[Q15, Q85]`
+      when inputs are not already N2-anchored, or light `±2.2 IQR` when N2-anchored).
+    - Sessions `> 300 min` (> 5 h): extra-wide `±120 min` (4 h) local clamped Theil-Sen with per-window
+      local IQR outlier rejection (no global amplitude amputation that could slice off early descents
+      or flat nocturnal nadirs) and truly symmetric bidirectional rate-limiting `0.5 * (fwd + bwd)`.
+    """
+    if total_mins <= 0:
+        return ([], 3.5)
+    if len(clean_pts) < 6:
+        med = float(statistics.median(y for _, y in clean_pts)) if clean_pts else fallback_hr
+        return ([med] * total_mins, 3.5)
+
+    eff_max_slope_h = (
+        float(max_slope_bpm_per_hour)
+        if max_slope_bpm_per_hour is not None
+        else (0.75 + 1.75 * _ramp(float(total_mins), 240.0, 420.0))
+    )
+    max_slope_pm = eff_max_slope_h / 60.0
+
+    if total_mins <= 300:
+        if already_stage_filtered:
+            pts = _trim_iqr_pts(clean_pts, k_iqr=2.2, min_keep=10)
+        else:
+            ys_sorted = sorted(y for _, y in clean_pts)
+            g_med = _quantile(ys_sorted, 0.50)
+            iqr = max(2.0, _quantile(ys_sorted, 0.75) - _quantile(ys_sorted, 0.25))
+            lo_trim = max(_quantile(ys_sorted, 0.15), g_med - 2.0 * iqr)
+            hi_trim = min(_quantile(ys_sorted, 0.85), g_med + 2.0 * iqr)
+            trimmed = [(x, y) for x, y in clean_pts if lo_trim <= y <= hi_trim]
+            pts = trimmed if len(trimmed) >= 12 else clean_pts
+        slope, intercept = _theil_sen_fit(pts, max_slope_bpm_per_min=max_slope_pm)
+        baseline = [intercept + slope * float(off) for off in range(total_mins)]
+    else:
+        # Symmetric anchor grid (~30 min spacing) & exact symmetric 240-min (±120m) local windows
+        # so time-reversal symmetry holds to floating-point precision for every duration > 300 min.
+        span = float(total_mins - 1)
+        n_seg = max(1, int(round(span / 30.0)))
+        anchors = [float(k) * span / float(n_seg) for k in range(n_seg + 1)]
+        raw_anchor_vals: list[float] = []
+        for a in anchors:
+            lo = max(0.0, min(a - 120.0, span - 240.0))
+            hi = min(span, lo + 240.0)
+            w_pts = [(x, y) for x, y in clean_pts if (lo - 1e-9) <= float(x) <= (hi + 1e-9)]
+            if len(w_pts) < 8:
+                w_pts = clean_pts
+            w_trim = _trim_iqr_pts(w_pts, k_iqr=2.2, min_keep=8)
+            sl, ic = _theil_sen_fit(w_trim, max_slope_bpm_per_min=max_slope_pm)
+            x_lo = float(min(x for x, _ in w_trim))
+            x_hi = float(max(x for x, _ in w_trim))
+            a_eval = max(x_lo, min(x_hi, a))
+            raw_anchor_vals.append(ic + sl * a_eval)
+
+        # Independent forward and backward rate-limit passes averaged symmetrically:
+        # strictly preserves the Lipschitz bound `<= max_slope_pm` AND guarantees time-reversal symmetry.
+        fwd = list(raw_anchor_vals)
+        for k in range(1, len(fwd)):
+            max_step = max_slope_pm * (anchors[k] - anchors[k - 1])
+            diff = fwd[k] - fwd[k - 1]
+            if diff > max_step:
+                fwd[k] = fwd[k - 1] + max_step
+            elif diff < -max_step:
+                fwd[k] = fwd[k - 1] - max_step
+
+        bwd = list(raw_anchor_vals)
+        for k in range(len(bwd) - 2, -1, -1):
+            max_step = max_slope_pm * (anchors[k + 1] - anchors[k])
+            diff = bwd[k] - bwd[k + 1]
+            if diff > max_step:
+                bwd[k] = bwd[k + 1] + max_step
+            elif diff < -max_step:
+                bwd[k] = bwd[k + 1] - max_step
+
+        anchor_vals = [0.5 * (f + b) for f, b in zip(fwd, bwd)]
+
+        # Linearly interpolate anchors across every minute
+        baseline = [0.0] * total_mins
+        seg = 0
+        for off in range(total_mins):
+            off_f = float(off)
+            while seg + 1 < len(anchors) and off_f > anchors[seg + 1] + 1e-9:
+                seg += 1
+            a0 = anchors[seg]
+            a1 = anchors[min(len(anchors) - 1, seg + 1)]
+            if a1 <= a0 + 1e-12:
+                baseline[off] = anchor_vals[seg]
+            else:
+                frac = max(0.0, min(1.0, (off_f - a0) / (a1 - a0)))
+                baseline[off] = anchor_vals[seg] * (1.0 - frac) + anchor_vals[seg + 1] * frac
+
+    # Residual scale from ALL clean motionless points (not trimmed!) so real stage spread is preserved
+    residuals = sorted(y - baseline[x] for x, y in clean_pts if 0 <= x < total_mins)
+    if len(residuals) >= 8:
+        res_iqr = _quantile(residuals, 0.75) - _quantile(residuals, 0.25)
+        hr_scale = max(2.8, res_iqr / 1.35)
+    else:
+        hr_scale = 3.5
+
+    return (baseline, hr_scale)
+
+
 _HMM_STATES = (STAGE_CODE_AWAKE, STAGE_CODE_LIGHT, STAGE_CODE_DEEP, STAGE_CODE_REM)
 
 # Empirically calibrated 1-minute sleep stage transition probabilities derived from
@@ -414,7 +677,7 @@ def viterbi_decode_sleep_stages(
     elapsed_mins: list[int] | None = None,
     trans_weight: float = 0.50,
 ) -> list[int]:
-    """Global HMM + Viterbi decoder with Borbély Process-S & ultradian (~95m) cycle priors.
+    """Global HMM + Viterbi decoder with onset lock, softened 10–45m REM taper & mild late Process-S decay.
 
     `trans_weight` (default 0.50, calibrated via Walch 2019 31-subject PSG ablation) controls
     transition inertia so single-minute noise is smoothed while brief 2-4m awakenings are not
@@ -426,21 +689,18 @@ def viterbi_decode_sleep_stages(
         return []
 
     def _time_prior(t_min: int) -> tuple[float, float, float, float]:
-        # First 10 min: sleep onset latency favors LIGHT/AWAKE, suppresses DEEP/REM
+        # First 10 min strictly aligned to calibrated true sleep onset: suppress premature DEEP/REM
         if t_min < 10:
-            return (0.25, 0.60, -1.20, -2.60)
-        # Process S (homeostatic slow-wave sleep decay across night)
-        deep_p = 0.55 * math.exp(-float(t_min) / 160.0) - 0.15
-        # Ultradian REM suppression during first ~45m, growing smoothly across later ~95m cycles
+            return (0.20, 0.60, -1.50, -2.60)
+        # Process-S homeostatic depletion in the second half of long nights (>3.5h), with ZERO free
+        # positive early-night DEEP gifting (short <=3.5h sleeps remain completely unbiased).
+        deep_p = -0.80 * _ramp(float(t_min), 210.0, 420.0)
+        # Softened 10..45m REM taper so afternoon naps & rebound REM can still emerge with strong physiology
         if t_min < 45:
-            rem_p = -2.20
-        elif t_min < 55:
-            rem_p = -1.00
+            rem_p = -1.20 * float(45 - t_min) / 35.0
         else:
-            growth = 0.25 * min(1.0, float(t_min - 50) / 120.0)
-            wave = 0.12 * math.sin(2.0 * math.pi * float(t_min - 70) / 95.0)
-            rem_p = growth + wave
-        return (0.0, 0.10, deep_p, rem_p)
+            rem_p = 0.15 * min(1.0, float(t_min - 45) / 180.0)
+        return (0.0, 0.05, deep_p, rem_p)
 
     # Initial state prior: sleep starts in LIGHT or brief AWAKE, not DEEP/REM
     init_log = (math.log(0.15), math.log(0.83), math.log(0.015), math.log(0.005))
@@ -553,10 +813,10 @@ def reconstruct_physiological_stages(
 ) -> tuple[list[SleepStageRow], dict[str, int]]:
     """Infer 4-stage sleep architecture (`DEEP / LIGHT / REM / AWAKE`) via HMM + Viterbi decoding.
 
-    Fuses Mi Band 11 v6 beat-to-beat IBI spectral/RSA features (`hfNorm`, `lfHfRatio`,
-    `respRegularity`, `ibiHrSd`, `rmssdMs`) + 1 Hz 2-bit wrist motion (`motionPct`) when archived
-    `00_08_01_v6.bin` blocks cover the sleep window, gracefully falling back to minute-level
-    HR/motion/`raw_kind`/`stress` + 10-min `hrv_samples` otherwise.
+    Fuses Mi Band 11 v6 beat-to-beat IBI spectral/RSA/Poincaré features (`hfNorm`, `lfHfRatio`,
+    `respRegularity`, `sd1Sd2`, `ibiHrSd`, Signal-A `sqi`) + 1 Hz 2-bit wrist motion (`motionPct`)
+    with robust circadian HR detrending (clamped Theil-Sen / ±120m wide-window for >5h nights),
+    smooth bounded scoring, and joint stillness + vagal hard gates for DEEP sleep.
     """
     start_min = start_ts_ms // 60_000
     end_min = wakeup_ts_ms // 60_000
@@ -568,36 +828,17 @@ def reconstruct_physiological_stages(
     hrv_pts = [(int(h["ts_ms"]) // 60_000, int(h["hrv_ms"])) for h in hrv_rows if h.get("hrv_ms")]
     hrv_med = float(statistics.median([v for _, v in hrv_pts])) if hrv_pts else 45.0
 
-    # Personal nightly distributions for scale-invariant z-scoring
-    valid_hrs: list[float] = []
-    for off in range(total_mins):
-        m = start_min + off
-        ib = ibi_by_min.get(m)
-        if ib and 35.0 <= float(ib.get("ibiHr") or 0.0) <= 130.0:
-            valid_hrs.append(float(ib["ibiHr"]))
-        else:
-            r = by_min.get(m)
-            if r and r.get("heart_rate") and 35 <= int(r["heart_rate"]) <= 130:
-                valid_hrs.append(float(r["heart_rate"]))
-    valid_hrs.sort()
-    if len(valid_hrs) >= 6:
-        hr_med = float(statistics.median(valid_hrs))
-        q25 = valid_hrs[int(len(valid_hrs) * 0.25)]
-        q75 = valid_hrs[int(len(valid_hrs) * 0.75)]
-        hr_scale = max(3.0, (q75 - q25) / 1.35)
-    elif valid_hrs:
-        hr_med = float(statistics.median(valid_hrs))
-        hr_scale = 4.0
-    else:
-        hr_med = float((rhr or 58) + 4)
-        hr_scale = 4.0
-
-    # Nightly baselines for beat-to-beat IBI spectral features when present
-    in_ibi = [ibi_by_min[start_min + off] for off in range(total_mins) if (start_min + off) in ibi_by_min]
-    hf_med = float(statistics.median(x["hfNorm"] for x in in_ibi)) if in_ibi else 0.50
-    lfhf_med = float(statistics.median(x["lfHfRatio"] for x in in_ibi)) if in_ibi else 1.00
-    ihr_sd_med = float(statistics.median(x["ibiHrSd"] for x in in_ibi)) if in_ibi else 3.20
-    ibi_rmssd_med = float(statistics.median(x["rmssdMs"] for x in in_ibi)) if in_ibi else hrv_med
+    def _is_motionless_minute(m_idx: int) -> bool:
+        r_m = by_min.get(m_idx) or {}
+        if int(r_m.get("steps") or 0) > 0 or int(r_m.get("raw_intensity") or 0) > 0:
+            return False
+        m1_m = mot1hz_by_min.get(m_idx)
+        if m1_m is not None:
+            return (
+                float(m1_m.get("motionPct") or 0.0) <= 0.04
+                and float(m1_m.get("maxBoutSec") or 0.0) < 6.0
+            )
+        return True
 
     def _nearest_hrv(minute_idx: int) -> int | None:
         best_val = None
@@ -608,6 +849,114 @@ def reconstruct_physiological_stages(
                 best_dist = d
                 best_val = hv
         return best_val
+
+    # Model D: collect clean motionless high-SQI HR points for robust circadian detrending.
+    # Preferentially anchor trend on verified mid-autonomic v6 spectral N2 minutes (`0.42 <= hfNorm <= 0.62`)
+    # ONLY when usable v6 covers >=75% of clean motionless minutes across both ends of the session
+    # (never discarding the uncovered half of a partial-v6 night).
+    n2_anchor_hr_pts: list[tuple[int, float]] = []
+    clean_hr_pts: list[tuple[int, float]] = []
+    all_hr_pts: list[tuple[int, float]] = []
+    usable_v6_clean_count = 0
+    for off in range(total_mins):
+        m = start_min + off
+        ib = ibi_by_min.get(m)
+        is_still = _is_motionless_minute(m)
+        hr_val: float | None = None
+        hr_clean = False
+        is_n2_like = False
+        ib_usable = (
+            ib is not None
+            and float(ib.get("sqi", 1.0)) >= 0.25
+            and 35.0 <= float(ib.get("ibiHr") or 0.0) <= 130.0
+        )
+        if ib_usable:
+            assert ib is not None
+            hr_val = float(ib["ibiHr"])
+            hr_clean = is_still and float(ib.get("sqi", 1.0)) >= 0.45
+            if hr_clean:
+                usable_v6_clean_count += 1
+            hf_m = float(ib.get("hfNorm", 0.5))
+            is_n2_like = hr_clean and (0.42 <= hf_m <= 0.62)
+        else:
+            r_m = by_min.get(m)
+            if r_m and r_m.get("heart_rate") and 35 <= int(r_m["heart_rate"]) <= 130:
+                hr_val = float(r_m["heart_rate"])
+                hr_clean = is_still
+        if hr_val is not None:
+            all_hr_pts.append((off, hr_val))
+            if hr_clean:
+                clean_hr_pts.append((off, hr_val))
+            if is_n2_like:
+                n2_anchor_hr_pts.append((off, hr_val))
+
+    max_n2_gap = (
+        max(
+            (n2_anchor_hr_pts[k + 1][0] - n2_anchor_hr_pts[k][0] for k in range(len(n2_anchor_hr_pts) - 1)),
+            default=total_mins,
+        )
+        if len(n2_anchor_hr_pts) >= 2
+        else total_mins
+    )
+    use_n2_anchors = (
+        len(clean_hr_pts) >= 16
+        and usable_v6_clean_count >= int(len(clean_hr_pts) * 0.75)
+        and len(n2_anchor_hr_pts) >= max(16, int(len(clean_hr_pts) * 0.25))
+        and n2_anchor_hr_pts[0][0] <= int(total_mins * 0.20)
+        and n2_anchor_hr_pts[-1][0] >= int(total_mins * 0.80)
+        and max_n2_gap <= 150
+    )
+    if use_n2_anchors:
+        detrend_pts = n2_anchor_hr_pts
+    elif len(clean_hr_pts) >= 12:
+        detrend_pts = clean_hr_pts
+    else:
+        detrend_pts = all_hr_pts
+
+    fallback_hr = float((rhr or 58) + 4)
+    hr_baseline, hr_scale = _compute_detrended_hr_baseline(
+        total_mins,
+        detrend_pts,
+        fallback_hr,
+        already_stage_filtered=use_n2_anchors,
+    )
+    # Recompute residual spread across ALL clean motionless points so stage amplitude isn't shrunk
+    if len(clean_hr_pts) >= 8:
+        all_res = sorted(y - hr_baseline[x] for x, y in clean_hr_pts if 0 <= x < total_mins)
+        res_iqr = _quantile(all_res, 0.75) - _quantile(all_res, 0.25)
+        hr_scale = max(2.8, res_iqr / 1.35)
+
+    # Nightly reference quantiles computed ONLY on clean, motionless, high-SQI IBI minutes
+    # Never fall back to sqi < 0.25 stubs (whose zeroed metrics would poison ihr_sd_med / sd12_med).
+    in_ibi_clean: list[dict[str, float]] = []
+    in_ibi_mid: list[dict[str, float]] = []
+    for off in range(total_mins):
+        m = start_min + off
+        ib = ibi_by_min.get(m)
+        if ib is None:
+            continue
+        sqi_m = float(ib.get("sqi", 1.0))
+        if sqi_m >= 0.50 and _is_motionless_minute(m):
+            in_ibi_clean.append(ib)
+        if sqi_m >= 0.25:
+            in_ibi_mid.append(ib)
+
+    ref_ibi = in_ibi_clean if len(in_ibi_clean) >= 15 else (in_ibi_mid if len(in_ibi_mid) >= 10 else [])
+    if ref_ibi:
+        hf_med = float(statistics.median(x["hfNorm"] for x in ref_ibi))
+        lfhf_med = float(statistics.median(x["lfHfRatio"] for x in ref_ibi))
+        ihr_sd_med = max(1.2, float(statistics.median(x["ibiHrSd"] for x in ref_ibi)))
+        sd12_med = max(0.18, float(statistics.median(float(x.get("sd1Sd2", 0.45)) for x in ref_ibi)))
+        resp_sorted = sorted(float(x["respRegularity"]) for x in ref_ibi)
+        resp_p75 = _quantile(resp_sorted, 0.75)
+        resp_p25 = _quantile(resp_sorted, 0.25)
+    else:
+        hf_med = 0.50
+        lfhf_med = 1.00
+        ihr_sd_med = 3.20
+        sd12_med = 0.45
+        resp_p75 = 0.78
+        resp_p25 = 0.45
 
     def _local_hr_sd(minute_idx: int) -> float:
         vals = []
@@ -628,10 +977,10 @@ def reconstruct_physiological_stages(
         r = by_min.get(m) or {}
         ib = ibi_by_min.get(m)
         m1 = mot1hz_by_min.get(m)
+        hr_base = hr_baseline[off]
 
         # Log-likelihood accumulators: [AWAKE, LIGHT, DEEP, REM]
-        # LIGHT (N1/N2) is the physiological ~50-60% sleep baseline; DEEP & REM require positive
-        # cardiac/autonomic/respiratory evidence to pull the Viterbi path out of LIGHT.
+        # LIGHT (N1/N2) is the physiological ~50–60% resting baseline; DEEP & REM must earn it.
         e_awake = -0.50
         e_light = 0.65
         e_deep = 0.0
@@ -640,29 +989,47 @@ def reconstruct_physiological_stages(
         steps = int(r.get("steps") or 0)
         inten = int(r.get("raw_intensity") or 0)
         kind = r.get("raw_kind")
-        stress = int(r["stress"]) if (r.get("stress") and int(r["stress"]) > 0) else None
 
-        # 1. Motion evidence (prefer 60x higher-res 1Hz v6 motion when available)
-        # Stillness separates SLEEP (LIGHT/DEEP/REM) from AWAKE rather than favoring DEEP/REM over LIGHT.
+        # Crisp 1-minute HR (used both to separate postural roll-over from true AWAKE and to bypass 3m blur)
+        hr_1m: float | None = None
+        if ib is not None and float(ib.get("sqi", 1.0)) >= 0.35 and ib.get("ibiHr60s"):
+            hr_1m = float(ib["ibiHr60s"])
+        elif r.get("heart_rate") and 35 <= int(r["heart_rate"]) <= 140:
+            hr_1m = float(r["heart_rate"])
+        hr_z_1m = ((hr_1m - hr_base) / hr_scale) if hr_1m is not None else 0.0
+
+        # 1. Motion evidence (1-minute crisp resolution, never blurred by 3-min IBI DFT window)
+        deep_still_ok = False
+        rem_still_ok = False
         if m1 is not None:
             mot_pct = float(m1.get("motionPct") or 0.0)
             act_pct = float(m1.get("activePct") or 0.0)
             max_bout = float(m1.get("maxBoutSec") or 0.0)
-            if steps > 0 or inten >= 2 or max_bout >= 12.0 or act_pct >= 0.14 or mot_pct >= 0.22:
+            heavy_wake_motion = steps > 0 or inten >= 2 or max_bout >= 20.0 or act_pct >= 0.40 or mot_pct >= 0.45
+            mod_motion_with_arousal = (
+                (max_bout >= 12.0 or act_pct >= 0.14 or mot_pct >= 0.22)
+                and hr_1m is not None
+                and (hr_z_1m >= 0.50 or (hr_1m - hr_base) >= 3.5)
+            )
+            if heavy_wake_motion or mod_motion_with_arousal:
                 e_awake += 3.40
                 e_deep -= 2.80
                 e_rem -= 2.80
                 e_light -= 0.70
-            elif mot_pct <= 0.03 and steps == 0 and inten == 0:
+            elif mot_pct <= 0.04 and max_bout < 6.0 and steps == 0 and inten == 0:
+                # Equal credit across all sleep states: stillness separates SLEEP from AWAKE, not DEEP from LIGHT
                 e_awake -= 1.80
                 e_light += 0.25
-                e_deep += 0.30
+                e_deep += 0.25
                 e_rem += 0.25
+                deep_still_ok = True
+                rem_still_ok = True
             else:
-                e_awake -= 0.30
-                e_light += 0.60
-                e_deep -= 0.85
-                e_rem -= 0.75
+                # Restless / brief posture roll-over without HR arousal: stay LIGHT, hard-gate DEEP & REM
+                e_awake -= 0.20
+                e_light += 0.70
+                e_deep -= 1.80
+                e_rem -= 1.10
         else:
             if steps > 0 or inten >= 2:
                 e_awake += 3.40
@@ -671,14 +1038,16 @@ def reconstruct_physiological_stages(
                 e_light -= 0.70
             elif inten == 1:
                 e_awake -= 0.20
-                e_light += 0.55
-                e_deep -= 0.90
-                e_rem -= 0.85
+                e_light += 0.65
+                e_deep -= 1.60
+                e_rem -= 1.00
             else:
                 e_awake -= 1.60
                 e_light += 0.20
                 e_deep += 0.20
                 e_rem += 0.15
+                deep_still_ok = True
+                rem_still_ok = True
 
         if kind == 7:
             e_light += 0.15
@@ -686,86 +1055,143 @@ def reconstruct_physiological_stages(
             e_rem += 0.15
             e_awake -= 0.35
 
-        # 2. Cardiac / Autonomic evidence (prefer v6 beat-to-beat IBI spectral + RSA)
+        # Sharp 1-minute HR surge bypass (continuous ramp, capable of electing AWAKE on sustained restless tachycardia)
+        if hr_1m is not None:
+            surge = max(_ramp(hr_z_1m, 1.8, 2.8), _ramp(hr_1m - hr_base, 10.0, 16.0))
+            if surge > 0.0:
+                if not deep_still_ok:
+                    e_awake += 2.60 * surge
+                    e_light -= 1.10 * surge
+                    e_deep -= 1.20 * surge
+                    e_rem -= 1.00 * surge
+                else:
+                    e_awake += 1.25 * surge
+
+        # 2. Cardiac / Autonomic evidence (v6 beat-to-beat IBI spectral/RSA/Poincaré, scaled by Signal-A SQI)
         if ib is not None:
+            sqi = max(0.0, min(1.0, float(ib.get("sqi", 1.0))))
             hr = float(ib["ibiHr"])
-            hr_z = (hr - hr_med) / hr_scale
+            hr_z = (hr - hr_base) / hr_scale
             hf_n = float(ib["hfNorm"])
             lf_hf = float(ib["lfHfRatio"])
             resp_reg = float(ib["respRegularity"])
             ihr_sd = float(ib["ibiHrSd"])
-            rmssd_b = float(ib["rmssdMs"])
+            sd12 = float(ib.get("sd1Sd2", sd12_med))
 
-            # Heart rate level relative to night baseline
-            if hr_z <= -0.45:
-                e_deep += 0.95
-                e_rem -= 0.65
-            elif hr_z >= 0.45:
-                e_rem += 0.95
-                e_deep -= 0.85
+            c_light = 0.0
+            c_deep = 0.0
+            c_rem = 0.0
+
+            # Resting LIGHT bonus only when BOTH HR and autonomic balance are mid-range
+            # Use person-relative sympathetic ceiling so elevated-LF/HF sleepers keep LIGHT protection.
+            symp_neut_lo = max(1.25, lfhf_med * 1.15)
+            autonomic_neutral = (1.0 - _ramp(hf_n, 0.60, 0.74)) * (
+                1.0 - _ramp(lf_hf, symp_neut_lo, symp_neut_lo + 0.60)
+            )
+            c_light += 0.35 * (1.0 - _ramp(abs(hr_z), 0.25, 0.80)) * autonomic_neutral
+
+            # Model E: absolute vagal dominance + stillness + non-elevated HR hard gates for DEEP
+            vagal_abs_ok = hf_n >= 0.54 and lf_hf <= 0.88
+            hr_not_elevated = hr_z <= 0.45
+            deep_gate_ok = deep_still_ok and vagal_abs_ok and hr_not_elevated
+
+            if deep_gate_ok:
+                d_hr = 0.90 * _ramp(-hr_z, 0.15, 0.95)
+                # Cap hf_ref at 0.62 so deeply restorative sleeps with high median HF don't self-penalize to 0m DEEP
+                hf_ref = min(0.62, max(0.54, hf_med + 0.02))
+                d_vagal = 0.90 * _ramp(hf_n, hf_ref - 0.02, hf_ref + 0.14)
+                # Model C: nightly top-quartile respRegularity, strictly bound to stillness + vagal hard gate
+                resp_hi = max(0.62, min(0.84, resp_p75))
+                d_resp = 0.45 * _ramp(resp_reg, resp_hi - 0.05, min(0.95, resp_hi + 0.09))
+                # Poincaré SD1/SD2 (modest weight, nightly-relative, SQI-scaled to absorb 40ms quantization)
+                d_sd12 = 0.25 * _ramp(sd12, sd12_med * 1.04, sd12_med * 1.38)
+
+                # Smooth primary coherence: secondary signals ramp in smoothly as HR/vagal support strengthens
+                coh = _ramp(d_hr + d_vagal, 0.30, 0.60)
+                deep_pos = min(1.95, d_hr + d_vagal + (0.35 + 0.65 * coh) * (d_resp + d_sd12))
+                c_deep += deep_pos
+                c_rem -= 0.75 * _ramp(d_hr + d_vagal, 0.65, 1.35)
             else:
-                e_light += 0.40
-            if hr_z >= 2.20:
-                e_awake += 1.20
+                # Sympathetic dominance explicitly suppresses DEEP (blocks N2/micro-arousal LF/HF>=1.10)
+                if lf_hf >= 1.05:
+                    c_deep -= 0.95 * _ramp(lf_hf, 1.05, 1.65)
+                elif hf_n < 0.48:
+                    c_deep -= 0.55 * _ramp(0.48 - hf_n, 0.0, 0.14)
 
-            # Frequency-domain vagal vs sympathetic balance (LF/HF & HF_norm)
-            if hf_n >= max(0.55, hf_med + 0.06):
-                e_deep += 0.75
-                e_rem -= 0.45
-            elif hf_n <= min(0.40, hf_med - 0.06) or lf_hf >= max(1.50, lfhf_med + 0.40):
-                e_rem += 0.75
-                e_deep -= 0.65
+            # Elevated detrended HR suppresses DEEP
+            if hr_z >= 0.35:
+                c_deep -= 0.90 * _ramp(hr_z, 0.35, 1.15)
 
-            # RSA-derived respiratory spectral regularity (regular in N3 Deep, irregular in REM)
-            if resp_reg >= 0.48:
-                e_deep += 0.55
-                e_rem -= 0.35
-            elif resp_reg <= 0.30:
-                e_rem += 0.45
-                e_deep -= 0.35
+            # REM evidence (smooth bounded ramps, gated by muscle-atonia stillness, non-low HR & SQI)
+            # Never cap lf_ref below the sleeper's own nightly median lfhf_med (prevents high-LF/HF
+            # sleepers or fragmented/apnea nights from misclassifying calm LIGHT as REM).
+            rem_hr_vagal_ok = hr_z > -0.45 and hf_n < max(0.55, hf_med + 0.08)
+            if rem_still_ok and rem_hr_vagal_ok:
+                r_hr = 0.85 * _ramp(hr_z, 0.25, 1.10)
+                lf_ref = max(1.25, lfhf_med * 1.25)
+                r_symp = 0.75 * max(
+                    _ramp(lf_hf, lf_ref - 0.15, lf_ref + max(0.65, 0.45 * lf_ref)),
+                    _ramp(min(0.45, hf_med - 0.05) - hf_n, 0.0, 0.15),
+                )
+                r_var = (
+                    0.40 * _ramp(ihr_sd, ihr_sd_med * 1.10, ihr_sd_med * 1.50)
+                    + 0.20 * _ramp(sd12_med * 0.90 - sd12, 0.0, max(0.08, sd12_med * 0.35))
+                )
+                resp_lo = min(0.50, resp_p25)
+                r_resp = 0.30 * _ramp(resp_lo - resp_reg, -0.04, 0.16)
+                rem_coh = _ramp(r_hr + r_symp, 0.30, 0.60)
+                c_rem += min(1.85, r_hr + r_symp + (0.35 + 0.65 * rem_coh) * (r_var + r_resp))
 
-            # Beat-to-beat IHR stability & RMSSD
-            if ihr_sd <= ihr_sd_med * 0.82:
-                e_deep += 0.40
-            elif ihr_sd >= ihr_sd_med * 1.18:
-                e_rem += 0.45
-                e_deep -= 0.35
-
-            if rmssd_b >= ibi_rmssd_med * 1.10:
-                e_deep += 0.30
-            elif rmssd_b <= ibi_rmssd_med * 0.82:
-                e_rem += 0.30
+            # Scale all cardiac/spectral emissions by Signal-A optical SQI (bad contact -> neutral LIGHT fallback)
+            e_light += c_light * sqi
+            e_deep += c_deep * sqi
+            e_rem += c_rem * sqi
         else:
-            # Graceful fallback: minute HR + local 5-min HR SD + 10-min HRV + stress
+            # Graceful fallback when v6 0x01 IBI is absent: detrended minute HR + local 5m HR SD + 10m HRV
             hr_val = float(r["heart_rate"]) if (r.get("heart_rate") and 35 <= int(r["heart_rate"]) <= 140) else None
             loc_sd = _local_hr_sd(m)
-            if hr_val is not None:
-                hr_z = (hr_val - hr_med) / hr_scale
-                if hr_z <= -0.45 and loc_sd <= 3.8:
-                    e_deep += 1.25
-                    e_rem -= 0.75
-                elif hr_z >= 0.45 or (hr_z >= 0.15 and loc_sd >= 2.8):
-                    e_rem += 1.25
-                    e_deep -= 0.90
-                else:
-                    e_light += 0.50
-                if hr_z >= 2.20:
-                    e_awake += 1.20
-
             near_hrv = _nearest_hrv(m)
-            if near_hrv is not None:
-                if near_hrv >= hrv_med * 1.05:
-                    e_deep += 0.45
-                    e_rem -= 0.30
-                elif near_hrv <= hrv_med * 0.80:
-                    e_rem += 0.45
-                    e_deep -= 0.35
 
-        if stress is not None:
-            if stress <= 18:
-                e_deep += 0.25
-            elif stress >= 35:
-                e_deep -= 0.25
+            if hr_val is not None:
+                hr_z = (hr_val - hr_base) / hr_scale
+                hrv_ratio = (float(near_hrv) / max(1.0, hrv_med)) if near_hrv is not None else 1.0
+                hrv_neutral = (1.0 - _ramp(hrv_ratio, 1.08, 1.25)) * (1.0 - _ramp(0.90 - hrv_ratio, 0.0, 0.18))
+                e_light += 0.35 * (1.0 - _ramp(abs(hr_z), 0.15, 0.55)) * hrv_neutral
+
+                # Fallback DEEP gate: stillness + low HR + steady HR + non-suppressed HRV (mirroring v6 vagal gate)
+                # Both HR & HRV terms ramp smoothly from 0 at hr_z = -0.15 so e_deep is strictly C0-continuous.
+                fb_vagal_ok = near_hrv is None or hrv_ratio >= 0.85
+                if deep_still_ok and fb_vagal_ok and hr_z <= -0.15 and loc_sd <= 3.8:
+                    fb_d_hr = 1.30 * _ramp(-hr_z, 0.15, 0.75)
+                    fb_d_hrv = (
+                        0.55 * _ramp(hrv_ratio, 1.04, 1.26) * _ramp(-hr_z, 0.15, 0.45)
+                        if near_hrv is not None
+                        else 0.0
+                    )
+                    e_deep += min(1.75, fb_d_hr + fb_d_hrv)
+                    e_rem -= 0.70 * _ramp(-hr_z, 0.25, 0.95)
+
+                # Continuous elevated-HR & suppressed-HRV suppression + REM scoring (no cliff at hr_z = -0.15)
+                if hr_z >= 0.20:
+                    e_deep -= 0.85 * _ramp(hr_z, 0.20, 1.10)
+                if near_hrv is not None and hrv_ratio < 0.85:
+                    e_deep -= 0.55 * _ramp(0.85 - hrv_ratio, 0.0, 0.25)
+                if rem_still_ok:
+                    fb_r_hr = 1.05 * max(
+                        _ramp(hr_z, 0.25, 1.05),
+                        0.85 * _ramp(hr_z, 0.10, 0.65) * _ramp(loc_sd, 2.2, 3.8),
+                    )
+                    fb_r_hrv = (
+                        0.45 * _ramp(0.88 - hrv_ratio, 0.0, 0.25)
+                        if near_hrv is not None
+                        else 0.0
+                    )
+                    e_rem += min(1.65, fb_r_hr + fb_r_hrv)
+            elif near_hrv is not None:
+                if deep_still_ok and near_hrv >= hrv_med * 1.10:
+                    e_deep += 0.35 * _ramp(float(near_hrv) / max(1.0, hrv_med), 1.08, 1.30)
+                elif rem_still_ok and near_hrv <= hrv_med * 0.78:
+                    e_rem += 0.35 * _ramp(0.82 - float(near_hrv) / max(1.0, hrv_med), 0.0, 0.22)
 
         emissions.append((e_awake, e_light, e_deep, e_rem))
 
@@ -807,7 +1233,9 @@ def apply_sleep_calibration(
     """Calibrate an existing sleep session's boundaries and/or stages using persisted raw telemetry.
 
     `mode`:
-    - `"auto"`: if firmware stages exist and awake > 15% of span -> `dehysteresis`; if no stages -> `reconstruct`.
+    - `"auto"`: reconstructs when firmware stages are absent, boundaries shifted `>= 5m`, or
+      `prefer_self_algorithm=True` with sufficient cardiac telemetry (`v6 IBI sqi>=0.35` or minute HR);
+      otherwise if firmware awake > 10% (or any `>= 10m` awake span) -> `dehysteresis`, else `boundaries_only`.
     - `"dehysteresis"`: remove false micro-arousal AWAKE tails from firmware stages.
     - `"reconstruct"`: infer full 4-stage architecture from HR/motion/HRV.
     - `"boundaries_only"`: only adjust start/wakeup without touching stages.
@@ -839,8 +1267,12 @@ def apply_sleep_calibration(
     v6_hf = load_v6_highfreq_for_window(eff_raw_bin_dir, orig_start - 5400_000, orig_wake + 3600_000)
 
     if new_start_ts_ms is None or new_wakeup_ts_ms is None:
+        timeline_dir = store.db_path.parent
         screen_off_ms = _last_phone_screen_off_before(
-            eff_raw_bin_dir.parent, orig_start - 90 * 60_000, orig_start
+            timeline_dir, orig_start - 90 * 60_000, orig_start
+        )
+        screen_on_ms = _first_phone_screen_on_after(
+            timeline_dir, orig_wake, orig_wake + 60 * 60_000
         )
         det = detect_calibrated_boundaries(
             store,
@@ -849,6 +1281,7 @@ def apply_sleep_calibration(
             raw_wake_ms=orig_wake,
             v6_highfreq=v6_hf,
             phone_screen_off_ms=screen_off_ms,
+            phone_screen_on_ms=screen_on_ms,
         )
         eff_start = int(new_start_ts_ms) if new_start_ts_ms is not None else int(det["startTsMs"])
         eff_wake = int(new_wakeup_ts_ms) if new_wakeup_ts_ms is not None else int(det["wakeupTsMs"])
@@ -886,8 +1319,15 @@ def apply_sleep_calibration(
     span_min = max(1, int(round((eff_wake - eff_start) / 60_000.0)))
     eff_start_min = eff_start // 60_000
     eff_end_min = eff_wake // 60_000
-    ibi_cov = sum(1 for m in (v6_hf.get("ibiByMin") or {}) if eff_start_min <= m < eff_end_min)
+    ibi_cov = sum(
+        1
+        for m, v in (v6_hf.get("ibiByMin") or {}).items()
+        if eff_start_min <= m < eff_end_min and float(v.get("sqi", 1.0)) >= 0.35
+    )
     mot_cov = sum(1 for m in (v6_hf.get("motion1hzByMin") or {}) if eff_start_min <= m < eff_end_min)
+    hr_act_cov = sum(
+        1 for r in act_rows if r.get("heart_rate") and 35 <= int(r["heart_rate"]) <= 140
+    )
 
     eff_mode = mode.strip().lower()
     if eff_mode == "auto":
@@ -902,7 +1342,7 @@ def apply_sleep_calibration(
         sig_boundary_shift = (orig_start - eff_start) >= 5 * 60_000 or (eff_wake - orig_wake) >= 5 * 60_000
         if not fw_stages or sig_boundary_shift:
             eff_mode = "reconstruct"
-        elif prefer_self_algorithm and (ibi_cov >= 25 or mot_cov >= 25 or len(act_rows) >= 30):
+        elif prefer_self_algorithm and (ibi_cov >= 25 or hr_act_cov >= 30):
             eff_mode = "reconstruct"
         else:
             fw_awake = int(orig.get("awake_min") or 0)
@@ -913,7 +1353,7 @@ def apply_sleep_calibration(
     light_min = orig.get("light_min")
     rem_min = orig.get("rem_min")
     awake_min = orig.get("awake_min")
-    net_sleep_min = span_min
+    net_sleep_min = max(1, span_min - int(awake_min or 0)) if awake_min is not None else span_min
 
     if eff_mode == "dehysteresis" and fw_stages:
         new_stages, totals = dehysteresis_firmware_stages(
@@ -1051,11 +1491,17 @@ def auto_calibrate_recent_sleep_sessions(
         v6_hf = load_v6_highfreq_for_window(eff_raw_bin_dir, st_ms, wk_ms)
         st_m = st_ms // 60_000
         wk_m = wk_ms // 60_000
-        v6_cov = max(
-            sum(1 for m in (v6_hf.get("ibiByMin") or {}) if st_m <= m < wk_m),
-            sum(1 for m in (v6_hf.get("motion1hzByMin") or {}) if st_m <= m < wk_m),
+        hr_act_cov = sum(
+            1 for r in act_rows if r.get("heart_rate") and 35 <= int(r["heart_rate"]) <= 140
         )
-        if len(act_rows) < max(15, int(span_min * 0.45)) and v6_cov < max(15, int(span_min * 0.30)):
+        ibi_sqi_cov = sum(
+            1
+            for m, v in (v6_hf.get("ibiByMin") or {}).items()
+            if st_m <= m < wk_m and float(v.get("sqi", 1.0)) >= 0.35
+        )
+        # Gate auto-calibration on verified CARDIAC coverage (valid minute HR or high-SQI v6 IBI);
+        # 1Hz motion alone (e.g. when PPG slipped to sqi=0.0) cannot distinguish DEEP/LIGHT/REM.
+        if hr_act_cov < max(15, int(span_min * 0.45)) and ibi_sqi_cov < max(15, int(span_min * 0.30)):
             continue
         try:
             res = apply_sleep_calibration(

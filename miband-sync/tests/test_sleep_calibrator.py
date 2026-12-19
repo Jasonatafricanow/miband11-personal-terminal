@@ -875,3 +875,614 @@ def test_auto_calibrate_recent_sleep_and_overwrite_protection(tmp_path: Path) ->
     assert rows_after[0]["source"] == "algo_calibrated"
     assert (rows_after[0]["deep_min"] or 0) + (rows_after[0]["light_min"] or 0) + (rows_after[0]["rem_min"] or 0) > 100
 
+
+def test_v6_cross_file_block_dedup_longer_payload_and_signal_b_last_block(tmp_path: Path) -> None:
+    import struct
+    import zlib
+
+    from miband_sync.v6_highfreq import load_v6_highfreq_for_window
+
+    def _make_v6_bin(blocks: list[tuple[int, int, bytes]]) -> bytes:
+        buf = bytearray(b"\x00" * 64)
+        for ts_s, blk_type, payload in blocks:
+            buf += (
+                b"\xfb\xfa\xfc\xff"
+                + bytes([17])
+                + struct.pack("<Q", ts_s * 10**9)
+                + bytes([blk_type, blk_type])
+                + struct.pack(">H", len(payload))
+                + payload
+            )
+        buf += struct.pack("<I", zlib.crc32(buf) & 0xFFFFFFFF)
+        return bytes(buf)
+
+    ts0 = _ts_ms(2026, 12, 19, 16, 0) // 1000
+    # 600 beats * 1000ms = 600.0s nominal sum per block, spaced 595s apart (ratio ~ 0.99167)
+    full_600 = bytes([100] * 600)  # 100 * 10ms = 1000ms
+    trunc_200 = bytes([100] * 200)
+    partial_300 = bytes([100] * 300)
+
+    # File A (earlier): full block 0, full block 1, partial block 2
+    (tmp_path / "20261219T080000_00_08_01_v6.bin").write_bytes(
+        _make_v6_bin([(ts0, 0x01, full_600), (ts0 + 595, 0x01, full_600), (ts0 + 1190, 0x01, partial_300)])
+    )
+    # File B (later, ±1s ts jitter): truncated block 0 (must NOT overwrite!), full block 1, full block 2 (must win!)
+    (tmp_path / "20261219T083000_00_08_01_v6.bin").write_bytes(
+        _make_v6_bin([(ts0 + 1, 0x01, trunc_200), (ts0 + 596, 0x01, full_600), (ts0 + 1191, 0x01, full_600)])
+    )
+
+    loaded = load_v6_highfreq_for_window(tmp_path, ts0 * 1000, (ts0 + 1800) * 1000)
+    assert loaded["filesScanned"] == 2
+    assert loaded["ibiBlockCount"] == 3  # ±2s cross-file dedup collapsed 6 -> 3 blocks
+    assert 0.988 <= loaded["clockScaleRatio"] <= 0.996  # ~595/600 = 0.99167
+    # Both early minutes (block 0 from file A, not truncated file B) and late minutes (block 2 from file B) covered!
+    m0 = ts0 // 60
+    assert (m0 + 4) in loaded["ibiByMin"]
+    assert (m0 + 25) in loaded["ibiByMin"]
+    # IBI value itself must stay untouched at 60 bpm (clock alignment scales timestamps only, never ibi_ms!)
+    assert 59.5 <= loaded["ibiByMin"][m0 + 25]["ibiHr"] <= 60.5
+
+
+def test_signal_a_optical_slippage_bounded_mad_sqi_blocks_false_rem() -> None:
+    from miband_sync.v6_highfreq import clean_ibi_series
+
+    # Build a 10-minute beat stream: minutes 0..3 clean 920ms, minutes 4..6 severe post-turn slippage
+    # (alternating 520ms / 1480ms / 2120ms bursts while wrist is motionless!), minutes 7..9 clean 920ms
+    ts0 = _ts_ms(2026, 12, 19, 21, 0) // 1000
+    raw_beats: list[tuple[float, float]] = []
+    t = float(ts0)
+    for k in range(620):
+        rel_m = (t - ts0) / 60.0
+        if 4.0 <= rel_m < 7.0:
+            # Heavy optical slippage: ~25% wild jumps >= 300ms
+            if k % 4 == 0:
+                ibi = 520.0
+            elif k % 4 == 2:
+                ibi = 1520.0 if (k % 8 == 2) else 2120.0
+            else:
+                ibi = 920.0
+        else:
+            ibi = 920.0 + (20.0 if k % 2 == 0 else -20.0)
+        raw_beats.append((t, ibi))
+        t += ibi / 1000.0
+
+    cleaned = clean_ibi_series(raw_beats)
+    # Bounded MAD + neighbor pre-filter must eliminate the 520ms / 1520ms / 2120ms optical spikes
+    bad_surviving = [v for _, v in cleaned if v <= 600.0 or v >= 1450.0]
+    assert len(bad_surviving) == 0
+
+    feats = extract_minute_ibi_features(cleaned, raw_beats=raw_beats)
+    m0 = ts0 // 60
+    assert feats[m0 + 2]["sqi"] >= 0.90  # Clean window
+    assert feats[m0 + 5]["sqi"] <= 0.20  # Severe optical slippage window flagged low SQI
+
+    # Feed low-SQI motionless minutes with fake REM-like spectral metrics into stage decoder -> must stay LIGHT!
+    st_ms = ts0 * 1000
+    wk_ms = st_ms + 120 * 60_000
+    act_rows = [{"ts_ms": (m0 + i) * 60_000, "steps": 0, "heart_rate": 65, "raw_intensity": 0, "raw_kind": 7} for i in range(120)]
+    ibi_map = {}
+    mot_map = {}
+    for i in range(120):
+        m = m0 + i
+        mot_map[m] = {"totalSec": 60.0, "activeSec": 0.0, "microSec": 0.0, "stillSec": 60.0, "maxBoutSec": 0.0, "motionPct": 0.0, "activePct": 0.0}
+        if 70 <= i < 100:
+            # Simulated post-turn slippage: extreme fake REM numbers, but sqi = 0.05
+            ibi_map[m] = {
+                "ibiHr": 73.0, "ibiHr60s": 73.0, "ibiHrSd": 12.0, "rmssdMs": 20.0, "sdnnMs": 80.0,
+                "sd1Sd2": 0.20, "hfNorm": 0.25, "lfHfRatio": 3.0, "respRateBpm": 16.0, "respRegularity": 0.25,
+                "beatCount": 120.0, "sqi": 0.05,
+            }
+        else:
+            ibi_map[m] = {
+                "ibiHr": 65.0, "ibiHr60s": 65.0, "ibiHrSd": 3.0, "rmssdMs": 40.0, "sdnnMs": 45.0,
+                "sd1Sd2": 0.50, "hfNorm": 0.52, "lfHfRatio": 0.92, "respRateBpm": 15.0, "respRegularity": 0.70,
+                "beatCount": 180.0, "sqi": 1.0,
+            }
+    _, totals = reconstruct_physiological_stages(
+        DEV, start_ts_ms=st_ms, wakeup_ts_ms=wk_ms, activity_rows=act_rows, hrv_rows=[],
+        v6_highfreq={"ibiByMin": ibi_map, "motion1hzByMin": mot_map},
+    )
+    assert totals["rem"] == 0  # Low-SQI optical slippage must NOT hallucinate REM!
+
+
+def test_model_c_quantile_bound_to_model_e_hard_gate_on_fragmented_night() -> None:
+    # A fragmented 180m sleep with top-20% respRegularity=0.92, low-ish HR, but sympathetic LF/HF >= 1.25
+    # or restless motionPct >= 0.08 -> Model C quantile must NOT gift free DEEP sleep!
+    st_ms = _ts_ms(2026, 12, 19, 23, 0)
+    wk_ms = st_ms + 180 * 60_000
+    m0 = st_ms // 60_000
+    act_rows = [{"ts_ms": (m0 + i) * 60_000, "steps": 0, "heart_rate": 66, "raw_intensity": 0, "raw_kind": 7} for i in range(180)]
+    ibi_map = {}
+    mot_map = {}
+    for i in range(180):
+        m = m0 + i
+        is_top20 = 30 <= i < 66
+        # Half of top-20% fails vagal gate (LF/HF=1.35, HF=0.42), other half fails stillness gate (mot=10%)
+        mot_pct = 0.10 if (48 <= i < 66) else 0.0
+        hf = 0.72 if (48 <= i < 66) else 0.42
+        lfhf = 0.39 if (48 <= i < 66) else 1.38
+        mot_map[m] = {
+            "totalSec": 60.0, "activeSec": 6.0 if mot_pct > 0 else 0.0, "microSec": 0.0,
+            "stillSec": 54.0 if mot_pct > 0 else 60.0, "maxBoutSec": 6.0 if mot_pct > 0 else 0.0,
+            "motionPct": mot_pct, "activePct": mot_pct,
+        }
+        ibi_map[m] = {
+            "ibiHr": 60.0 if is_top20 else 66.0, "ibiHr60s": 60.0 if is_top20 else 66.0,
+            "ibiHrSd": 2.5, "rmssdMs": 45.0, "sdnnMs": 45.0, "sd1Sd2": 0.65,
+            "hfNorm": hf, "lfHfRatio": lfhf, "respRateBpm": 14.0,
+            "respRegularity": 0.92 if is_top20 else 0.65, "beatCount": 180.0, "sqi": 1.0,
+        }
+    _, totals = reconstruct_physiological_stages(
+        DEV, start_ts_ms=st_ms, wakeup_ts_ms=wk_ms, activity_rows=act_rows, hrv_rows=[],
+        v6_highfreq={"ibiByMin": ibi_map, "motion1hzByMin": mot_map},
+    )
+    assert totals["deep"] == 0
+
+
+def test_model_d_robust_hr_detrend_short_clamped_and_long_u_shape() -> None:
+    from miband_sync.sleep_calibrator import _compute_detrended_hr_baseline
+
+    # 1. Short 120m sleep: early DEEP (56 bpm) -> mid LIGHT (62 bpm) -> late REM (68 bpm)
+    # Head-tail naive line would give +6 bpm/h; clamped Theil-Sen must bound slope tightly!
+    short_pts = [(t, 56.0 if t < 40 else (62.0 if t < 80 else 68.0)) for t in range(120)]
+    base_s, _ = _compute_detrended_hr_baseline(120, short_pts, 62.0)
+    slope_s_per_h = (base_s[-1] - base_s[0]) / (119.0 / 60.0)
+    assert abs(slope_s_per_h) <= 1.0  # Clamped well below head-tail +6 bpm/h
+    assert base_s[20] - 56.0 >= 4.0   # Early DEEP preserved below baseline
+    assert 68.0 - base_s[100] >= 4.0  # Late REM preserved above baseline
+
+    # 2. Long 480m (8h) overnight sleep with nocturnal U-shaped nadir (66 -> 56 -> 64 bpm)
+    long_pts = []
+    for t in range(480):
+        # Smooth parabola bottoming at t=240m (56 bpm)
+        u = ((t - 240.0) / 240.0) ** 2
+        hr = 56.0 + (10.0 if t < 240 else 8.0) * u
+        long_pts.append((t, hr))
+    base_l, _ = _compute_detrended_hr_baseline(480, long_pts, 60.0)
+    assert base_l[240] < base_l[0] - 4.0    # Captures first-half downward descent
+    assert base_l[240] < base_l[479] - 3.0  # Captures second-half pre-wake ascent
+
+
+def test_wakeup_phone_screen_on_guard_and_softened_rem_onset_lock(tmp_path: Path) -> None:
+    store = HealthRawStore(tmp_path / "raw.db")
+    st_ms = _ts_ms(2026, 12, 19, 1, 0)
+    raw_wk_ms = _ts_ms(2026, 12, 19, 6, 0)
+    # Motionless low-HR telemetry continues until 06:30, but user turns on phone screen at 06:08!
+    act_rows = [
+        ActivityMinuteRow(
+            device_id=DEV, ts_ms=st_ms + i * 60_000, local_date="2026-12-19",
+            steps=0, heart_rate=60, spo2=None, stress=None, distance_cm=0,
+            active_calories=0, energy=None, raw_intensity=0, raw_kind=7, is_worn=1, source="mobile_spp",
+        )
+        for i in range(330)  # 01:00..06:29
+    ]
+    store.upsert_activity_minutes(act_rows)
+    screen_on = _ts_ms(2026, 12, 19, 6, 8)
+    det = detect_calibrated_boundaries(
+        store, DEV, raw_start_ms=st_ms, raw_wake_ms=raw_wk_ms, phone_screen_on_ms=screen_on
+    )
+    assert det["wakeupTsMs"] <= _ts_ms(2026, 12, 19, 6, 7)
+
+    # First 10m hard REM lock vs 20..44m softened REM taper (allows genuine afternoon-nap rebound REM)
+    emissions = [(-1.5, 0.7, -0.5, 2.0) for _ in range(50)]
+    path = viterbi_decode_sleep_stages(emissions, elapsed_mins=list(range(50)))
+    assert all(c != STAGE_CODE_REM for c in path[:10])  # First 10m strictly blocked!
+    assert STAGE_CODE_REM in path[20:45]                # Strong physiological REM allowed between 20..44m!
+
+
+def test_adversarial_regressions_c1_c2_c3_m1_m2_m3_m4_m5(tmp_path: Path) -> None:
+    import json
+    import math
+    import random
+    import struct
+    import zlib
+
+    from miband_sync.sleep_calibrator import (
+        _compute_detrended_hr_baseline,
+        _first_phone_screen_on_after,
+        auto_calibrate_recent_sleep_sessions,
+    )
+    from miband_sync.v6_highfreq import (
+        _decode_aligned_ibi_blocks,
+        _dedup_blocks_by_ts,
+        clean_ibi_series,
+    )
+
+    # C1 & M4: Exact floating-point time-reversal symmetry across N=480, N=360, and noisy N=481
+    for n_len, step_at in ((480, 150), (360, 120)):
+        pts_fwd = [(t, 72.0 if t < step_at else 56.0) for t in range(n_len)]
+        pts_rev = [(n_len - 1 - t, y) for t, y in reversed(pts_fwd)]
+        b_fwd, _ = _compute_detrended_hr_baseline(n_len, pts_fwd, 62.0)
+        b_rev, _ = _compute_detrended_hr_baseline(n_len, pts_rev, 62.0)
+        assert max(abs(b_fwd[t] - b_rev[n_len - 1 - t]) for t in range(n_len)) < 1e-9
+
+    rng = random.Random(42)
+    noisy_481 = [(t, 62.0 + 4.0 * math.cos(2.0 * math.pi * t / 480.0) + rng.gauss(0.0, 1.5)) for t in range(481)]
+    noisy_rev = [(480 - t, y) for t, y in reversed(noisy_481)]
+    bn_f, _ = _compute_detrended_hr_baseline(481, noisy_481, 62.0)
+    bn_r, _ = _compute_detrended_hr_baseline(481, noisy_rev, 62.0)
+    assert max(abs(bn_f[t] - bn_r[480 - t]) for t in range(481)) < 1e-9
+
+    flat_u = [
+        (
+            t,
+            68.0
+            if t < 90
+            else (
+                68.0 - 12.0 * (t - 90) / 90.0
+                if t < 180
+                else (56.0 if t < 300 else (56.0 + 10.0 * (t - 300) / 90.0 if t < 390 else 66.0))
+            ),
+        )
+        for t in range(480)
+    ]
+    b_u, _ = _compute_detrended_hr_baseline(480, flat_u, 62.0)
+    assert b_u[240] <= 58.5  # Flat nocturnal nadir not amputated by global Q15/Q85 cut!
+    assert b_u[0] >= 63.0    # Early descent preserved!
+
+    early_desc = [(t, 68.0 - 10.0 * t / 120.0 if t < 120 else 58.0) for t in range(480)]
+    b_ed, _ = _compute_detrended_hr_baseline(480, early_desc, 60.0)
+    assert b_ed[0] >= 62.0  # Not amputated down to 58.5!
+
+    # Cycle-2 Major #1: HR-only 300m night (no v6, no HRV) must NOT disable [Q15, Q85] trim!
+    st_hr_only = _ts_ms(2026, 12, 19, 0, 0)
+    wk_hr_only = st_hr_only + 300 * 60_000
+    m_ho = st_hr_only // 60_000
+    act_ho = []
+    for i in range(300):
+        if i < 40:
+            hr_i = 59 if i % 2 == 0 else 60
+        elif i >= 260:
+            hr_i = 69 if i % 2 == 0 else 70
+        else:
+            hr_i = 61 + (i % 7)  # 61..67, median 64
+        act_ho.append({"ts_ms": (m_ho + i) * 60_000, "steps": 0, "heart_rate": hr_i, "raw_intensity": 0, "raw_kind": 7})
+    _, tot_ho = reconstruct_physiological_stages(
+        DEV, start_ts_ms=st_hr_only, wakeup_ts_ms=wk_hr_only, activity_rows=act_ho, hrv_rows=[]
+    )
+    assert tot_ho["deep"] >= 20 and tot_ho["rem"] >= 25
+
+    # C2: Isolated 1-minute HR surge bypass (activePct=0.10, maxBout=8s so mod_motion_with_arousal is FALSE!)
+    st_ms = _ts_ms(2026, 12, 19, 1, 0)
+    wk_ms = st_ms + 120 * 60_000
+    m0 = st_ms // 60_000
+    act_c2 = [
+        {
+            "ts_ms": (m0 + i) * 60_000,
+            "steps": 0,
+            "heart_rate": 97 if 50 <= i < 60 else 62,
+            "raw_intensity": 1 if 50 <= i < 60 else 0,
+            "raw_kind": 1 if 50 <= i < 60 else 7,
+        }
+        for i in range(120)
+    ]
+    mot_c2 = {
+        m0 + i: {
+            "totalSec": 60.0,
+            "activeSec": 6.0 if 50 <= i < 60 else 0.0,
+            "microSec": 0.0,
+            "stillSec": 54.0 if 50 <= i < 60 else 60.0,
+            "maxBoutSec": 8.0 if 50 <= i < 60 else 0.0,
+            "motionPct": 0.10 if 50 <= i < 60 else 0.0,
+            "activePct": 0.10 if 50 <= i < 60 else 0.0,
+        }
+        for i in range(120)
+    }
+    _, tot_c2 = reconstruct_physiological_stages(
+        DEV, start_ts_ms=st_ms, wakeup_ts_ms=wk_ms, activity_rows=act_c2, hrv_rows=[],
+        v6_highfreq={"ibiByMin": {}, "motion1hzByMin": mot_c2},
+    )
+    assert tot_c2["awake"] >= 8
+
+    # C3: Leave-one-out Stage 3 rejects period-2 alternating optical slippage (600/1200ms) & flags 750/1030ms low SQI
+    t = 1797640000.0
+    alt_big = []
+    for k in range(300):
+        v = 600.0 if k % 2 == 0 else 1200.0
+        alt_big.append((t, v))
+        t += v / 1000.0
+    cleaned_big = clean_ibi_series(alt_big)
+    assert len(cleaned_big) <= 15  # >=95% rejected (previously 288/300 slipped through!)
+    f_big = extract_minute_ibi_features(cleaned_big, raw_beats=alt_big)
+    assert f_big and all(v["sqi"] == 0.0 for v in f_big.values())
+
+    t = 1797640000.0
+    alt_280 = []
+    for k in range(220):
+        v = 750.0 if k % 2 == 0 else 1030.0
+        alt_280.append((t, v))
+        t += v / 1000.0
+    f_alt = extract_minute_ibi_features(clean_ibi_series(alt_280), raw_beats=alt_280)
+    assert f_alt and all(v["sqi"] <= 0.10 for v in f_alt.values())
+
+    # M1 & Minor 1: Partial block doesn't pollute clockScaleRatio; 0xFF advances gap; dt=570 doesn't interleave; -1s tie keeps newer
+    ts0 = 1797640000
+    _, ratio_m1 = _decode_aligned_ibi_blocks(
+        [(ts0, bytes([100] * 300)), (ts0 + 595, bytes([100] * 600)), (ts0 + 1190, bytes([100] * 600))]
+    )
+    assert 0.990 <= ratio_m1 <= 0.994  # Partial 300s block ignored; exact 595/600 = 0.99167 preserved!
+
+    beats_ff, _ = _decode_aligned_ibi_blocks([(ts0, bytes([100] * 100 + [255] * 20 + [100] * 100))])
+    assert len(beats_ff) == 200
+    assert (beats_ff[100][0] - beats_ff[99][0]) >= 50.0  # 20 * 2.55s dropout gap preserved!
+
+    beats_570, _ = _decode_aligned_ibi_blocks([(ts0, bytes([96] * 625)), (ts0 + 570, bytes([96] * 625))])
+    in_ov = [b for b in beats_570 if ts0 + 570 <= b[0] < ts0 + 600]
+    assert len(in_ov) <= 33  # Zero beat interleaving across early 570s flush!
+
+    dedup_tie = _dedup_blocks_by_ts([(ts0 + 1, b"A" * 150), (ts0, b"B" * 150)], tol_sec=2)
+    assert len(dedup_tie) == 1 and dedup_tie[0][1] == b"B" * 150  # Newer copy wins even with -1s jitter!
+
+    # M2: sqi=0.0 stubs never poison ref_ibi into free REM and never satisfy v6_cov in auto_calibrate
+    ibi_m2 = {}
+    mot_m2 = {}
+    act_m2 = [{"ts_ms": (m0 + i) * 60_000, "steps": 0, "heart_rate": 65, "raw_intensity": 0, "raw_kind": 7} for i in range(120)]
+    for i in range(120):
+        m = m0 + i
+        mot_m2[m] = {"totalSec": 60.0, "activeSec": 0.0, "microSec": 0.0, "stillSec": 60.0, "maxBoutSec": 0.0, "motionPct": 0.0, "activePct": 0.0}
+        if 60 <= i < 68:
+            ibi_m2[m] = {
+                "ibiHr": 65.5, "ibiHr60s": 65.5, "ibiHrSd": 1.5, "rmssdMs": 35.0, "sdnnMs": 40.0,
+                "sd1Sd2": 0.45, "hfNorm": 0.42, "lfHfRatio": 1.38, "respRateBpm": 15.0, "respRegularity": 0.65,
+                "beatCount": 180.0, "sqi": 1.0,
+            }
+        else:
+            ibi_m2[m] = {
+                "ibiHr": 63.16, "ibiHr60s": 63.16, "ibiHrSd": 0.0, "rmssdMs": 0.0, "sdnnMs": 0.0,
+                "sd1Sd2": 0.45, "hfNorm": 0.5, "lfHfRatio": 1.0, "respRateBpm": 15.0, "respRegularity": 0.3,
+                "beatCount": 0.0, "sqi": 0.0,
+            }
+    _, tot_m2 = reconstruct_physiological_stages(
+        DEV, start_ts_ms=st_ms, wakeup_ts_ms=wk_ms, activity_rows=act_m2, hrv_rows=[],
+        v6_highfreq={"ibiByMin": ibi_m2, "motion1hzByMin": mot_m2},
+    )
+    assert tot_m2["rem"] == 0
+
+    # End-to-end M2: real slippage-only v6 .bin (sqi=0.0 stubs) with 0 activity rows must NOT trigger auto_calibrate!
+    store_m2 = HealthRawStore(tmp_path / "m2.db")
+    slip_dir = tmp_path / "m2_raw_bin"
+    slip_dir.mkdir()
+    slip_buf = bytearray(b"\x00" * 64)
+    st_s = st_ms // 1000
+    slip_payload = bytes([60, 120] * 300)  # 600ms/1200ms period-2 optical slippage -> sqi = 0.0
+    for blk_i in range(6):
+        slip_buf += (
+            b"\xfb\xfa\xfc\xff"
+            + bytes([17])
+            + struct.pack("<Q", (st_s + blk_i * 595) * 10**9)
+            + bytes([0x01, 0x01])
+            + struct.pack(">H", len(slip_payload))
+            + slip_payload
+        )
+    slip_buf += struct.pack("<I", zlib.crc32(slip_buf) & 0xFFFFFFFF)
+    (slip_dir / "20261219T010000_00_08_01_v6.bin").write_bytes(bytes(slip_buf))
+    store_m2.upsert_sleep_sessions(
+        [
+            SleepSessionRow(
+                device_id=DEV, start_ts_ms=st_ms, wakeup_ts_ms=st_ms + 60 * 60_000,
+                into_bed_ts_ms=st_ms, wake_date="2026-12-19", is_awake=1, total_min=60,
+                deep_min=0, light_min=0, rem_min=0, awake_min=0, source="mobile_spp",
+            )
+        ]
+    )
+    assert auto_calibrate_recent_sleep_sessions(
+        store_m2, DEV, tz=TZ, raw_bin_dir=slip_dir, now_ms=st_ms + 90 * 60_000
+    ) == []
+
+    # M3: Fallback branch blocks DEEP when HRV is severely suppressed (18ms vs 55ms median)
+    act_m3 = [
+        {"ts_ms": (m0 + i) * 60_000, "steps": 0, "heart_rate": 58 if 30 <= i < 70 else 64, "raw_intensity": 0, "raw_kind": 7}
+        for i in range(120)
+    ]
+    hrv_m3 = [
+        {"ts_ms": (m0 + i) * 60_000, "hrv_ms": 18 if 30 <= i < 70 else 55}
+        for i in range(0, 120, 10)
+    ]
+    _, tot_m3 = reconstruct_physiological_stages(
+        DEV, start_ts_ms=st_ms, wakeup_ts_ms=wk_ms, activity_rows=act_m3, hrv_rows=hrv_m3,
+    )
+    assert tot_m3["deep"] == 0
+
+    # M5 & Minor #2: Forward wakeup stops on is_worn=0, pre-wake phone_screen_on, & survives malformed/non-dict JSONL
+    store_m5 = HealthRawStore(tmp_path / "m5.db")
+    raw_wk = _ts_ms(2026, 12, 19, 6, 0)
+    store_m5.upsert_activity_minutes(
+        [
+            ActivityMinuteRow(
+                device_id=DEV, ts_ms=st_ms + i * 60_000, local_date="2026-12-19",
+                steps=0, heart_rate=None if i >= 301 else 60, spo2=None, stress=None,
+                distance_cm=0, active_calories=0, energy=None, raw_intensity=0, raw_kind=0,
+                is_worn=0 if i >= 301 else 1, source="mobile_spp",
+            )
+            for i in range(360)
+        ]
+    )
+    det_unworn = detect_calibrated_boundaries(store_m5, DEV, raw_start_ms=st_ms, raw_wake_ms=raw_wk)
+    assert det_unworn["wakeupTsMs"] == raw_wk  # Must NOT extend onto unworn charger!
+
+    tl = tmp_path / "mobile_timeline.jsonl"
+    tl.write_text(
+        "{malformed json line\n"
+        '["phone_screen_on"]\n'
+        '{"kind": "phone_screen_on", "tsMs": "bad"}\n'
+        + json.dumps({"kind": "phone_screen_on", "tsMs": raw_wk - 60_000}) + "\n",
+        encoding="utf-8",
+    )
+    pre_on = _first_phone_screen_on_after(tmp_path, raw_wk, raw_wk + 60 * 60_000)
+    assert pre_on == raw_wk - 60_000  # Survived bad/non-dict JSONL lines & detected screen already ON!
+    det_pre_on = detect_calibrated_boundaries(
+        store_m5, DEV, raw_start_ms=st_ms, raw_wake_ms=raw_wk, phone_screen_on_ms=pre_on
+    )
+    assert det_pre_on["wakeupTsMs"] == raw_wk
+
+
+def test_cycle3_partial_v6_extrapolation_and_cardiac_auto_calibrate_gate(tmp_path: Path) -> None:
+    import struct
+    import zlib
+
+    from miband_sync.sleep_calibrator import auto_calibrate_recent_sleep_sessions
+
+    # 1. Partial-v6 480m U-shaped night (v6 only in 2nd half [270..479], full 480m minute HR present):
+    # Must NOT discard uncovered 1st half HR or extrapolate baseline down to 50 bpm!
+    st_ms = _ts_ms(2026, 12, 19, 0, 0)
+    wk_ms = st_ms + 480 * 60_000
+    m0 = st_ms // 60_000
+    act_u = []
+    ibi_half = {}
+    for i in range(480):
+        u = ((i - 240.0) / 240.0) ** 2
+        circ = 58.0 + (8.0 if i < 240 else 7.0) * u
+        if 30 <= i < 130:  # 100m DEEP in 1st half
+            hr = circ - 5.0
+            hf, lfhf = 0.78, 0.28
+        elif 320 <= i < 450:  # 130m REM in 2nd half
+            hr = circ + 5.0
+            hf, lfhf = 0.30, 2.30
+        else:
+            hr = circ
+            hf, lfhf = 0.52, 0.92
+        act_u.append(
+            {"ts_ms": (m0 + i) * 60_000, "steps": 0, "heart_rate": int(round(hr)), "raw_intensity": 0, "raw_kind": 7}
+        )
+        if i >= 270:
+            ibi_half[m0 + i] = {
+                "ibiHr": hr, "ibiHr60s": hr, "ibiHrSd": 3.0 if hf > 0.4 else 6.0,
+                "rmssdMs": 45.0, "sdnnMs": 45.0, "sd1Sd2": 0.50 if hf > 0.4 else 0.30,
+                "hfNorm": hf, "lfHfRatio": lfhf, "respRateBpm": 15.0,
+                "respRegularity": 0.72 if hf > 0.4 else 0.40, "beatCount": 180.0, "sqi": 1.0,
+            }
+    _, tot_half = reconstruct_physiological_stages(
+        DEV, start_ts_ms=st_ms, wakeup_ts_ms=wk_ms, activity_rows=act_u, hrv_rows=[],
+        v6_highfreq={"ibiByMin": ibi_half, "motion1hzByMin": {}},
+    )
+    assert tot_half["deep"] >= 40   # 1st-half DEEP preserved (was 0m before fix!)
+    assert tot_half["rem"] <= 155   # No runaway REM inflation (was 233m before fix!)
+
+    # 2. Mixed 180m night: 0..89 v6 DEEP (hfNorm=0.66) + 90..179 unverified LIGHT(63)/REM(70)
+    wk180 = st_ms + 180 * 60_000
+    act_mix = []
+    ibi_mix = {}
+    for i in range(180):
+        hr = 57.0 if i < 90 else (63.0 if i < 140 else 70.0)
+        act_mix.append(
+            {"ts_ms": (m0 + i) * 60_000, "steps": 0, "heart_rate": int(hr), "raw_intensity": 0, "raw_kind": 7}
+        )
+        if i < 90:
+            ibi_mix[m0 + i] = {
+                "ibiHr": 57.0, "ibiHr60s": 57.0, "ibiHrSd": 2.2, "rmssdMs": 55.0, "sdnnMs": 45.0,
+                "sd1Sd2": 0.75, "hfNorm": 0.66, "lfHfRatio": 0.52, "respRateBpm": 14.0,
+                "respRegularity": 0.85, "beatCount": 180.0, "sqi": 1.0,
+            }
+    _, tot_mix = reconstruct_physiological_stages(
+        DEV, start_ts_ms=st_ms, wakeup_ts_ms=wk180, activity_rows=act_mix, hrv_rows=[],
+        v6_highfreq={"ibiByMin": ibi_mix, "motion1hzByMin": {}},
+    )
+    assert tot_mix["deep"] >= 50  # 0..89 v6 DEEP preserved (was 0m before fix!)
+
+    # 3. Slippage 0x01 + VALID 0x00 1Hz motion .bin (0 activity rows) must NOT wipe valid firmware stages!
+    store_g = HealthRawStore(tmp_path / "gate.db")
+    rdir = tmp_path / "gate_raw_bin"
+    rdir.mkdir()
+    buf = bytearray(b"\x00" * 64)
+    st_s = st_ms // 1000
+    slip_pl = bytes([60, 120] * 300)
+    mot_pl = bytes([0xAA] * 150)
+    for bi in range(18):
+        ts_b = st_s + bi * 595
+        buf += (
+            b"\xfb\xfa\xfc\xff" + bytes([17]) + struct.pack("<Q", ts_b * 10**9)
+            + bytes([0x00, 0x00]) + struct.pack(">H", len(mot_pl)) + mot_pl
+        )
+        buf += (
+            b"\xfb\xfa\xfc\xff" + bytes([17]) + struct.pack("<Q", ts_b * 10**9)
+            + bytes([0x01, 0x01]) + struct.pack(">H", len(slip_pl)) + slip_pl
+        )
+    buf += struct.pack("<I", zlib.crc32(buf) & 0xFFFFFFFF)
+    (rdir / "20261219T000000_00_08_01_v6.bin").write_bytes(bytes(buf))
+    store_g.upsert_sleep_sessions(
+        [
+            SleepSessionRow(
+                device_id=DEV, start_ts_ms=st_ms, wakeup_ts_ms=wk180, into_bed_ts_ms=st_ms,
+                wake_date="2026-12-19", is_awake=1, total_min=180,
+                deep_min=50, light_min=90, rem_min=40, awake_min=0, source="mobile_spp",
+            )
+        ]
+    )
+    store_g.upsert_sleep_stages(
+        [
+            SleepStageRow(DEV, st_ms, STAGE_CODE_LIGHT, "LIGHT", "mobile_spp"),
+            SleepStageRow(DEV, st_ms + 30 * 60_000, STAGE_CODE_DEEP, "DEEP", "mobile_spp"),
+            SleepStageRow(DEV, st_ms + 80 * 60_000, STAGE_CODE_LIGHT, "LIGHT", "mobile_spp"),
+            SleepStageRow(DEV, st_ms + 120 * 60_000, STAGE_CODE_REM, "REM", "mobile_spp"),
+            SleepStageRow(DEV, st_ms + 160 * 60_000, STAGE_CODE_LIGHT, "LIGHT", "mobile_spp"),
+        ]
+    )
+    # 3A: Motion-only v6 (PPG slipped to sqi=0.0, 0 activity rows) -> auto_calibrate must NOT fire!
+    assert auto_calibrate_recent_sleep_sessions(
+        store_g, DEV, tz=TZ, raw_bin_dir=rdir, now_ms=wk180 + 30 * 60_000
+    ) == []
+    # 3B: HR-less activity_minutes (heart_rate=None) -> auto_calibrate must STILL NOT fire!
+    store_g.upsert_activity_minutes(
+        [
+            ActivityMinuteRow(
+                device_id=DEV, ts_ms=st_ms + i * 60_000, local_date="2026-12-19",
+                steps=0, heart_rate=None, spo2=None, stress=None, distance_cm=0,
+                active_calories=0, energy=None, raw_intensity=0, raw_kind=7, is_worn=1, source="mobile_spp",
+            )
+            for i in range(180)
+        ]
+    )
+    assert auto_calibrate_recent_sleep_sessions(
+        store_g, DEV, tz=TZ, raw_bin_dir=rdir, now_ms=wk180 + 30 * 60_000
+    ) == []
+    # Original valid firmware stages must remain 100% intact!
+    sess_after = store_g.query_sleep_sessions(since="2026-12-19", device_id=DEV)[0]
+    assert sess_after["deep_min"] == 50 and sess_after["rem_min"] == 40 and sess_after["source"] == "mobile_spp"
+
+
+def test_psg_calibrated_high_lfhf_sleeper_no_rem_explosion_and_late_process_s() -> None:
+    # 1. Sleeper with naturally elevated sympathetic baseline (lfhf_med = 2.50, hf_med = 0.29 — e.g. stress,
+    # illness, fatigue, or apnea like SLPDB): calm N2 at LF/HF=2.50 must stay LIGHT, NOT explode to 55% REM!
+    st_ms = _ts_ms(2026, 12, 19, 0, 0)
+    wk_ms = st_ms + 240 * 60_000
+    m0 = st_ms // 60_000
+    act_rows = []
+    ibi_map = {}
+    mot_map = {}
+    for i in range(240):
+        m = m0 + i
+        is_true_rem = 150 <= i < 185
+        hr = 75.0 if is_true_rem else 69.0
+        hf = 0.16 if is_true_rem else 0.29
+        lfhf = 5.25 if is_true_rem else 2.45
+        act_rows.append({"ts_ms": m * 60_000, "steps": 0, "heart_rate": int(hr), "raw_intensity": 0, "raw_kind": 7})
+        mot_map[m] = {"totalSec": 60.0, "activeSec": 0.0, "microSec": 0.0, "stillSec": 60.0, "maxBoutSec": 0.0, "motionPct": 0.0, "activePct": 0.0}
+        ibi_map[m] = {
+            "ibiHr": hr, "ibiHr60s": hr, "ibiHrSd": 5.5 if is_true_rem else 2.8,
+            "rmssdMs": 30.0, "sdnnMs": 45.0, "sd1Sd2": 0.22 if is_true_rem else 0.34,
+            "hfNorm": hf, "lfHfRatio": lfhf, "respRateBpm": 16.0,
+            "respRegularity": 0.38 if is_true_rem else 0.55, "beatCount": 180.0, "sqi": 1.0,
+        }
+    _, tot = reconstruct_physiological_stages(
+        DEV, start_ts_ms=st_ms, wakeup_ts_ms=wk_ms, activity_rows=act_rows, hrv_rows=[],
+        v6_highfreq={"ibiByMin": ibi_map, "motion1hzByMin": mot_map},
+    )
+    # Must catch the real REM bout (150..185 = 35m) WITHOUT flipping calm LF/HF=2.45 LIGHT into REM!
+    assert 20 <= tot["rem"] <= 55
+    assert tot["light"] >= 180
+
+    # 2. Late-night Process-S negative decay (>3.5h): identical mild-DEEP emissions win in Q1 (t=40..70)
+    # while staying LIGHT in Q4 (t=400..430) — with ZERO free positive early DEEP bonus!
+    emissions = [(-1.5, 0.70, 0.0, -0.5) for _ in range(460)]
+    for t in range(40, 75):
+        emissions[t] = (-1.5, 0.65, 1.15, -0.5)
+    for t in range(400, 435):
+        emissions[t] = (-1.5, 0.65, 1.15, -0.5)
+    path = viterbi_decode_sleep_stages(emissions, elapsed_mins=list(range(460)))
+    assert path[40:75].count(STAGE_CODE_DEEP) >= 25
+    assert path[400:435].count(STAGE_CODE_DEEP) == 0
+
+
+
+
+
