@@ -655,8 +655,24 @@ def test_mcp_server_jsonrpc_and_stdio_roundtrip(tmp_path: Path) -> None:
         # Notification produced no response -> 6 responses for 6 requests
         assert len(responses) == 6
         assert responses[0]["result"]["protocolVersion"] == MCP_PROTOCOL_VERSION
+        assert "health://guide/interpretation" in responses[0]["result"].get("instructions", "")
+        assert "resources" in responses[0]["result"]["capabilities"]
         tools = responses[1]["result"]["tools"]
         assert [t["name"] for t in tools] == ["miband.query", "miband.memory", "miband.intervene"]
+
+        # Service-native hidden interpretation & maintenance guide via MCP resources & query(view="guide")
+        res_list = srv.handle_request({"jsonrpc": "2.0", "id": 91, "method": "resources/list"})
+        assert res_list is not None
+        assert any(r["uri"] == "health://guide/interpretation" for r in res_list["result"]["resources"])
+        res_read = srv.handle_request(
+            {"jsonrpc": "2.0", "id": 92, "method": "resources/read", "params": {"uri": "health://guide/interpretation"}}
+        )
+        assert res_read is not None
+        guide_text = res_read["result"]["contents"][0]["text"]
+        assert "Brage" in guide_text and "ACWR" in guide_text and "Maintenance" in guide_text
+        guide_tool = srv.call_tool("miband.query", {"view": "guide"})
+        assert guide_tool["ok"] is True and guide_tool["uri"] == "health://guide/interpretation"
+        assert len(guide_tool["quickRules"]) >= 5
 
         sync_res = responses[2]["result"]["structuredContent"]
         assert sync_res["mrmem"]["pushed_ok"] == 11

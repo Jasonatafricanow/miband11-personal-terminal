@@ -368,10 +368,10 @@ def test_web_console_multiuser_rbac_physio_and_workout_track(tmp_path: Path) -> 
         assert _http_req(f"{base}/api/agent/interpretation-guide", headers=owner_h)[0] == 403
         assert _http_req(f"{base}/api/agent/interpretation-guide", headers=gao_h)[0] == 403
         st_g, _, guide = _http_req(f"{base}/api/agent/interpretation-guide", headers=svc_h)
-        assert st_g == 200 and guide["ok"] is True and guide["skillName"] == "health-data-interpretation"
-        assert len(guide["quickRules"]) >= 5 and "Brage" in guide["markdown"]
+        assert st_g == 200 and guide["ok"] is True and guide["guideResource"] == "health://guide/interpretation"
+        assert len(guide["quickRules"]) >= 5 and "Brage" in guide["markdown"] and "Maintenance" in guide["markdown"]
         st_md, _, guide_md = _http_req(f"{base}/api/agent/interpretation-guide?format=markdown", headers=svc_h)
-        assert st_md == 200 and isinstance(guide_md, str) and "health-data-interpretation" in guide_md
+        assert st_md == 200 and isinstance(guide_md, str) and "health://guide/interpretation" in guide_md
 
         # 9. /tracks redirects owner into unified panel tracks tab (legacy=1 fallback kept)
         st_tr, tr_hdrs, _ = _http_req(f"{base}/tracks", headers=owner_h)

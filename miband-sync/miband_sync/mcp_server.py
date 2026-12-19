@@ -15,6 +15,8 @@ import hmac
 import json
 import sys
 from dataclasses import asdict
+from functools import lru_cache
+from pathlib import Path
 from typing import Any, Callable, TextIO
 
 from .config import Config
@@ -47,7 +49,49 @@ from .raw_store import HealthRawStore
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "miband-mcp"
-SERVER_VERSION = "2.2.0"
+SERVER_VERSION = "2.3.0"
+GUIDE_RESOURCE_URI = "health://guide/interpretation"
+_GUIDE_PATH = Path(__file__).with_name("web_assets") / "health_interpretation_guide.md"
+
+MCP_INSTRUCTIONS = (
+    "Before interpreting physiological deep-dive metrics, readiness, 84d ACWR, Brage 3-tier HR residuals, "
+    "circadian SRI, sports telemetry, isolated member archives, or performing service maintenance, read MCP "
+    "resource `health://guide/interpretation` (or call `miband.query(view='guide')`). "
+    "Distinguish Direct / Derived / Proxy metrics strictly; never treat Proxy scores or cold-start ACWR as "
+    "clinical diagnosis or overload alerts; preserve strict adult-to-adult privacy isolation."
+)
+
+INTERPRETATION_QUICK_RULES: list[str] = [
+    "Distinguish Direct (sensor), Derived (formula), and Proxy (heuristic) metrics strictly; never frame Proxy models as medical diagnosis or lab values.",
+    "When 84d dual-axis ACWR label is '基线积累中' (<3 active days or <3 sessions in 28d), never flag raw ratios as injury/overload risk.",
+    "Interpret Brage HR-motion residuals across 3 separate contexts (sleep / awake_sedentary / post_workout); never misreport POST_WORKOUT_RECOVERY as resting tachycardia.",
+    "When sleepRegularity.statisticallyValid is false (<6 consecutive sleep pairs), present SRI as an early drift trend backed by observed bedtime/wake counts.",
+    "During active illness recovery, require 2 consecutive nights of sleep HRV within -10% of baseline AND sleep HR within +3 bpm before clearing high-intensity training.",
+    "For isolated longitudinal archives, always anchor against the canonical phase (isCanonical=true), exclude pregnancy/postpartum/special phases, and never misread truncated_watch_off as insomnia.",
+    "Enforce strict adult-to-adult isolation; never apply calorie-deficit/carb-cycling/athletic load framing to general-mode or child profiles.",
+]
+
+
+@lru_cache(maxsize=1)
+def load_health_interpretation_guide() -> str:
+    """Load the service-bundled generic agent interpretation & maintenance manual."""
+    if _GUIDE_PATH.is_file():
+        return _GUIDE_PATH.read_text(encoding="utf-8")
+    return ""
+
+
+RESOURCES: list[dict[str, Any]] = [
+    {
+        "uri": GUIDE_RESOURCE_URI,
+        "name": "Health Telemetry Interpretation & Service Maintenance Guide",
+        "description": (
+            "Service-native hidden rubric explaining 3-tier epistemic rules (Direct/Derived/Proxy), "
+            "7 scientific cold-start & anti-misread gates (ACWR, Brage 3-tier, SRI, illness return-to-play, "
+            "sports/pitch thresholds, canonical archives), multi-user isolation, and backend maintenance."
+        ),
+        "mimeType": "text/markdown",
+    }
+]
 
 TOOLS: list[dict[str, Any]] = [
     {
@@ -56,8 +100,9 @@ TOOLS: list[dict[str, Any]] = [
             "Read-only Mi Band 11 telemetry & behavior query. Choose `view`: "
             "'overview' (default: snapshot + 28d EWMA readiness + anomalies in 1 call), "
             "'snapshot' (vitals/sleep/HRV/4-state/PC), 'readiness' (28d EWMA baselines & score), "
-            "'anomalies' (6 multi-signal alerts with SQLite evidence), or "
-            "'timeline' (7-source fused all-day behavior segments)."
+            "'anomalies' (6 multi-signal alerts with SQLite evidence), "
+            "'timeline' (7-source fused all-day behavior segments), or "
+            "'guide' (service-native hidden interpretation & maintenance rubric)."
         ),
         "annotations": {
             "readOnlyHint": True,
@@ -70,8 +115,8 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "view": {
                     "type": "string",
-                    "enum": ["overview", "snapshot", "readiness", "anomalies", "timeline"],
-                    "description": "Data view to return (default: overview)",
+                    "enum": ["overview", "snapshot", "readiness", "anomalies", "timeline", "guide"],
+                    "description": "Data view to return (default: overview; use 'guide' for interpretation & maintenance rules)",
                 },
                 "date": {"type": "string", "description": "Optional YYYY-MM-DD local date override"},
                 "lookback_days": {
@@ -204,12 +249,25 @@ class MiBandMcpServer:
         view = str(args.get("view") or "overview").strip().lower()
         date_arg = str(args.get("date") or "").strip() or None
         lb = max(7, min(60, int(args.get("lookback_days") or 28)))
+        if view == "guide":
+            return {
+                "ok": True,
+                "view": "guide",
+                "uri": GUIDE_RESOURCE_URI,
+                "version": "v1",
+                "quickRules": list(INTERPRETATION_QUICK_RULES),
+                "markdown": load_health_interpretation_guide(),
+            }
         if view == "snapshot":
             return build_physiological_snapshot(self.store, self.config, as_of_date=date_arg, now_ts=self._now_ts())
         if view == "readiness":
-            return compute_ewma_readiness(self.store, self.config, as_of_date=date_arg, lookback_days=lb)
+            out = compute_ewma_readiness(self.store, self.config, as_of_date=date_arg, lookback_days=lb)
+            out["guideResource"] = GUIDE_RESOURCE_URI
+            return out
         if view == "anomalies":
-            return detect_physiological_anomalies(self.store, self.config, as_of_date=date_arg, now_ts=self._now_ts())
+            out = detect_physiological_anomalies(self.store, self.config, as_of_date=date_arg, now_ts=self._now_ts())
+            out["guideResource"] = GUIDE_RESOURCE_URI
+            return out
         if view == "timeline":
             return build_day_activity_timeline(self.store, self.config, date_str=date_arg or "")
         if view == "overview":
@@ -221,6 +279,7 @@ class MiBandMcpServer:
             return {
                 "ok": True,
                 "view": "overview",
+                "guideResource": GUIDE_RESOURCE_URI,
                 "date": anomalies.get("date") or snap.get("date"),
                 "readinessScore": anomalies.get("readinessScore"),
                 "ewmaBaseline": anomalies.get("ewmaBaseline"),
@@ -416,12 +475,39 @@ class MiBandMcpServer:
                 "id": req_id,
                 "result": {
                     "protocolVersion": MCP_PROTOCOL_VERSION,
-                    "capabilities": {"tools": {"listChanged": False}},
+                    "capabilities": {
+                        "tools": {"listChanged": False},
+                        "resources": {"subscribe": False, "listChanged": False},
+                    },
                     "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
+                    "instructions": MCP_INSTRUCTIONS,
                 },
             }
         if method == "ping":
             return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+        if method == "resources/list":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"resources": RESOURCES}}
+        if method == "resources/read":
+            uri = str(params.get("uri") or "").strip()
+            if uri != GUIDE_RESOURCE_URI:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": f"Unknown resource URI: {uri}"},
+                }
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "contents": [
+                        {
+                            "uri": GUIDE_RESOURCE_URI,
+                            "mimeType": "text/markdown",
+                            "text": load_health_interpretation_guide(),
+                        }
+                    ]
+                },
+            }
         if method == "tools/list":
             return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
         if method == "tools/call":

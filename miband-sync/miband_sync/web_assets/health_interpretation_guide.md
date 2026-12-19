@@ -1,98 +1,106 @@
----
-name: health-data-interpretation
-description: "统一解读家庭健康检视台（/app/health/）的生理深潜、准备度、睡眠节律、Brage 三层心率残差、84天双轴 ACWR、专业运动/足球遥测、Apple Watch 隔离档案与饮食代谢数据。凡任何 Agent（溪月 / Antigravity / Claude / Codex）读取健康 API 或数据库并向人汇报、预警或提出训练/作息/营养建议时，必须先按本指引统一口径，严防冷启动误报、跨模型口径漂移与成人隐私串库。"
----
+# Health & Sports Telemetry — Service-Native Agent Interpretation & Maintenance Guide (v1)
 
-# 家庭健康与运动深潜数据统一解读指引（Canonical Agent Rubric v1）
-
-本指引是所有后台 Agent（溪月、Antigravity、Claude、Codex 及自动化巡检任务）解读本家庭健康数据的**唯一权威口径**。同一份 JSON / SQLite 数据，不同 Agent 必须得出一致的事实判断与边界声明。
+> This document is bundled directly inside the backend service and served via MCP (`health://guide/interpretation` / `miband.query(view="guide")`) and HTTP (`GET /api/agent/interpretation-guide`).
+> Any AI agent connecting to this deployment MUST follow these rules so that physiological interpretation, cold-start gating, privacy boundaries, and service maintenance remain consistent across all models and fresh installations.
 
 ---
 
-## 一、标准数据入口与隐私隔离红线
+## Part 1 — Three-Tier Epistemic Discipline (Mandatory)
 
-### 1. 推荐读取入口（优先调用后端已清洗 API，禁止绕过清洗口径直接裸算 SQLite）
-- **后台跨成员异常巡检（仅服务令牌可用）**：`GET http://127.0.0.1:8788/api/agent/family-anomalies`（附带 `interpretationGuideUrl`）
-- **本指引远程拉取**：`GET http://127.0.0.1:8788/api/agent/interpretation-guide`
-- **成员个人生理包**：`GET http://127.0.0.1:8788/api/member/physio?as=<owner|gao|kid>&days=45`
-- **成员A 8 年专业运动画像**：`GET http://127.0.0.1:8788/api/sports/pro-profile?days=90`
-- **成员A单次 1 Hz 分段轨迹**：`GET http://127.0.0.1:8788/api/sports/workout-track`
-- **营养/冰箱/菜谱/药箱（MCP 优先）**：`nutrition-tracker-mcp` (`127.0.0.1:3457` MCP 或 `127.0.0.1:3456` 内部 API)
+Never conflate sensor observations with heuristic models or clinical diagnosis:
 
-### 2. 严格隐私隔离与对话语气红线
-- **成人完全隔离**：成员A（`owner`）与成员B（`gao`）的日常体征、睡眠、饮食、运动与轨迹数据**严禁在常规对话或面板中向对方透出**。
-- **跨成员异常提醒例外**：仅当后台巡检检出明确的生理异常（如持续睡眠心率显著升高、夜间低血氧、病程恶化等），允许后台 Agent 通过受授权通道主动向对应监护人/本人发送简明提醒，绝不转述非异常的日常明细。
-- **按角色切换语境（不可错位套用术语）**：
-  - **`owner`（成员A · `performance` 态）**：可使用完整运动科学、代谢校准（TDEE / 碳水循环）、心肺与机械负荷分析。
-  - **`gao`（成员B · `general` 态）**：保持温和、清晰的日常健康与恢复观察语气；**严禁**强行套用碳水循环、减脂赤字、增肌公式或竞技体能评分。
-  - **`kid`（娃 · `child` 共管态）**：聚焦日常膳食结构、补剂打卡、体温/睡眠与**用药安全间隔**；**严禁**出现成人热量赤字、减重、ACWR、VO2Max 等概念。
-
----
-
-## 二、三级证据分层纪律（强制区分，绝不混称）
-
-汇报任何指标时，Agent 必须清楚其所属层级，**严禁将第三级代理模型表述为医学诊断或实验室实测值**：
-
-| 层级 | 定义 | 典型字段 | 允许的解读口径 |
+| Tier | Label | Examples | Required Reporting Framing |
 | :--- | :--- | :--- | :--- |
-| **第一级 · 直测 (`Direct`)** | 传感器直接采集或清洗后无模型假设的实测值 | `rhrBpm`、`sleepHrvMs`、`spo2Min`、`sleepHours`、`deepSleepPct`、`HRR-60/120`、`max_spd_kmh`（多普勒）、`scale_weight_kg` | 可直接作为客观事实陈述，并优先与**个人历史基线**对照 |
-| **第二级 · 派生 (`Derived`)** | 由直测值按公开确定公式换算出的二级量 | `banisterTrimp`、`edwardsTrimp`、`cardiacEfficiencyMPerBeat`、`monotony7d`、`seilerTid`、`ewma_weight_kg`、宏量与热量余量 | 必须附带**统计窗口**（如近 7 天 / 28 天 / 单场）与样本量 |
-| **第三级 · 代理 (`Proxy`)** | 依赖经验系数、群体公式或启发式规则的估算/风险分 | `readinessScore`、`peakEpocProxyScore`、`ACWR`、`uthRestingAnchor (VO2Max)`、`VDOT`、`Brage Z-score`、1Hz `di Prampero HMPD / W/kg`、`circadianRisk` | **必须定性为「趋势参考 / 代理分」**，不得等同于临床诊断或实验室测值 |
+| **Tier 1 · Direct Measurement** | `Direct` / `直测` | `rhrBpm`, `sleepHrvMs`, `spo2Min`, `sleepHours`, `deepSleepPct`, gated `hrr60`/`hrr120`, Doppler `max_spd_kmh`, `scale_weight_kg` | State as observed facts, always anchored against the individual's **own historical baseline** (never population averages). |
+| **Tier 2 · Derived Metric** | `Derived` / `派生` | `banisterTrimp`, `edwardsTrimp`, `cardiacEfficiencyMPerBeat`, `monotony7d`, `seilerTid`, `ewma_weight_kg`, calorie/macro balances | Cite with the **aggregation window** (`7d` / `28d` / single session) and sample count. |
+| **Tier 3 · Proxy / Heuristic** | `Proxy` / `代理` | `readinessScore`, `peakEpocProxyScore`, `ACWR`, `uthRestingAnchor` (`VO2Max`), `VDOT`, `Brage Z-score`, 1 Hz `di Prampero HMPD / W/kg`, `circadianRisk` | Always frame as a **personal trend proxy / risk heuristic** — NEVER as medical diagnosis or laboratory-measured physiology. |
 
 ---
 
-## 三、七大深潜数据门控与防误读硬规则
+## Part 2 — Seven Scientific Interpretation Gates (Anti-Misread Rules)
 
-以下 7 条是不同模型最容易产生口径分歧的高发区，**必须逐条严格遵守**：
+1. **84-Day Dual-Axis ACWR (`loadTrend`) — Cold-Start Guard**:
+   - Check `loadTrend.label`, `active_days_28d`, and `sessions_28d`.
+   - Whenever `label == "基线积累中"` (`active_days_28d < 3` or `sessions_28d < 3`), the chronic denominator is still near zero and raw ratios (e.g. `> 2.0x`) are mathematically inflated. **NEVER report overload or high injury risk during baseline accumulation.**
+   - Once mature, interpret `loadTrend.internal` (cardio TRIMP) and `loadTrend.mechanical` (high-impact / strength load) separately; do not treat low-impact walking TRIMP as lower-limb mechanical shock.
 
-### 1. 84 天双轴 ACWR（`loadTrend`）— 冷启动严禁误报
-- **判断门控**：检查 `loadTrend.label` 与 `active_days_28d` / `sessions_28d`。
-  - 当 `label == "基线积累中"`（近 28 天不足 3 个训练日或不足 3 场训练）时，即使 `ratio` 原始数高达 `2.39x`，也属于**冷启动分母极小导致的数学虚高**——**严禁报“负荷过载 / 高受伤风险”**，必须明确说明「近期处于基线积累期，ACWR 暂不参与风险扣分」。
-- **双轴分离解读**：进入成熟期后，须分开看 `loadTrend.internal`（心肺内负荷 TRIMP）与 `loadTrend.mechanical`（机械外负荷，如足球/力量）；不能把低冲击健走 TRIMP 当成高冲击下肢负荷。
+2. **Brage Three-Tier HR–Motion Residuals (`hrMotionResiduals`) — Context Separation**:
+   - Minute-level heart rate is split into 3 separate baselines under `contextBaselines`:
+     - `sleep` (nocturnal baseline, tightest `MAD σ`): highest clinical sensitivity to fever, infection, or autonomic strain.
+     - `awake_sedentary` (daytime resting baseline, wider `MAD σ`): affected by caffeine, work stress, posture; prioritize sustained episodes (`>= 15 min`) or high Z-scores rather than isolated 3–5 min spikes.
+     - `post_workout` (45-minute recovery window cross-checked across wearable workouts, football matches, and strength logs).
+   - **Hard rules**:
+     - `postWorkoutRecoveryEpisodes` (`POST_WORKOUT_RECOVERY`) are normal post-exercise oxygen-debt recovery — **NEVER misreport them as resting tachycardia**.
+     - `elevatedEpisodes` with `context == "sleep"` (`SLEEP_HR_ELEV`) carry the **highest priority**; advise rest and temperature/SpO2 verification.
 
-### 2. Brage 三层心率残差（`hrMotionResiduals`）— 严禁情景混判
-- 系统已将全天分钟心率严格拆分为三套独立基线（`contextBaselines`）：
-  1. **`sleep`（睡眠态）**：正常中位约 `~63 bpm`，`MAD σ ≈ 5 bpm`。对发热、感染、自主神经承压最敏感。
-  2. **`awake_sedentary`（清醒静坐）**：正常中位约 `~81 bpm`，`MAD σ ≈ 10.4 bpm`。受咖啡因、工作压力、久坐、情绪影响，单次 3–5 分钟轻度升高无需过度惊慌，重点看持续时长（如 `≥ 15 min`）与峰值 Z 值。
-  3. **`post_workout`（运动后 45 分钟恢复窗）**：已跨库排除 `sport_workouts`、`football.db` 球赛与 `kbHistory` 壶铃训练后的 45 分钟。
-- **硬红线**：
-  - `postWorkoutRecoveryEpisodes`（`POST_WORKOUT_RECOVERY`）是正常运动后氧债恢复，**绝不能误判为静息心动过速**！
-  - `elevatedEpisodes` 中 `context == "sleep"` 的异常事件（`SLEEP_HR_ELEV`）优先级**最高**，一旦出现须优先建议休养并复核体温/血氧。
+3. **Sleep Regularity Index (`sleepRegularity` / `circadianRisk`) — Validity Gate**:
+   - Check `sleepRegularity.statisticallyValid` (requires `>= 6` consecutive sleep pairs).
+   - When `false`, do NOT present `sriScore` as an established chronic circadian score; frame it as an **early drift warning** backed by concrete observed counts (`recentBedtimeJumpsGe2h`, `recentAllNightersGe0400`, `recentPostNoonWakes`, `midpointSdMin`).
+   - Account for biphasic/polyphasic sleep episodes (`sleepEpisodes`): evaluate total 24h sleep plus midpoint drift rather than misreading a single segment as severe insomnia.
 
-### 3. 睡眠规律度 SRI 与作息漂移（`sleepRegularity` / `circadianRisk`）
-- 检查 `sleepRegularity.statisticallyValid`（要求连续成对睡眠日 `≥ 6` 对）。
-- 当 `statisticallyValid == false` 时，**不得将 `sriScore` 宣称为已确立的慢性节律得分**，必须使用「初步作息漂移预警」口径，并优先引用直测行为事实（例如 `recentBedtimeJumpsGe2h`、`recentAllNightersGe0400`、`recentPostNoonWakes`、`midpointSdMin`）。
-- 注意多段睡眠（如白天补觉 + 凌晨主睡）：优先关注全天累计有效睡眠与入睡中点漂移，避免只看单段误判成“只睡了 2 小时”。
+4. **Illness Recovery & Return-to-Play Red Line (`illnessRecovery`)**:
+   - When `active == true`, read `recoveryStage` / `recoveryStageLabel` alongside vitals.
+   - Even if a single night's HRV rebounds, **do NOT clear high-intensity sport or heavy strength training until 2 consecutive nights show sleep HRV within `-10%` of baseline AND sleep HR within `+3 bpm` of baseline**.
+   - Escalate to offline clinical care whenever `spo2Min <= 94%` persists or high fever / chest pain / dyspnea is reported.
 
-### 4. 病程恢复与复训准入红线（`illnessRecovery`）
-- 当 `illnessRecovery.active == true` 时：
-  - 区分恢复阶段：`recoveryStage` / `recoveryStageLabel`（不要只看单日准备度分）。
-  - **严格复训红线**：即使主观觉得好转或单晚 HRV 回升，未满足 **「连续 2 晚睡眠 HRV 回到基线 `-10%` 内 + 睡眠心率回落至基线 `+3 bpm` 内」** 前，**一律禁止建议恢复足球对抗、高强度间歇或大重量壶铃**；仅建议低心率散步、补水（核对 `waterCount / waterTarget`）与早睡。
-  - 若 `spo2Min <= 94` 连续出现或伴随高热/胸闷，必须明确建议线下就医。
+5. **Pro Sports & 1 Hz Workout Telemetry (`pro` / `workoutTelemetry`)**:
+   - `vo2max.uthRestingAnchor` is a resting-HR ratio proxy; when `submaxSampleCount == 0`, explicitly note that submaximal running pace calibration is pending.
+   - `peakEpocProxyScore` (`epocMethod: "dual_exp_hrr_proxy"`) is a unitless relative trend score — **NEVER attach `ml/kg` units**.
+   - Cite `hrr60` / `hrr120` only when `hrrGateReason == "ok"` (passed post-peak re-acceleration gate).
+   - Use cleaned telemetry distance (`totalDistanceM`, stripped of indoor stationary drift and firmware 1 km lap bit `0x8000`) over raw uncleaned GPS sums.
 
-### 5. 专业运动画像（`pro`）与 1 Hz 遥测（`workoutTelemetry`）
-- **VO2Max 诚实区分**：`vo2max.uthRestingAnchor` 是由 `HR_max / RHR` 估算的静息锚点（代理），若 `submaxSampleCount == 0` 必须说明尚未由户外跑配速-心率实测校准。
-- **EPOC 代理分**：`peakEpocProxyScore`（`epocMethod: "dual_exp_hrr_proxy"`）仅用于个人纵向相对强度比较，**严禁**加注 `ml/kg` 单位或当作实验室摄氧量。
-- **HRR-60 / HRR-120**：仅在 `hrrGateReason == "ok"` 时引用（已做峰后二次加速门控）；若门控未通过，说明恢复期仍在活动，不解读 HRR 数值。
-- **手环距离与室内漂移**：优先采用遥测清洗后的 `totalDistanceM`（已剥离室内静止段漂移与固件 `0x8000` 整公里计圈位），不要拿未清洗 GPS 原始里程与手环汇总混比。
+6. **Pitch Sports / Football Telemetry (`matches`)**:
+   - Read dynamic pitch thresholds from `metabolic`: small-sided (`< 52m`: sprint `>= 16.5 km/h`, HSR `>= 13.0 km/h`) vs full-pitch (`>= 52m`: sprint `>= 19.8 km/h`, HSR `>= 15.0 km/h`). Do not judge small-sided peak speeds (`17–19.5 km/h`) against 11-a-side full-pitch benchmarks.
+   - If `metabolic.metrics_recomputed === false`, state clearly that the match was re-calibrated across the 52m boundary without the archived raw track, so sprint/HSR counts remain under `metrics_computed_under_pitch_mode`.
+   - 1 Hz `di Prampero` `hmpd_m` and `peak_power_wkg` (midpoint velocity aligned) structurally underestimate sharp-turn peaks by `~15%–25%` vs 10 Hz vests; use for within-athlete longitudinal comparisons only.
 
-### 6. 足球专项复盘（`matches`）
-- **动态场地阈值**：始终读取 `metabolic.pitch_mode`、`sprint_thresh_kmh`、`hsr_thresh_kmh`：
-  - 小场（`< 52 m` 五人制）：冲刺 `≥ 16.5 km/h`、高速跑 `≥ 13.0 km/h`。
-  - 大场（`≥ 52 m`）：冲刺 `≥ 19.8 km/h`、高速跑 `≥ 15.0 km/h`。
-  - 受 34–39 m 小场加速距离限制，小场多普勒峰值 `17–19.5 km/h` 属正常高速冲刺，切勿用 11 人制大场 `> 25 km/h` 标准误判体能退化。
-- **校准诚实标记**：若 `metabolic.metrics_recomputed === false`，说明该场跨 52m 校准后缺少原始轨迹文件，冲刺/高速跑仍按 `metrics_computed_under_pitch_mode` 计算，解读时必须如实附注。
-- **1 Hz 代谢功率边界**：`hmpd_m` 与 `peak_power_wkg` 已采用区间中点速度对齐（`velocity_alignment: "midpoint"`），但 1 Hz 采样相对 10 Hz 专业背心在急停变向处天然低估约 `15%–25%`，仅作同口径个人纵向对比。
-
-### 7. 成员B Apple Watch 隔离档案（`wife_apple_health`）
-- **常态基线锚点铁律**：成员B多年档案包含特殊生命阶段——**严禁**将 `2023-06..2023-12`（孕期）或 `2023-12..2024-09`（产后新生儿带娃期）纳入常态基线均值！所有近期对照必须以 `isCanonical == true` 的 **`2025-01..2026-12` 个人常态基线**为准（恢复上限对照可参考 `2025-11` 马普托独居休养月）。
-- **睡眠清洗口径**：只引用多传感器清洗后的 `asleepMeanH` / `trueEfficiencyPct`；标记为 `truncated_watch_off`（摘表/没电截断）的夜晚绝不解读为“失眠”或“严重睡眠不足”，只按 `estWakeLowerBound` 理解。
+7. **Isolated Longitudinal Health Archives (`apple_health_archive` / Life Phases)**:
+   - Always anchor comparisons against the phase marked `isCanonical: true`. **NEVER average excluded physiological phases (e.g., pregnancy, postpartum newborn care, prolonged illness) into the normal baseline.**
+   - Use multi-sensor cleaned sleep (`asleepMeanH`, `trueEfficiencyPct`). Nights flagged `truncated_watch_off` indicate watch removal/battery drain, NOT insomnia; treat `estWakeLowerBound` as a lower bound only.
 
 ---
 
-## 四、给用户汇报的标准四段式结构（简洁、人话、零堆栈）
+## Part 3 — Multi-User Privacy & Role-Adaptive Framing
 
-1. **先给结论（1 句话）**：今天处于什么状态、能不能练 / 需不需要休息或关注。
-2. **关键证据（2–4 条）**：用「实测值 vs 个人基线（差值）」说话，明确区分哪些是直测、哪些是代理趋势。
-3. **可执行建议（2–3 条）**：具体到作息时间、饮水/蛋白补给、运动强度上限或复训解锁条件。
-4. **安全边界（有告警时附带）**：明确标注非临床医疗诊断；如遇持续低血氧（`≤ 94%`）、高热、胸痛或持续静息心动过速不缓解，提示及时线下就医。
+- **Strict Adult Isolation**: Separate adult household members MUST NEVER see each other's personal vitals, sleep, diet, sports, or GPS tracks in UI or routine replies. Cross-member anomaly extraction (`GET /api/agent/family-anomalies`) is strictly reserved for authorized background service tokens to raise targeted safety alerts.
+- **Child Co-Management (`role: "child"`)**: Guardians may co-manage child diet, supplements, symptoms, and medication safety intervals. NEVER apply adult calorie-deficit, weight-loss, carb-cycling, or athletic load language to child profiles.
+- **General vs Performance Mode**: Only apply carb-cycling, damped TDEE calibration, and competitive load vocabulary to members with `mode: "performance"`. Keep `mode: "general"` calm, sustainable, and free of bodybuilding/cutting jargon.
+
+---
+
+## Part 4 — Service Maintenance & Operations Playbook (For Maintainer Agents)
+
+### 1. Architecture & Ports (Zero Extra Public Ports)
+- **Unified Gateway Entry**: `/app/health/` exposed via fnOS package shim (`fnos_health_shim.py`) and/or HomeHub reverse gateway (`gateway.py`).
+  - `/*` → physiological & sports backend (`127.0.0.1:8788`, prefix stripped)
+  - `/nutrition/*` → nutrition, pantry, cookbook & medicine cabinet backend (`127.0.0.1:3456`, prefix stripped)
+  - MCP endpoints: `miband-sync` stdio MCP (`MiBandMcpServer`, 3 tools + `health://guide/interpretation` resource) & `nutrition-tracker-mcp` Streamable HTTP MCP (`127.0.0.1:3457/mcp`, bearer-authenticated).
+
+### 2. Household Registry & Auth Maintenance
+- **Config File**: `household.json` (shared by both backends via `MIBAND_HOUSEHOLD_CONFIG` / `HOUSEHOLD_CONFIG`).
+  - Each member declares `id`, `name`, `mode` (`performance`|`general`), `role` (`guardian`|`member`|`child`), optional `fnosUid` / `fnosUsername`, `managedMembers` (structurally filtered to `role == "child"` only — adult-managing-adult is rejected), and optional `familyVaultId`.
+- **Gateway HMAC Secret**: 64-hex shared secret (`health-gateway.secret`, `chmod 600`) mounted into:
+  - fnOS shim (`${TRIM_PKGVAR}/health-gateway.secret`)
+  - HomeHub gateway (`/run/secrets/health-gateway.secret`)
+  - `nutrition-tracker-mcp` (`HEALTH_GATEWAY_SECRET_FILE`)
+  - `miband-sync` web console (`HEALTH_GATEWAY_SECRET_FILE`)
+  - Rotate all 4 mounts atomically when cycling secrets; unknown fnOS UIDs fail closed with `403 UNMAPPED_USER`.
+
+### 3. Data Integrity, Dual-Watch Dedup & Safe Troubleshooting
+- **Health Checks**:
+  - `GET /health` on `:8788` and `:3456` verifies liveness and `gatewayAuth` status.
+  - `GET /api/me` verifies signed identity resolution, `allowedViews` (self + managed children only), and `capabilities`.
+- **Dual-Watch Sync & Out-of-Order Arrival**:
+  - Football sessions (`football.db`) deduplicate overlapping records (`>= 50%` time overlap) deterministically by source priority (`FIT > GPX > BandHR/Quick > GarminMon`) and automatically backfill higher-resolution 1 Hz heart rate when companion binaries arrive later.
+  - Raw uploaded tracks are archived under `raw_sports/` so cross-52m pitch calibration can recompute mechanical metrics without data loss.
+- **Database Safety**:
+  - Always open isolated member archives read-only (`mode=ro`) during inspection; back up SQLite files before manual schema/data operations.
+  - Never restart hardware BLE daemons unnecessarily when only updating the web console (`miband-football-web.service`) or static frontend assets (`web_assets/readiness_console.html`).
+
+---
+
+## Part 5 — Standard Response Structure for End Users
+1. **Bottom-line status (1 sentence)**: current state and clear go / caution / rest guidance.
+2. **Key evidence (2–4 bullets)**: observed metric vs personal baseline (explicitly distinguishing `Direct` vs `Proxy`).
+3. **Actionable next steps (2–3 concrete items)**: sleep timing, hydration/protein, intensity cap, or return-to-play gate.
+4. **Medical boundary (when alerts exist)**: state clearly this is personal trend analysis, not medical diagnosis; advise offline clinical care for persistent low SpO2 (`<= 94%`), high fever, or chest symptoms.
