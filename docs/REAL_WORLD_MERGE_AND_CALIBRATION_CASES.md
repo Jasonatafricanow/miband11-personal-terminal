@@ -89,4 +89,5 @@
 | **手机端 `GET_SPO2` 自愈巡检 + 亮屏静音/30s 防连震 (`v1.4.14`)** | `HomeHub-Android` | `3c036a0` / `501b1be` | `BandBridgeService.kt`、`BandNotificationFilter.kt`、`MiWearProto.kt` |
 | **步行转慢跑 GPS 保真 + Scoped WakeLock + 采集期增量跳过 (`v1.5.14`)** | 双仓同步 | `b7b40bf` (`miband11`)<br>`b8e1c95` (`HomeHub`) | 双端同步放宽步行模式慢跑 GPS；`MiWearSppSession.kt` 采集期增量跳过已同步回 `miband11/android-bridge/` |
 | **三端 8 年合并 + Garmin `.FIT`/25Hz IMU + 双推闭环 (`v1.5.15`)** | 双仓同步 | `16a5cf2` (`miband11`)<br>`ce24579` (`HomeHub`) | `vault_merger.py`、`garmin_fit.py`、`imu_denoiser.py`、`SportsTrackSyncManager.kt`、`SportsTrackCard.kt` |
-| **8 大全场景专业运动算法补齐 + `v2.3–v2.4` 全量文档** | `miband11-personal-terminal` | `3f5c4a2` | `pro_sports.py`、`test_pro_sports.py`、`docs/PRO_SPORTS_ALGORITHMS.md`、`DEV_LOG.md`、双语 README |
+| **8 大全场景专业运动算法补齐 + `v2.3–v2.4` 全量文档** | `miband11-personal-terminal` | `3f5c4a2` / `ae17d8d` | `pro_sports.py`、`test_pro_sports.py`、`docs/PRO_SPORTS_ALGORITHMS.md`、本案例集、`DEV_LOG.md`、双语 README 与 `android-bridge/` 同步 |
+| **12 项运动解析审计清零 + 4 项方法学升级（10 Hz Kalman-RTS / 1 Hz 心率融 GPX / 84d ACWR / 3 档 Brage）** | `miband11-personal-terminal` | `84a49e7` | `xiaomi_sports.py`、`football_store.py`、`football_bridge.py`、`intervention_agent.py`、`mobile_bridge.py`、`raw_store.py`、`web_console.py` + 2 套回归测试 |

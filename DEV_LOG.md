@@ -1,6 +1,6 @@
 # 小米手环 11 去云端个人终端 — 完整开发与踩坑日志
 
-> 本文档完整记录从零接管 **Xiaomi Smart Band 11（`miwear.watch.q66cn` / 固件 `4.100.161`）** 到演进至 **项目主版本 `v2.4.0`（2026-12-19，全 21 个开发阶段，单测 `160 passed`）** 的全周期迭代、硬核踩坑全景复盘与后续路线（所有个人隐私标识已脱敏）。
+> 本文档完整记录从零接管 **Xiaomi Smart Band 11（`miwear.watch.q66cn` / 固件 `4.100.161`）** 到演进至 **项目主版本 `v2.4.0`（2026-12-19，全 21 个开发阶段，单测 `162 passed`）** 的全周期迭代、硬核踩坑全景复盘与后续路线（所有个人隐私标识已脱敏）。
 >
 > **版本口径说明**：
 > - **项目与后端主版本**：`v1.0.0 → v1.6.x`（NAS 蓝牙与腕端闭环）→ `v2.0.0`（手机无头 SPPv2 接管与 7 源时间轴）→ `v2.1.0`（AI Agent / MR-Mem 准入回滚治理闭环与工程清债）→ `v2.2.0`（Health Connect 全链路加固、MCP 3 工具收束、高频生理校准引擎、双基准临床 PSG 验证与 Phone ⇄ NAS 自动接力）→ `v2.3.0`（8 年跨端纵向档案、家庭只读隔离看板、地理标定与健康同步生产级加固）→ **`v2.4.0`**（三端 8 年主库无损去重合并、Garmin `.FIT`/25 Hz IMU 融合与摆臂去噪基准、全场景专业运动科学算法栈 `pro_sports.py` 与 `中枢 v1.5.15` 双推闭环）
@@ -33,7 +33,7 @@
 | **阶段十八** | `v2.1.0` | 2026-12-16 | AI Agent 主动干预闭环、MR-Mem 准入/物理 `/v1/memory/purge` 回滚治理、全仓工程清债（`http_utils`/`web_console`/`rpk-shared`）、久坐防静默与 `desk_break` 微活动切分 | `93 passed` |
 | **阶段十九** | `v2.2.0` | 2026-12-17 | 睡眠分期防覆写 & 手机 `中枢 v1.4.15–v1.5.11`、**`miband-mcp v2.2.0` 3 正交工具**、**双基准临床 PSG（Walch N=31 + SLPDB N=18）离线 LOSO 验证**、`TYPE_SPORTS` 1 Hz `Details v9` + ZUPT GPS 去噪、Phone ⇄ NAS 自动接力、昼夜节律三层护栏与本地卫星轨迹标定引擎 | `125 passed` |
 | **阶段二十** | `v2.3.0` | 2026-12-18 | 混合地理语义标定 + KML/GeoJSON 多边形边界、家庭成员只读隔离看板 (`/family`)、Google 时间轴 & Apple Health（自动 `HKTimeZone` 还原）流式导入、8 年纵向生理实证案例报告、球场几何自动识别、多维遥测精修与只读病后恢复追踪、非环回鉴权 fail-closed 安全加固、SQLite 句柄/补剂幂等/DailySummary 零翻滚与哨兵边界/`readinessScore` 碎片化与节律扣分加固 | `145 passed` |
-| **阶段二十一** | **`v2.4.0`** | **2026-12-19** | `TYPE_SPORTS` v9 全面升级（步行模式慢跑 GPS 保真、`中枢 v1.5.14` Scoped WakeLock 与增量跳过、代谢功率/小场足球/跨运动统一 ACWR）、**三端 8 年历史库无损去重合并（`vault_merger.py`）与实盘上线**、**Garmin `.FIT` / 25 Hz CIQ IMU 解码（`garmin_fit.py`）与多部位摆臂去噪下限实测 / 上臂刚体杠杆臂补偿突破（`imu_denoiser.py`）**、**全场景专业运动科学算法栈（`pro_sports.py`：GAP/NGP/VAM、`Pa:Hr` 解耦、亚极量 $\text{VO}_2\max$、VDOT、CS/$D'$、骑行功率/NP、Coggan PMC + Foster 单调性/应变、Seiler TID/PI）**与 **`中枢 v1.5.15` `.FIT`/`.GPX` 自动目录/分享合拢双推 NAS & Health Connect** | **`160 passed`** |
+| **阶段二十一** | **`v2.4.0`** | **2026-12-19** | `TYPE_SPORTS` v9 全面升级（步行模式慢跑 GPS 保真、`中枢 v1.5.14` Scoped WakeLock 与增量跳过、12 项审计 Bug 清零 + 默认 10 Hz Kalman-RTS / 1 Hz 心率融 GPX / 84d EWMA ACWR / 3 档 Brage 残差）、**三端 8 年历史库无损去重合并（`vault_merger.py`）与实盘上线**、**Garmin `.FIT` / 25 Hz CIQ IMU 解码（`garmin_fit.py`）与多部位摆臂去噪下限实测 / 上臂刚体杠杆臂补偿突破（`imu_denoiser.py`）**、**全场景专业运动科学算法栈（`pro_sports.py`：GAP/NGP/VAM、`Pa:Hr` 解耦、亚极量 $\text{VO}_2\max$、VDOT、CS/$D'$、骑行功率/NP、Coggan PMC + Foster 单调性/应变、Seiler TID/PI）**与 **`中枢 v1.5.15` `.FIT`/`.GPX` 自动目录/分享合拢双推 NAS & Health Connect** | **`162 passed`** |
 
 ---
 
@@ -490,7 +490,10 @@
 5. **手机端多设备合拢与双路推送闭环（`中枢 v1.5.15` · `ce24579`）**：
    - 新增 `SportsTrackSyncManager.kt` 与 **「进阶运动合拢（.FIT / .GPX）」** 卡片：支持 SAF 自动目录监控（兼容 Gadgetbridge / 佳明目录）、手动导入及系统「分享 → 中枢」直入，SHA-256 本地防重 + 30 分钟后台静默扫描；
    - 上传至 NAS `POST /_miband/api/mobile/sports/upload-track` 后与 ±10 分钟手环 11 运动自动合并（`merged_garmin935_miband11`），立即触发 Health Connect 增量同步并复用同一 `clientRecordId` 原地更新（设备元信息标记 `Garmin Forerunner 935`），实现 **一路入 NAS 主库、一路推 Google Health Connect，零重复记账**；
-   - 全场景四阶段路线已落盘 **[docs/PRO_SPORTS_TELEMETRY_ROADMAP.md](docs/PRO_SPORTS_TELEMETRY_ROADMAP.md)** 并同步更新 **[docs/FOOTBALL_POD_HARDWARE_SPEC.md](docs/FOOTBALL_POD_HARDWARE_SPEC.md)**，公开库隐私审计 `0` 命中，全套 Python 单测增至 **`160 passed`**。
+   - 全场景四阶段路线已落盘 **[docs/PRO_SPORTS_TELEMETRY_ROADMAP.md](docs/PRO_SPORTS_TELEMETRY_ROADMAP.md)**、实证脱敏合拢与校准案例集落盘 **[docs/REAL_WORLD_MERGE_AND_CALIBRATION_CASES.md](docs/REAL_WORLD_MERGE_AND_CALIBRATION_CASES.md)**，并同步 `android-bridge/` 采集期增量跳过补丁与 **[docs/FOOTBALL_POD_HARDWARE_SPEC.md](docs/FOOTBALL_POD_HARDWARE_SPEC.md)**。
+6. **运动解析深度审计清零：12 项实盘 Bug 修复 + 4 项方法学升级（`84a49e7` · `162 passed`）**：
+   - **4 项方法学升级**：① `smooth_gps_kalman_rts()` 默认开启并保留状态速度、兼容 10 Hz 采样（修复 `dt=max(1.0)` 导致 10 Hz 速度放大 10 倍）；② `scan_football_inbox()` / `_fuse_band_hr_into_points()` 自动将手环 1 Hz 心率融入裸 GPX（`<10%` 匹配率拒塞），`write_workout_gpx()` 写入 `<gpxtpx:hr>`/`<speed>`/`<hAcc>`；③ `compute_28d_load_trend()` 升级为 **84 天零初始化 EWMA ACWR** 并拆分内部心肺 TRIMP 与外部机械负荷（根治第 28→29 天休息日 ACWR 断崖暴涨，并将成熟高负荷 `ACWR ≥ 1.50` 纳入 `readinessScore` 扣分）；④ `compute_hr_motion_residuals()` 升级为 **3 档情景分离 Brage 心率-动作残差**（睡眠 / 运动后 EPOC / 清醒严格隔离互不串台，精准检出夜间 `SLEEP_HR_ELEV` 发烧异常且不再把运动后恢复期误报为压力）。
+   - **12 项审计 Bug 修复**：根治 Watch `0.995s` 采样撞秒造出 2× 假冲刺；静止 0 步禁止 `dist_dm` 漏出 `28 km/h` 假极速并结合实测步幅裁剪慢跑尖峰，同时放行足球 `23.4 km/h` 冲刺、骑行 0 步距离与公开水域游泳距离；`HRR-60s` 补齐 60s 末段防再加速门控；防止残缺 60s GPS 覆写完整 Summary 并实现同批次 ±10s 运动自动归并；修复 `list_sport_workouts(limit=N)` 按最新 N 条升序返回；修复 `upsert_match` 重算心肺负荷与校准文案；补齐 `test_football_bridge.py` / `test_xiaomi_sports.py` 大回归套件，全套 Python 单测增至 **`162 passed`**，公开库隐私审计 `0` 命中。
 
 ---
 
