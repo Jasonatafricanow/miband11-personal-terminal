@@ -8,13 +8,21 @@ state persistence) can be tested deterministically without physical Bluetooth ha
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
 import os
+import tempfile
+import threading
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
+
+try:
+    import fcntl as _fcntl  # type: ignore[import-not-found]
+except ImportError:
+    _fcntl = None  # Windows fallback (in-process RLock protects ThreadingHTTPServer threads)
 
 from .band_bridge import (
     build_band_summary,
@@ -63,13 +71,129 @@ def content_hash(obj: dict[str, Any]) -> str:
     ).hexdigest()
 
 
+_STATE_FILE_LOCKS_GUARD = threading.Lock()
+_STATE_FILE_LOCKS: dict[str, threading.RLock] = {}
+_STATE_FILE_LOCK_DEPTH: dict[str, int] = {}
+_STATE_FILE_LOCK_FHS: dict[str, Any] = {}
+
+
+def _get_thread_lock(path: Path) -> tuple[str, threading.RLock]:
+    key = str(path.resolve())
+    with _STATE_FILE_LOCKS_GUARD:
+        lk = _STATE_FILE_LOCKS.get(key)
+        if lk is None:
+            lk = threading.RLock()
+            _STATE_FILE_LOCKS[key] = lk
+        return key, lk
+
+
+@contextlib.contextmanager
+def state_file_lock(path: Path) -> Iterator[None]:
+    """Reentrant per-path thread lock + POSIX `flock` cross-process lock for state JSON files.
+
+    Tracks nesting depth under the per-path `RLock` so reentrant acquisition on the same
+    thread (e.g., `mutate_meta_section` calling `atomic_write_json`) only opens & acquires
+    `flock(LOCK_EX)` once on depth `0 -> 1` and releases/closes on `1 -> 0` (preventing
+    BSD/Linux per-open-file-description `flock` self-deadlock!).
+    """
+    key, tlock = _get_thread_lock(path)
+    with tlock:
+        depth = _STATE_FILE_LOCK_DEPTH.get(key, 0)
+        if depth == 0 and _fcntl is not None:
+            lock_fh = None
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                lock_path = path.with_name(f".{path.name}.lock")
+                lock_fh = open(lock_path, "a+", encoding="utf-8")
+                _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_EX)
+                _STATE_FILE_LOCK_FHS[key] = lock_fh
+            except OSError as exc:
+                logger.debug("flock skipped for %s: %s", path, exc)
+                if lock_fh is not None:
+                    try:
+                        lock_fh.close()
+                    except OSError:
+                        pass
+            except BaseException:
+                if lock_fh is not None:
+                    try:
+                        lock_fh.close()
+                    except OSError:
+                        pass
+                raise
+        _STATE_FILE_LOCK_DEPTH[key] = depth + 1
+        try:
+            yield
+        finally:
+            new_depth = _STATE_FILE_LOCK_DEPTH.get(key, 1) - 1
+            if new_depth <= 0:
+                _STATE_FILE_LOCK_DEPTH.pop(key, None)
+                lock_fh = _STATE_FILE_LOCK_FHS.pop(key, None)
+                if lock_fh is not None:
+                    try:
+                        if _fcntl is not None:
+                            _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                    finally:
+                        try:
+                            lock_fh.close()
+                        except OSError:
+                            pass
+            else:
+                _STATE_FILE_LOCK_DEPTH[key] = new_depth
+
+
+def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    """Write JSON atomically via unique temp file + fsync + `os.replace` under `state_file_lock`."""
+    tmp_path: Path | None = None
+    with state_file_lock(path):
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            data = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f".{path.name}.",
+                suffix=".tmp",
+                dir=str(path.parent),
+            )
+            tmp_path = Path(tmp_name)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, path)
+            tmp_path = None
+        except Exception as exc:
+            logger.warning("Failed to persist state JSON %s: %s", path, exc)
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    try:
+        f = float(val)
+        return f if (f == f and abs(f) != float("inf")) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
 class AutoPushStateStore:
-    """Atomic JSON persistence (fsync + os.replace) for synced hashes & persisted sweep/sync clocks."""
+    """Concurrency-safe atomic JSON persistence (lock + unique tmp + fsync + os.replace)."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
 
-    def _load_raw(self) -> dict[str, Any]:
+    def _load_raw_unlocked(self) -> dict[str, Any]:
         try:
             if self.path.is_file():
                 raw = json.loads(self.path.read_text(encoding="utf-8"))
@@ -78,6 +202,10 @@ class AutoPushStateStore:
         except Exception as exc:
             logger.warning("Failed to load auto-push state %s: %s", self.path, exc)
         return {}
+
+    def _load_raw(self) -> dict[str, Any]:
+        with state_file_lock(self.path):
+            return self._load_raw_unlocked()
 
     def load(self) -> dict[str, str]:
         raw = self._load_raw()
@@ -89,28 +217,60 @@ class AutoPushStateStore:
         return dict(meta) if isinstance(meta, dict) else {}
 
     def save(self, hashes: dict[str, str], meta: dict[str, Any] | None = None) -> None:
-        tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.tmp")
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
+        with state_file_lock(self.path):
             out: dict[str, Any] = dict(hashes)
             if meta is None:
-                prev_meta = self.load_meta()
-                if prev_meta:
-                    out["_meta"] = prev_meta
+                prev_raw = self._load_raw_unlocked()
+                prev_meta = prev_raw.get("_meta")
+                if isinstance(prev_meta, dict) and prev_meta:
+                    out["_meta"] = dict(prev_meta)
             elif meta:
-                out["_meta"] = meta
-            data = json.dumps(out, ensure_ascii=False, indent=2) + "\n"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                fh.write(data)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, self.path)
-        except Exception as exc:
-            logger.warning("Failed to persist auto-push state %s: %s", self.path, exc)
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
+                out["_meta"] = dict(meta)
+            atomic_write_json(self.path, out)
+
+    def update_hashes(self, hash_updates: dict[str, str]) -> dict[str, str]:
+        """Atomically merge hash updates onto the latest on-disk state without clobbering `_meta`."""
+        with state_file_lock(self.path):
+            raw = self._load_raw_unlocked()
+            for k, v in hash_updates.items():
+                if not str(k).startswith("_"):
+                    raw[str(k)] = str(v)
+            atomic_write_json(self.path, raw)
+            return {str(k): str(v) for k, v in raw.items() if not str(k).startswith("_") and isinstance(v, str)}
+
+    def update_meta_keys(self, meta_updates: dict[str, Any]) -> dict[str, Any]:
+        """Atomically merge top-level `_meta` keys onto the latest on-disk state."""
+        with state_file_lock(self.path):
+            raw = self._load_raw_unlocked()
+            meta = dict(raw.get("_meta")) if isinstance(raw.get("_meta"), dict) else {}
+            meta.update(meta_updates)
+            raw["_meta"] = meta
+            atomic_write_json(self.path, raw)
+            return meta
+
+    def mutate_meta_section(
+        self,
+        key: str,
+        mutator: Callable[[dict[str, Any]], dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Atomically reload `_meta[key]` from disk under lock, apply `mutator`, and persist."""
+        with state_file_lock(self.path):
+            raw = self._load_raw_unlocked()
+            meta = dict(raw.get("_meta")) if isinstance(raw.get("_meta"), dict) else {}
+            cur_sec = dict(meta.get(key)) if isinstance(meta.get(key), dict) else {}
+            new_sec = dict(mutator(cur_sec))
+            meta[key] = new_sec
+            raw["_meta"] = meta
+            atomic_write_json(self.path, raw)
+            return new_sec
+
+    def update_meta_section(self, key: str, updates: dict[str, Any]) -> dict[str, Any]:
+        """Atomically merge `updates` into `_meta[key]` preserving concurrent sibling fields."""
+        def _merge(cur: dict[str, Any]) -> dict[str, Any]:
+            cur.update(updates)
+            return cur
+
+        return self.mutate_meta_section(key, _merge)
 
 
 class AutoPushCoordinator:
@@ -163,16 +323,35 @@ class AutoPushCoordinator:
         self.state_store.save(self.last_hashes, meta=self._meta)
 
     def get_meta_section(self, key: str) -> dict[str, Any]:
-        val = self._meta.get(key)
-        return dict(val) if isinstance(val, dict) else {}
+        disk_meta = self.state_store.load_meta()
+        val = disk_meta.get(key)
+        if isinstance(val, dict):
+            self._meta[key] = dict(val)
+            return dict(val)
+        cur = self._meta.get(key)
+        return dict(cur) if isinstance(cur, dict) else {}
 
     def set_meta_section(self, key: str, value: dict[str, Any]) -> None:
-        self._meta[key] = dict(value)
-        self._persist_meta()
+        sec = self.state_store.mutate_meta_section(key, lambda _cur: dict(value))
+        self._meta[key] = dict(sec)
+
+    def update_meta_section(self, key: str, updates: dict[str, Any]) -> dict[str, Any]:
+        sec = self.state_store.update_meta_section(key, updates)
+        self._meta[key] = dict(sec)
+        return dict(sec)
+
+    def mutate_meta_section(
+        self,
+        key: str,
+        mutator: Callable[[dict[str, Any]], dict[str, Any]],
+    ) -> dict[str, Any]:
+        sec = self.state_store.mutate_meta_section(key, mutator)
+        self._meta[key] = dict(sec)
+        return dict(sec)
 
     def get_last_health_sync_age(self, *, now_wall: float | None = None) -> float:
         cur = time.time() if now_wall is None else float(now_wall)
-        ep = self._meta.get("healthSyncEpoch")
+        ep = self.state_store.load_meta().get("healthSyncEpoch", self._meta.get("healthSyncEpoch"))
         if ep is None:
             return 1e9
         try:
@@ -182,8 +361,9 @@ class AutoPushCoordinator:
 
     def note_health_sync(self, *, now_wall: float | None = None) -> None:
         cur = time.time() if now_wall is None else float(now_wall)
-        self._meta["healthSyncEpoch"] = round(cur, 1)
-        self._persist_meta()
+        val = round(cur, 1)
+        self._meta["healthSyncEpoch"] = val
+        self.state_store.update_meta_keys({"healthSyncEpoch": val})
 
     def reset_connection_state(self) -> None:
         """Clear transient per-connection auto-close state on reconnect.
@@ -218,10 +398,8 @@ class AutoPushCoordinator:
 
     def note_sync_activity(self, pkg: str, now: float) -> None:
         self._last_sweep_ts[pkg] = now
-        sweep_map = self._meta.setdefault("sweep", {})
-        if isinstance(sweep_map, dict):
-            sweep_map[pkg] = round(time.time(), 1)
-            self._persist_meta()
+        ts_v = round(time.time(), 1)
+        self.update_meta_section("sweep", {pkg: ts_v})
 
     def extend_auto_close(self, pkg: str, now: float, extra_sec: float = 3.0) -> None:
         entry = self._pending_auto_close.get(pkg)
@@ -234,10 +412,8 @@ class AutoPushCoordinator:
         self._pending_auto_close[pkg] = (armed_at, base + self.auto_close_window_sec)
         self._next_allowed_ts[pkg] = base + self.cooldown_sec
         self._last_sweep_ts[pkg] = base
-        sweep_map = self._meta.setdefault("sweep", {})
-        if isinstance(sweep_map, dict):
-            sweep_map[pkg] = round(time.time(), 1)
-            self._persist_meta()
+        ts_v = round(time.time(), 1)
+        self.update_meta_section("sweep", {pkg: ts_v})
 
     def record_launch_failed(self, pkg: str, now: float) -> None:
         self._pending_auto_close.pop(pkg, None)
@@ -245,11 +421,16 @@ class AutoPushCoordinator:
 
     def cancel_auto_close(self, pkg: str) -> None:
         self._pending_auto_close.pop(pkg, None)
-        mw = self._meta.get("mobileWake")
-        if isinstance(mw, dict) and pkg in mw and isinstance(mw[pkg], dict):
-            if float(mw[pkg].get("deadline") or 0.0) > 0:
-                mw[pkg]["deadline"] = 0.0
-                self._persist_meta()
+
+        def _clear(mw: dict[str, Any]) -> dict[str, Any]:
+            ent = mw.get(pkg)
+            if isinstance(ent, dict) and _safe_float(ent.get("deadline")) > 0.0:
+                ent = dict(ent)
+                ent["deadline"] = 0.0
+                mw[pkg] = ent
+            return mw
+
+        self.mutate_meta_section("mobileWake", _clear)
 
     def can_mobile_launch(
         self,
@@ -260,13 +441,11 @@ class AutoPushCoordinator:
     ) -> bool:
         """Wall-clock cooldown gate for phone-bridged `launch_rpk` silent watchface syncs."""
         cur = time.time() if now_wall is None else float(now_wall)
-        mw = self._meta.get("mobileWake")
-        if not isinstance(mw, dict):
-            return True
+        mw = self.get_meta_section("mobileWake")
         ent = mw.get(pkg)
         if not isinstance(ent, dict):
             return True
-        last_at = float(ent.get("lastLaunchAt") or 0.0)
+        last_at = _safe_float(ent.get("lastLaunchAt"))
         return (cur - last_at) >= float(cooldown_sec)
 
     def arm_mobile_auto_close(
@@ -278,32 +457,38 @@ class AutoPushCoordinator:
     ) -> None:
         """Persist a short one-shot autoClose window across stateless HTTP mobile proxy requests."""
         cur = time.time() if now_wall is None else float(now_wall)
-        mw = self._meta.setdefault("mobileWake", {})
-        if not isinstance(mw, dict):
-            mw = {}
-            self._meta["mobileWake"] = mw
-        mw[pkg] = {
-            "armedAt": round(cur, 1),
-            "deadline": round(cur + float(window_sec), 1),
-            "lastLaunchAt": round(cur, 1),
-        }
-        self._persist_meta()
+        self.update_meta_section(
+            "mobileWake",
+            {
+                pkg: {
+                    "armedAt": round(cur, 1),
+                    "deadline": round(cur + float(window_sec), 1),
+                    "lastLaunchAt": round(cur, 1),
+                }
+            },
+        )
 
     def consume_mobile_auto_close(self, pkg: str, now_wall: float | None = None) -> bool:
         """Consume a persisted mobile autoClose window if still active (one-shot)."""
         cur = time.time() if now_wall is None else float(now_wall)
-        mw = self._meta.get("mobileWake")
-        if not isinstance(mw, dict):
-            return False
-        ent = mw.get(pkg)
-        if not isinstance(ent, dict):
-            return False
-        dl = float(ent.get("deadline") or 0.0)
-        if dl <= 0.0:
-            return False
-        ent["deadline"] = 0.0
-        self._persist_meta()
-        return cur <= dl
+        consumed_ok = False
+
+        def _consume(mw: dict[str, Any]) -> dict[str, Any]:
+            nonlocal consumed_ok
+            ent = mw.get(pkg)
+            if not isinstance(ent, dict):
+                return mw
+            dl = _safe_float(ent.get("deadline"))
+            if dl <= 0.0:
+                return mw
+            ent = dict(ent)
+            ent["deadline"] = 0.0
+            mw[pkg] = ent
+            consumed_ok = cur <= dl
+            return mw
+
+        self.mutate_meta_section("mobileWake", _consume)
+        return consumed_ok
 
     def consume_auto_close(self, pkg: str, now: float, *, rx_ts: float | None = None) -> bool:
         """Consume one-shot autoClose only if message arrived after launch and before deadline.
@@ -324,7 +509,7 @@ class AutoPushCoordinator:
     def mark_synced(self, pkg: str, payload_hash: str) -> None:
         if self.last_hashes.get(pkg) != payload_hash:
             self.last_hashes[pkg] = payload_hash
-            self.state_store.save(self.last_hashes, meta=self._meta)
+            self.last_hashes = self.state_store.update_hashes({pkg: payload_hash})
 
 
 async def maybe_auto_push_once(
@@ -737,24 +922,35 @@ async def handle_rpk_command(
 
 
 class SmartSpo2Scheduler:
-    """Context-aware, ultra-low-power SpO2 rest-window scheduler for Mi Band 11.
+    """Context-aware, dual-tier adaptive SpO2 rest-window scheduler for Mi Band 11.
 
     Mi Band 11 firmware (4.100.161) ignores custom `interval` values and rejects
     `mode=SLEEP_ONLY`, exposing only binary `mode=0 (OFF)` vs `mode=2 (ALL_DAY)`.
     Empirically, switching `mode=0 -> mode=2` while the wrist is stationary triggers
     a background SpO2 reading within ~90-130 seconds.
 
-    To avoid continuous red-LED battery drain while keeping watchface `氧XX` fresh:
-    - Never opens during `ACTIVE`, `OFF_WRIST`, or `UNKNOWN`.
-    - During `AWAKE_SEDENTARY` (>=10m seated, <=5 recent steps), waits `awake_interval_sec`
-      (default 90m) and prefers moments when the PC is briefly idle (`idleSec >= 20s`)
-      or locked/offline (falling back after `pc_busy_grace_sec` = 20m so continuous typing
-      never starves measurements indefinitely).
-    - During `SLEEP`, uses a relaxed `sleep_interval_sec` (default 180m) so overnight
-      blood oxygen is sampled ~2-3 times with negligible drain.
+    Dual-tier adaptive strategy:
+    - **Normal tier (ultra-low-power default)**:
+      - Never opens during `ACTIVE`, `OFF_WRIST`, or `UNKNOWN`.
+      - `AWAKE_SEDENTARY` (>=10m seated, <=5 recent steps): every `awake_interval_sec`
+        (default 3h = 10800s), preferring brief PC idle (`idleSec >= 20s`) with
+        `pc_busy_grace_sec = 20m`.
+      - `SLEEP`: every `sleep_interval_sec` (default 2.5h = 9000s, ~3x/night).
+    - **Elevated / Sick tier (`elevated_auto` or `sick_manual`)**:
+      - Triggered automatically by zero-drain physiological early-warning signals
+        (nocturnal HR elevation, HRV suppression, nocturnal RR elevation, Brage
+        resting/sleep HR residuals, or confirmed resting SpO2 <= 94%) or manually via API.
+      - `AWAKE_SEDENTARY`: every `elevated_awake_interval_sec` (default 60m = 3600s).
+      - `SLEEP`: every `elevated_sleep_interval_sec` (default 45m = 2700s).
+    - **Low-SpO2 Confirmation Retest (`<= 94%`)**:
+      - A single fresh resting reading `<= low_spo2_threshold` triggers one follow-up
+        confirmation window after `retest_interval_sec` (default 15m = 900s), strictly
+        deduplicated by `retestedSpo2TsMs` and `retest_cooldown_sec` (90m) so it never
+        enters an infinite retest loop.
     - Opens `mode=2` for `window_sec` (default 240s = 4m), then immediately shuts off
-      `mode=0`. Persists `windowOpen` to `auto_push_state.json` so any disconnect or
-      daemon restart mid-window immediately closes `mode=0` on reconnect (zero LED leak).
+      `mode=0`. Persists `windowOpen` & `windowHistory` to `auto_push_state.json` so any
+      disconnect or daemon restart mid-window immediately closes `mode=0` on reconnect
+      and `stuck_all_day_guard` never false-trips on legitimate 15m retests.
     """
 
     META_KEY = "spo2"
@@ -763,8 +959,15 @@ class SmartSpo2Scheduler:
         self,
         coordinator: AutoPushCoordinator,
         *,
-        awake_interval_sec: float = 5400.0,
-        sleep_interval_sec: float = 10800.0,
+        awake_interval_sec: float = 10800.0,
+        sleep_interval_sec: float = 9000.0,
+        elevated_awake_interval_sec: float = 3600.0,
+        elevated_sleep_interval_sec: float = 2700.0,
+        retest_interval_sec: float = 900.0,
+        retest_cooldown_sec: float = 5400.0,
+        retest_max_age_sec: float = 5400.0,
+        retest_pc_busy_grace_sec: float = 300.0,
+        low_spo2_threshold: int = 94,
         window_sec: float = 240.0,
         min_sedentary_min: int = 10,
         max_recent_steps: int = 5,
@@ -774,25 +977,239 @@ class SmartSpo2Scheduler:
         self.coordinator = coordinator
         self.awake_interval_sec = float(awake_interval_sec)
         self.sleep_interval_sec = float(sleep_interval_sec)
+        self.elevated_awake_interval_sec = float(elevated_awake_interval_sec)
+        self.elevated_sleep_interval_sec = float(elevated_sleep_interval_sec)
+        self.retest_interval_sec = float(retest_interval_sec)
+        self.retest_cooldown_sec = float(retest_cooldown_sec)
+        self.retest_max_age_sec = float(retest_max_age_sec)
+        self.retest_pc_busy_grace_sec = float(retest_pc_busy_grace_sec)
+        self.low_spo2_threshold = int(low_spo2_threshold)
         self.window_sec = float(window_sec)
         self.min_sedentary_min = int(min_sedentary_min)
         self.max_recent_steps = int(max_recent_steps)
         self.pc_idle_prefer_sec = float(pc_idle_prefer_sec)
         self.pc_busy_grace_sec = float(pc_busy_grace_sec)
-        saved = coordinator.get_meta_section(self.META_KEY)
-        self.window_open: bool = bool(saved.get("windowOpen", False))
-        self.opened_at: float = float(saved.get("openedAt") or 0.0)
-        self.last_done_at: float = float(saved.get("lastDoneAt") or 0.0)
 
-    def _save(self) -> None:
-        self.coordinator.set_meta_section(
-            self.META_KEY,
-            {
-                "windowOpen": self.window_open,
-                "openedAt": round(self.opened_at, 1),
-                "lastDoneAt": round(self.last_done_at, 1),
-            },
+        self.reload()
+
+    def _apply_dict(self, saved: dict[str, Any]) -> None:
+        self.window_open: bool = bool(saved.get("windowOpen", False))
+        self.opened_at: float = _safe_float(saved.get("openedAt"), 0.0)
+        self.last_done_at: float = _safe_float(saved.get("lastDoneAt"), 0.0)
+
+        raw_hist = saved.get("windowHistory")
+        self.window_history: list[list[float]] = []
+        if isinstance(raw_hist, list):
+            for pair in raw_hist[-6:]:
+                if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                    a = _safe_float(pair[0], -1.0)
+                    b = _safe_float(pair[1], -1.0)
+                    if b >= a > 0.0:
+                        self.window_history.append([round(a, 1), round(b, 1)])
+
+        self.vigilance_mode: str = str(saved.get("vigilanceMode") or "normal")
+        raw_reasons = saved.get("vigilanceReasons")
+        self.vigilance_reasons: list[str] = (
+            [str(x) for x in raw_reasons if str(x)] if isinstance(raw_reasons, list) else []
         )
+        self.auto_elevated_until: float = _safe_float(saved.get("autoElevatedUntilEpoch"), 0.0)
+        self.auto_trigger_evidence_ts: float = _safe_float(saved.get("autoTriggerEvidenceTs"), 0.0)
+        self.auto_snooze_until: float = _safe_float(saved.get("autoSnoozeUntilEpoch"), 0.0)
+        self.auto_snooze_started_at: float = _safe_float(saved.get("autoSnoozeStartedAtEpoch"), 0.0)
+        self.manual_sick_until: float = _safe_float(saved.get("manualSickUntilEpoch"), 0.0)
+        self.manual_sick_note: str = str(saved.get("manualSickNote") or "")
+        self.retested_spo2_ts_ms: int = _safe_int(saved.get("retestedSpo2TsMs"), 0)
+        self.last_retest_opened_at: float = _safe_float(saved.get("lastRetestOpenedAt"), 0.0)
+        self.confirmed_low_spo2: bool = bool(saved.get("confirmedLowSpo2", False))
+        self.confirmed_low_reason: str = str(saved.get("confirmedLowReason") or "")
+        self.confirmed_low_summary: str = str(saved.get("confirmedLowSummary") or "")
+        self.last_eval_at: float = _safe_float(saved.get("lastEvalAt"), 0.0)
+        self.last_eval_sleep_wakeup_ms: int = _safe_int(saved.get("lastEvalSleepWakeupMs"), 0)
+        raw_sig = saved.get("lastSignals")
+        self.last_signals: dict[str, Any] = dict(raw_sig) if isinstance(raw_sig, dict) else {}
+
+    def reload(self) -> None:
+        """Reload the latest persisted `_meta.spo2` section from disk."""
+        saved = self.coordinator.get_meta_section(self.META_KEY)
+        self._apply_dict(saved)
+
+    def _mutate_fields(self, mutator: Callable[[dict[str, Any]], dict[str, Any]]) -> None:
+        """Atomically reload `_meta.spo2` under lock, apply field-scoped updates, and refresh `self`."""
+        sec = self.coordinator.mutate_meta_section(self.META_KEY, mutator)
+        self._apply_dict(sec)
+
+    def active_tier(self, *, now_wall: float | None = None) -> tuple[str, str]:
+        """Return `(tier, mode)` where tier is `'normal' | 'elevated'` and mode is `'normal' | 'elevated_auto' | 'sick_manual'`."""
+        cur = time.time() if now_wall is None else float(now_wall)
+        if self.manual_sick_until > cur:
+            return ("elevated", "sick_manual")
+        if self.auto_elevated_until > cur:
+            return ("elevated", "elevated_auto")
+        return ("normal", "normal")
+
+    def set_manual_sick_mode(
+        self,
+        enabled: bool,
+        *,
+        duration_hours: float = 48.0,
+        note: str = "",
+        clear_auto: bool = False,
+        snooze_auto_hours: float = 12.0,
+        now_wall: float | None = None,
+    ) -> dict[str, Any]:
+        """Enable or disable manual Sick/Elevated SpO2 monitoring mode (atomic field-scoped update)."""
+        cur = time.time() if now_wall is None else float(now_wall)
+
+        def _apply(sec: dict[str, Any]) -> dict[str, Any]:
+            if enabled:
+                dur_h = max(1.0, min(168.0, float(duration_hours)))
+                sec["manualSickUntilEpoch"] = round(cur + dur_h * 3600.0, 1)
+                sec["manualSickNote"] = str(note or "").strip()[:120]
+                sec["autoSnoozeUntilEpoch"] = 0.0
+                sec["autoSnoozeStartedAtEpoch"] = 0.0
+                sec["vigilanceMode"] = "sick_manual"
+            else:
+                sec["manualSickUntilEpoch"] = 0.0
+                sec["manualSickNote"] = ""
+                if clear_auto:
+                    sec["autoElevatedUntilEpoch"] = 0.0
+                    sec["autoTriggerEvidenceTs"] = 0.0
+                    sec["vigilanceReasons"] = []
+                    if snooze_auto_hours > 0.0:
+                        sec["autoSnoozeUntilEpoch"] = round(cur + min(48.0, float(snooze_auto_hours)) * 3600.0, 1)
+                        sec["autoSnoozeStartedAtEpoch"] = round(cur, 1)
+                    else:
+                        sec["autoSnoozeUntilEpoch"] = 0.0
+                        sec["autoSnoozeStartedAtEpoch"] = 0.0
+                auto_u = _safe_float(sec.get("autoElevatedUntilEpoch"), 0.0)
+                sec["vigilanceMode"] = "elevated_auto" if auto_u > cur else "normal"
+            return sec
+
+        self._mutate_fields(_apply)
+        return self.status_snapshot(now_wall=cur)
+
+    def clear_auto_snooze(self) -> None:
+        """Clear manual auto-escalation snooze without clobbering sibling fields."""
+        def _clear(sec: dict[str, Any]) -> dict[str, Any]:
+            sec["autoSnoozeUntilEpoch"] = 0.0
+            sec["autoSnoozeStartedAtEpoch"] = 0.0
+            return sec
+
+        self._mutate_fields(_clear)
+
+    def update_vigilance_state(
+        self,
+        *,
+        reasons: list[str],
+        elevated_until: float | None,
+        evidence_ts: float | None,
+        confirmed_low_spo2: bool,
+        confirmed_low_reason: str = "",
+        confirmed_low_summary: str,
+        last_signals: dict[str, Any],
+        eval_sleep_wakeup_ms: int = 0,
+        clear_auto_early: bool = False,
+        allow_override_snooze_if_after_ts: float = 0.0,
+        now_wall: float | None = None,
+    ) -> dict[str, Any]:
+        """Atomically persist vigilance outputs WITHOUT touching windowOpen/manualSick/retest fields."""
+        cur = time.time() if now_wall is None else float(now_wall)
+
+        def _apply(sec: dict[str, Any]) -> dict[str, Any]:
+            sec["lastEvalAt"] = round(cur, 1)
+            if eval_sleep_wakeup_ms > 0:
+                prev_wk = _safe_int(sec.get("lastEvalSleepWakeupMs"), 0)
+                sec["lastEvalSleepWakeupMs"] = max(prev_wk, int(eval_sleep_wakeup_ms))
+            sec["confirmedLowSpo2"] = bool(confirmed_low_spo2)
+            sec["confirmedLowReason"] = str(confirmed_low_reason or "")[:48]
+            sec["confirmedLowSummary"] = str(confirmed_low_summary or "")[:160]
+            sec["lastSignals"] = dict(last_signals or {})
+
+            # Re-check snooze strictly under lock to close the TOCTOU window against concurrent mode="normal"
+            live_snooze_until = _safe_float(sec.get("autoSnoozeUntilEpoch"), 0.0)
+            live_snooze_started = _safe_float(sec.get("autoSnoozeStartedAtEpoch"), 0.0)
+            eff_elevated_until = elevated_until
+            if eff_elevated_until is not None and live_snooze_until > cur:
+                if not (
+                    allow_override_snooze_if_after_ts > 0.0
+                    and allow_override_snooze_if_after_ts > live_snooze_started
+                ):
+                    eff_elevated_until = None
+
+            cur_auto_u = _safe_float(sec.get("autoElevatedUntilEpoch"), 0.0)
+            cur_ev_ts = _safe_float(sec.get("autoTriggerEvidenceTs"), 0.0)
+            if eff_elevated_until is not None and eff_elevated_until > cur:
+                sec["autoElevatedUntilEpoch"] = round(max(cur_auto_u, float(eff_elevated_until)), 1)
+                if evidence_ts is not None and evidence_ts > 0.0:
+                    sec["autoTriggerEvidenceTs"] = round(max(cur_ev_ts, float(evidence_ts)), 1)
+                sec["vigilanceReasons"] = list(reasons)
+            elif clear_auto_early or cur_auto_u <= cur:
+                sec["autoElevatedUntilEpoch"] = 0.0
+                sec["autoTriggerEvidenceTs"] = 0.0
+                sec["vigilanceReasons"] = []
+            elif reasons:
+                sec["vigilanceReasons"] = list(reasons)
+
+            man_u = _safe_float(sec.get("manualSickUntilEpoch"), 0.0)
+            new_auto_u = _safe_float(sec.get("autoElevatedUntilEpoch"), 0.0)
+            if man_u > cur:
+                sec["vigilanceMode"] = "sick_manual"
+            elif new_auto_u > cur:
+                sec["vigilanceMode"] = "elevated_auto"
+            else:
+                sec["vigilanceMode"] = "normal"
+            return sec
+
+        self._mutate_fields(_apply)
+        return self.status_snapshot(now_wall=cur)
+
+    def is_ts_within_scheduled_window(
+        self,
+        ts_sec: float,
+        *,
+        pre_grace_sec: float = 60.0,
+        post_grace_sec: float = 90.0,
+    ) -> bool:
+        """Return True if a SpO2 timestamp falls inside any authorized open/closed window."""
+        t = float(ts_sec)
+        if self.window_open and self.opened_at > 0.0:
+            if (self.opened_at - pre_grace_sec) <= t <= (self.opened_at + self.window_sec + post_grace_sec):
+                return True
+        for w_open, w_close in self.window_history:
+            if (w_open - pre_grace_sec) <= t <= (w_close + post_grace_sec):
+                return True
+        return False
+
+    def status_snapshot(self, *, now_wall: float | None = None) -> dict[str, Any]:
+        """Return a JSON-serializable snapshot of scheduler tier, cadence, and vigilance signals."""
+        cur = time.time() if now_wall is None else float(now_wall)
+        tier, mode = self.active_tier(now_wall=cur)
+        eff_awake = self.elevated_awake_interval_sec if tier == "elevated" else self.awake_interval_sec
+        eff_sleep = self.elevated_sleep_interval_sec if tier == "elevated" else self.sleep_interval_sec
+        until_ep = self.manual_sick_until if mode == "sick_manual" else (
+            self.auto_elevated_until if mode == "elevated_auto" else 0.0
+        )
+        rem_sec = max(0, int(round(until_ep - cur))) if until_ep > cur else 0
+        return {
+            "tier": tier,
+            "mode": mode,
+            "reasons": list(self.vigilance_reasons),
+            "remainingSec": rem_sec,
+            "untilEpoch": round(until_ep, 1) if until_ep > cur else None,
+            "manualNote": self.manual_sick_note if mode == "sick_manual" else "",
+            "effectiveAwakeIntervalSec": int(eff_awake),
+            "effectiveSleepIntervalSec": int(eff_sleep),
+            "retestIntervalSec": int(self.retest_interval_sec),
+            "lowSpo2Threshold": int(self.low_spo2_threshold),
+            "windowOpen": bool(self.window_open),
+            "openedAt": round(self.opened_at, 1) if self.opened_at > 0 else None,
+            "lastDoneAt": round(self.last_done_at, 1) if self.last_done_at > 0 else None,
+            "confirmedLowSpo2": bool(self.confirmed_low_spo2),
+            "confirmedLowReason": self.confirmed_low_reason,
+            "confirmedLowSummary": self.confirmed_low_summary,
+            "lastEvalAt": round(self.last_eval_at, 1) if self.last_eval_at > 0 else None,
+            "signals": dict(self.last_signals),
+        }
 
     def needs_recovery_close(self) -> bool:
         """Return True on connect/reconnect if a previous open window was left unclosed."""
@@ -804,12 +1221,49 @@ class SmartSpo2Scheduler:
         cur = time.time() if now_wall is None else float(now_wall)
         return (cur - self.opened_at) >= self.window_sec
 
+    def is_low_spo2_retest_eligible(
+        self,
+        *,
+        latest_spo2_ts_ms: int | None,
+        latest_spo2_value: int | None,
+        latest_spo2_resting: bool = True,
+        now_wall: float | None = None,
+    ) -> bool:
+        """Return True if a fresh resting SpO2 <= threshold warrants a 15-min confirmation retest.
+
+        Only skips retest when already confirmed by TWO spaced low readings (`consecutive_low_spo2`);
+        a single unverified severe `<= 91%` reading still gets one 15-min confirmation retest
+        (strictly deduplicated by `retested_spo2_ts_ms` and `retest_cooldown_sec`).
+        """
+        if not latest_spo2_resting:
+            return False
+        if latest_spo2_value is None or latest_spo2_ts_ms is None or int(latest_spo2_ts_ms) <= 0:
+            return False
+        val = int(latest_spo2_value)
+        if not (50 <= val <= self.low_spo2_threshold):
+            return False
+        if self.confirmed_low_spo2 and self.confirmed_low_reason == "consecutive_low_spo2":
+            # Already confirmed by 2 spaced readings -> elevated cadence (45m/60m) handles ongoing tracking
+            return False
+        ts_ms = int(latest_spo2_ts_ms)
+        if ts_ms == self.retested_spo2_ts_ms:
+            return False
+        cur = time.time() if now_wall is None else float(now_wall)
+        sample_age = cur - (float(ts_ms) / 1000.0)
+        if sample_age < -60.0 or sample_age > self.retest_max_age_sec:
+            return False
+        if self.last_retest_opened_at > 0.0 and (cur - self.last_retest_opened_at) < self.retest_cooldown_sec:
+            return False
+        return True
+
     def should_open_window(
         self,
         band_state_info: dict[str, Any],
         pc_presence: dict[str, Any] | None = None,
         *,
         latest_spo2_ts_ms: int | None = None,
+        latest_spo2_value: int | None = None,
+        latest_spo2_resting: bool = True,
         now_wall: float | None = None,
     ) -> tuple[bool, str]:
         if self.window_open:
@@ -820,7 +1274,21 @@ class SmartSpo2Scheduler:
         if state not in ("AWAKE_SEDENTARY", "SLEEP"):
             return False, f"state={state}"
 
-        eff_interval = self.sleep_interval_sec if state == "SLEEP" else self.awake_interval_sec
+        tier, v_mode = self.active_tier(now_wall=cur)
+        if tier == "elevated":
+            eff_interval = self.elevated_sleep_interval_sec if state == "SLEEP" else self.elevated_awake_interval_sec
+        else:
+            eff_interval = self.sleep_interval_sec if state == "SLEEP" else self.awake_interval_sec
+
+        is_retest = self.is_low_spo2_retest_eligible(
+            latest_spo2_ts_ms=latest_spo2_ts_ms,
+            latest_spo2_value=latest_spo2_value,
+            latest_spo2_resting=latest_spo2_resting,
+            now_wall=cur,
+        )
+        if is_retest:
+            eff_interval = min(eff_interval, self.retest_interval_sec)
+
         last_ref = self.last_done_at
         if latest_spo2_ts_ms and latest_spo2_ts_ms > 0:
             last_ref = max(last_ref, float(latest_spo2_ts_ms) / 1000.0)
@@ -834,6 +1302,10 @@ class SmartSpo2Scheduler:
             overdue = 0.0
 
         if state == "SLEEP":
+            if is_retest:
+                return True, f"low_spo2_retest({int(latest_spo2_value or 0)}%)"
+            if tier == "elevated":
+                return True, f"sleep_rest_{v_mode}"
             return True, "sleep_rest"
 
         # AWAKE_SEDENTARY stillness gating
@@ -844,29 +1316,74 @@ class SmartSpo2Scheduler:
         if steps is not None and int(steps) > self.max_recent_steps:
             return False, f"recent_steps({int(steps)})"
 
+        busy_grace = self.retest_pc_busy_grace_sec if is_retest else self.pc_busy_grace_sec
         if isinstance(pc_presence, dict) and not pc_presence.get("locked", False):
             idle_sec = float(pc_presence.get("idleSec") or 0.0)
             if idle_sec < self.pc_idle_prefer_sec:
-                if overdue < self.pc_busy_grace_sec:
+                if overdue < busy_grace:
                     return False, f"pc_typing(idle={int(idle_sec)}s,overdue={int(overdue)}s)"
-                return True, "sedentary_grace"
-            return True, f"sedentary_pc_still(idle={int(idle_sec)}s)"
+                if is_retest:
+                    return True, f"low_spo2_retest({int(latest_spo2_value or 0)}%)"
+                return True, ("sedentary_grace" if tier == "normal" else f"sedentary_grace_{v_mode}")
+            if is_retest:
+                return True, f"low_spo2_retest({int(latest_spo2_value or 0)}%)"
+            return True, (
+                f"sedentary_pc_still(idle={int(idle_sec)}s)"
+                if tier == "normal"
+                else f"sedentary_pc_still_{v_mode}(idle={int(idle_sec)}s)"
+            )
 
-        return True, "sedentary_rest"
+        if is_retest:
+            return True, f"low_spo2_retest({int(latest_spo2_value or 0)}%)"
+        return True, ("sedentary_rest" if tier == "normal" else f"sedentary_rest_{v_mode}")
 
-    def mark_opened(self, *, now_wall: float | None = None) -> None:
+    def mark_opened(
+        self,
+        *,
+        now_wall: float | None = None,
+        retest_for_ts_ms: int | None = None,
+    ) -> None:
         cur = time.time() if now_wall is None else float(now_wall)
-        self.window_open = True
-        self.opened_at = cur
-        self._save()
+
+        def _apply(sec: dict[str, Any]) -> dict[str, Any]:
+            sec["windowOpen"] = True
+            sec["openedAt"] = round(cur, 1)
+            if retest_for_ts_ms is not None and int(retest_for_ts_ms) > 0:
+                sec["retestedSpo2TsMs"] = int(retest_for_ts_ms)
+                sec["lastRetestOpenedAt"] = round(cur, 1)
+            return sec
+
+        self._mutate_fields(_apply)
 
     def mark_closed(self, *, now_wall: float | None = None, count_as_done: bool = True) -> None:
         cur = time.time() if now_wall is None else float(now_wall)
-        self.window_open = False
-        self.opened_at = 0.0
-        if count_as_done:
-            self.last_done_at = cur
-        self._save()
+
+        def _apply(sec: dict[str, Any]) -> dict[str, Any]:
+            prev_open = _safe_float(sec.get("openedAt"), 0.0)
+            raw_hist = sec.get("windowHistory")
+            hist: list[list[float]] = []
+            if isinstance(raw_hist, list):
+                for pair in raw_hist[-6:]:
+                    if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                        a = _safe_float(pair[0], -1.0)
+                        b = _safe_float(pair[1], -1.0)
+                        if b >= a > 0.0:
+                            hist.append([round(a, 1), round(b, 1)])
+            if prev_open > 0.0 and cur >= prev_open:
+                # Cap recorded close span to actual authorized window (+30s) so an offline/delayed
+                # close never creates a multi-hour blind spot in `stuck_all_day_guard`.
+                capped_close = min(cur, prev_open + self.window_sec + 30.0)
+                hist.append([round(prev_open, 1), round(capped_close, 1)])
+            elif count_as_done:
+                hist.append([round(cur - self.window_sec, 1), round(cur, 1)])
+            sec["windowHistory"] = hist[-6:]
+            sec["windowOpen"] = False
+            sec["openedAt"] = 0.0
+            if count_as_done:
+                sec["lastDoneAt"] = round(cur, 1)
+            return sec
+
+        self._mutate_fields(_apply)
 
 
 MOBILE_HOST_STATE_FILE = "mobile_host_state.json"

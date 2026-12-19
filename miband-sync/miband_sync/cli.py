@@ -155,14 +155,14 @@ def main(argv: list[str] | None = None) -> int:
     p_dm.add_argument(
         "--spo2-interval",
         type=int,
-        default=5400,
-        help="Minimum seconds between awake rest-window SpO2 checks (default 5400 = 90m)",
+        default=10800,
+        help="Minimum seconds between awake rest-window SpO2 checks in normal tier (default 10800 = 180m)",
     )
     p_dm.add_argument(
         "--spo2-sleep-interval",
         type=int,
-        default=10800,
-        help="Minimum seconds between sleep rest-window SpO2 checks (default 10800 = 180m)",
+        default=9000,
+        help="Minimum seconds between sleep rest-window SpO2 checks in normal tier (default 9000 = 150m)",
     )
     p_dm.add_argument(
         "--spo2-window",
@@ -539,6 +539,11 @@ def main(argv: list[str] | None = None) -> int:
                         await client.set_notification_screen_on(True)
                     except Exception:
                         pass
+                    # Reload persisted state fresh from disk on failover/reconnect so phone-bridge
+                    # updates (windowOpen, manualSick, hashes) are never lost or clobbered!
+                    coordinator.last_hashes = coordinator.state_store.load()
+                    coordinator._meta = coordinator.state_store.load_meta()
+                    spo2_sched.reload()
                     if smart_spo2_enabled and spo2_sched.needs_recovery_close():
                         try:
                             if await client.set_spo2_mode(SPO2_MODE_OFF):
@@ -748,24 +753,69 @@ def main(argv: list[str] | None = None) -> int:
                                 except Exception as exc:
                                     log.warning("DeskCoach check error: %s", exc)
 
-                            # 2c2. Smart SpO2 rest-window scheduler (opens mode=2 for ~4m only when stationary)
+                            # 2c2. Adaptive dual-tier SmartSpO2 rest-window scheduler (opens mode=2 for ~4m only when stationary)
+                            if smart_spo2_enabled:
+                                spo2_sched.reload()
                             if smart_spo2_enabled and not spo2_sched.window_open:
                                 try:
+                                    from .smart_spo2 import (
+                                        detect_low_spo2_status,
+                                        evaluate_physiological_vigilance,
+                                        query_recent_spo2_samples,
+                                    )
+
                                     sp_binfo = await asyncio.to_thread(
                                         store.classify_band_activity_state, config.device_id
                                     )
                                     sp_pc = await asyncio.to_thread(load_pc_presence, config.data_dir)
-                                    sp_last_ms = await asyncio.to_thread(
-                                        store.get_latest_spo2_ts_ms, config.device_id
+                                    sp_recent = await asyncio.to_thread(
+                                        query_recent_spo2_samples, store, config.device_id
                                     )
+                                    sp_now = time.time()
+                                    sp_low = detect_low_spo2_status(
+                                        sp_recent,
+                                        now_ts=sp_now,
+                                        low_threshold=spo2_sched.low_spo2_threshold,
+                                    )
+                                    await asyncio.to_thread(
+                                        evaluate_physiological_vigilance,
+                                        store,
+                                        config,
+                                        spo2_sched,
+                                        recent_spo2_samples=sp_recent,
+                                        low_spo2_override=sp_low,
+                                        now_ts=sp_now,
+                                    )
+                                    sp_latest = sp_recent[0] if sp_recent else None
+                                    needs_ret = bool(sp_low["pendingConfirmation"]) or (
+                                        bool(sp_low["confirmedLow"])
+                                        and str(sp_low.get("confirmReason") or "") == "severe_low_spo2"
+                                    )
+                                    sp_rest = sp_low.get("latestResting")
+                                    if needs_ret and isinstance(sp_rest, dict):
+                                        sp_last_ms = int(sp_rest["tsMs"])
+                                        sp_last_val = int(sp_rest["spo2"])
+                                        sp_last_resting = True
+                                    else:
+                                        sp_last_ms = (
+                                            int(sp_latest["tsMs"])
+                                            if sp_latest
+                                            else await asyncio.to_thread(store.get_latest_spo2_ts_ms, config.device_id)
+                                        )
+                                        sp_last_val = int(sp_latest["spo2"]) if sp_latest else None
+                                        sp_last_resting = bool(sp_latest["resting"]) if sp_latest else True
                                     ok_open, reason = spo2_sched.should_open_window(
                                         sp_binfo,
                                         sp_pc,
                                         latest_spo2_ts_ms=sp_last_ms,
+                                        latest_spo2_value=sp_last_val,
+                                        latest_spo2_resting=sp_last_resting,
+                                        now_wall=sp_now,
                                     )
                                     if ok_open:
                                         if await client.set_spo2_mode(SPO2_MODE_ALL_DAY):
-                                            spo2_sched.mark_opened()
+                                            ret_ts = sp_last_ms if reason.startswith("low_spo2_retest(") else None
+                                            spo2_sched.mark_opened(now_wall=sp_now, retest_for_ts_ms=ret_ts)
                                             log.info(
                                                 "SmartSpO2: opened %ds rest window (%s) -> mode=ALL_DAY",
                                                 int(spo2_sched.window_sec),
