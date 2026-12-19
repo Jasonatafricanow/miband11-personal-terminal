@@ -20,7 +20,7 @@ import os
 import shutil
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -246,10 +246,20 @@ def resolve_personal_hrr_baseline(
                     """
                     SELECT hr_resting FROM daily_summaries
                     WHERE device_id = ? AND hr_resting BETWEEN 35 AND 105
+                      AND source NOT LIKE 'archive_%'
                     ORDER BY day_date DESC LIMIT 14
                     """,
                     (device_id,),
                 ).fetchall()
+                if not rows:
+                    rows = conn.execute(
+                        """
+                        SELECT hr_resting FROM daily_summaries
+                        WHERE device_id = ? AND hr_resting BETWEEN 35 AND 105
+                        ORDER BY day_date DESC LIMIT 14
+                        """,
+                        (device_id,),
+                    ).fetchall()
                 rhr_vals = [float(r[0]) for r in rows if r and r[0]]
                 row_max = conn.execute(
                     """
@@ -577,13 +587,17 @@ def _load_workouts_for_export(
     recent_workout_ends_ms: list[int] = []
     recovery_lookback_ms = max(0, int(since_ms) - 15 * 60_000)
 
-    # 0. Native Mi Band 11 `TYPE_SPORTS` workouts (1 Hz HR + optional phone Connected-GPS)
+    # 0. Live `sport_workouts` (Mi Band 11 + live Garmin 935 FIT + merged multi-device workouts)
     if store is not None and device_id:
         try:
-            for sw in store.list_sport_workouts(device_id, since_ms=recovery_lookback_ms, limit=100):
+            for sw in store.list_sport_workouts(
+                device_id, since_ms=recovery_lookback_ms, limit=100, exclude_archive=True
+            ):
                 st_ms = int(sw["start_ts_ms"])
                 en_ms = int(sw["end_ts_ms"])
                 if en_ms <= st_ms or en_ms < recovery_lookback_ms:
+                    continue
+                if str(sw.get("source") or "").startswith("archive_"):
                     continue
                 recent_workout_ends_ms.append(en_ms)
                 if en_ms <= since_ms:
@@ -877,6 +891,8 @@ def export_health_connect_delta(
         sleeps_out: list[dict[str, Any]] = []
         next_sleep_since_ms = sl_since
         for ep in merged_eps:
+            if str(ep.get("source") or "").startswith("archive_"):
+                continue
             st = int(ep["start_ts_ms"])
             wk = int(ep["wakeup_ts_ms"])
             if wk <= sl_since:
@@ -951,7 +967,7 @@ def export_health_connect_delta(
             SELECT day_date, ts_ms, steps, hr_resting, hr_avg, hr_min, hr_max,
                    spo2_avg, stress_avg, calories, active_calories, standing
             FROM daily_summaries
-            WHERE device_id = ?
+            WHERE device_id = ? AND source NOT LIKE 'archive_%'
             ORDER BY day_date DESC
             LIMIT 7
             """,
@@ -2937,4 +2953,245 @@ def build_day_activity_timeline(
         "summary": summary,
         "live": live,
         "segments": segments,
+    }
+
+
+def ingest_garmin_fit_upload(
+    store: HealthRawStore,
+    config: Config,
+    raw_bytes: bytes,
+    *,
+    filename: str = "activity.fit",
+    title: str = "",
+    force_football: bool = False,
+) -> dict[str, Any]:
+    """Ingest a live Garmin `.FIT` upload, merge with concurrent Mi Band 11 HR/workouts, and expose to Health Connect.
+
+    1. Archives raw `.FIT` immutably under `<data_dir>/raw_sports/`.
+    2. Parses 1 Hz GPS/HR/speed/cadence + optional 25 Hz CIQ SensorLogger IMU via `garmin_fit.py`.
+    3. Deduplicates/merges with any overlapping Mi Band 11 workout (±10 min) in `health_raw.db`
+       (`source = 'merged_garmin935_miband11'` vs `'garmin_935_fit'`), filling missing HR from
+       `health_raw.db` so Google Health Connect & 28d ACWR receive ONE unified workout with zero doubling.
+    4. If soccer (or geometrically detected as a football pitch, or `force_football=True`), also
+       analyzes and upserts the match into `football.db`.
+    """
+    from .football_bridge import get_football_store
+    from .football_store import analyze_fit_bytes
+    from .garmin_fit import parse_fit_bytes
+    from .geo_calibration import classify_pitch_football_track
+    from .imu_denoiser import clean_arm_swing_imu
+    from .raw_store import SportWorkoutRow, SportWorkoutSampleRow
+    from .xiaomi_sports import write_workout_gpx
+
+    parsed = parse_fit_bytes(raw_bytes)
+    if not parsed.records and not parsed.accel_samples:
+        raise ValueError("FIT 文件中没有有效运动记录或传感器数据")
+
+    sha = hashlib.sha256(raw_bytes).hexdigest()
+    st_sec = parsed.start_ts_utc or (parsed.records[0].ts_utc if parsed.records else parsed.accel_samples[0].ts_utc)
+    en_sec = (
+        parsed.records[-1].ts_utc
+        if parsed.records
+        else (parsed.accel_samples[-1].ts_utc if parsed.accel_samples else st_sec + (parsed.total_elapsed_s or 60.0))
+    )
+    st_ms = int(round(st_sec * 1000))
+    en_ms = max(st_ms + 1000, int(round(en_sec * 1000)))
+    dur_sec = max(1, int(round(parsed.total_elapsed_s or (en_sec - st_sec))))
+
+    # 1. Immutable raw FIT archive
+    raw_dir = config.data_dir / "raw_sports"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.fromtimestamp(st_sec, tz=timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    arch_path = raw_dir / f"{stamp}_{sha[:12]}.fit"
+    if not arch_path.is_file():
+        arch_path.write_bytes(raw_bytes)
+
+    # 2. Check for overlapping Mi Band 11 workout (±10 min) so we merge instead of double-counting
+    overlap = store.find_overlapping_workout(config.device_id, st_ms, en_ms, tolerance_ms=600_000)
+    merged_with_band = False
+    target_start_ms = st_ms
+    if overlap is not None and not str(overlap.get("source") or "").startswith("archive_"):
+        target_start_ms = int(overlap["start_ts_ms"])
+        merged_with_band = True
+
+    # Pull Mi Band 11 HR fallback when FIT has no HR (e.g., watch worn over sleeve without BLE HR broadcast)
+    hr_from_fit = [r.hr for r in parsed.records if r.hr is not None]
+    band_hr_map: dict[int, int] = {}
+    if len(hr_from_fit) < max(5, len(parsed.records) // 5):
+        try:
+            with store._connect() as conn:
+                for row in conn.execute(
+                    """
+                    SELECT ts_sec, heart_rate FROM sport_workout_samples
+                    WHERE device_id = ? AND ts_sec >= ? AND ts_sec <= ?
+                      AND heart_rate BETWEEN 40 AND 220
+                    ORDER BY ts_sec ASC
+                    """,
+                    (config.device_id, int(st_sec) - 60, int(en_sec) + 60),
+                ).fetchall():
+                    band_hr_map[int(row["ts_sec"])] = int(row["heart_rate"])
+                if not band_hr_map:
+                    for row in conn.execute(
+                        """
+                        SELECT ts_ms, heart_rate FROM activity_minutes
+                        WHERE device_id = ? AND ts_ms >= ? AND ts_ms <= ?
+                          AND heart_rate BETWEEN 40 AND 220
+                        ORDER BY ts_ms ASC
+                        """,
+                        (config.device_id, st_ms - 60_000, en_ms + 60_000),
+                    ).fetchall():
+                        band_hr_map[int(row["ts_ms"]) // 1000] = int(row["heart_rate"])
+        except Exception:
+            band_hr_map = {}
+
+    def _lookup_band_hr(ts_s: int) -> int | None:
+        if not band_hr_map:
+            return None
+        if ts_s in band_hr_map:
+            return band_hr_map[ts_s]
+        # Nearest within 60s
+        best_k = min(band_hr_map.keys(), key=lambda k: abs(k - ts_s))
+        return band_hr_map[best_k] if abs(best_k - ts_s) <= 60 else None
+
+    # 3. Build 1 Hz samples & optional GPX mirror
+    gps_pts: list[tuple[int, float, float, float | None, float | None, int | None]] = []
+    sample_rows: list[SportWorkoutSampleRow] = []
+    merged_hrs: list[int] = []
+    max_spd_mps = 0.0
+    for rec in parsed.records:
+        ts_i = int(round(rec.ts_utc))
+        hr_i = int(round(rec.hr)) if rec.hr is not None else _lookup_band_hr(ts_i)
+        if hr_i is not None and 35 <= hr_i <= 225:
+            merged_hrs.append(hr_i)
+        spd = rec.speed_mps if (rec.speed_mps is not None and 0.0 <= rec.speed_mps <= 12.0) else None
+        if spd is not None and spd > max_spd_mps:
+            max_spd_mps = spd
+        if rec.lat is not None and rec.lon is not None:
+            gps_pts.append((ts_i, rec.lat, rec.lon, rec.altitude_m, spd, hr_i))
+        sample_rows.append(
+            SportWorkoutSampleRow(
+                device_id=config.device_id,
+                workout_start_ms=target_start_ms,
+                ts_sec=ts_i,
+                heart_rate=hr_i,
+                cadence_spm=int(round(rec.cadence_spm)) if rec.cadence_spm is not None else None,
+                lat=rec.lat,
+                lon=rec.lon,
+                alt_m=rec.altitude_m,
+                speed_mps=spd,
+                source="garmin_935_fit",
+            )
+        )
+
+    # Check geometric football pitch detection when GPS exists
+    is_football = force_football or (parsed.sport in ("soccer", "football"))
+    pitch_detect: dict[str, Any] | None = None
+    if not is_football and len(gps_pts) >= 40:
+        try:
+            est_dist_km = (parsed.total_distance_m / 1000.0) if parsed.total_distance_m else 0.5
+            det = classify_pitch_football_track([(p[1], p[2]) for p in gps_pts], est_dist_km, sport=parsed.sport)
+            pitch_detect = det if isinstance(det, dict) else None
+            if isinstance(det, dict) and det.get("isFootball"):
+                is_football = True
+        except Exception:
+            pitch_detect = None
+
+    ex_type = "soccer" if is_football else (
+        {"running": "running", "cycling": "biking", "walking": "walking", "hiking": "hiking", "swimming": "swimming_pool"}.get(
+            parsed.sport, "exercise_other"
+        )
+    )
+    clean_title = title.strip() or (
+        "足球 (佳明935)" if is_football else f"{parsed.sport} (佳明935 · {Path(filename).stem[:12]})"
+    )
+
+    saved_gpx_path: str | None = None
+    if len(gps_pts) >= 5:
+        gpx_dir = config.data_dir / "workouts_gpx"
+        gpx_dir.mkdir(parents=True, exist_ok=True)
+        gpx_file = write_workout_gpx(
+            [{"tsSec": p[0], "lat": p[1], "lon": p[2], "alt": p[3]} for p in gps_pts],
+            gpx_dir / f"{stamp}_garmin935_{ex_type}.gpx",
+            name=clean_title,
+        )
+        saved_gpx_path = str(gpx_file)
+
+    imu_summary: dict[str, Any] | None = None
+    if len(parsed.accel_samples) >= 50:
+        ax = [s.ax_mps2 for s in parsed.accel_samples]
+        ay = [s.ay_mps2 for s in parsed.accel_samples]
+        az = [s.az_mps2 for s in parsed.accel_samples]
+        idur = parsed.accel_samples[-1].ts_utc - parsed.accel_samples[0].ts_utc
+        ifs = round((len(parsed.accel_samples) - 1) / idur, 2) if idur > 0.2 else 25.0
+        imu_summary = clean_arm_swing_imu(ax, ay, az, ifs).summary()
+
+    hr_avg = int(round(sum(merged_hrs) / len(merged_hrs))) if merged_hrs else (int(round(parsed.avg_hr)) if parsed.avg_hr else (overlap.get("hr_avg") if overlap else None))
+    hr_min = min(merged_hrs) if merged_hrs else (overlap.get("hr_min") if overlap else None)
+    hr_max = max(merged_hrs) if merged_hrs else (int(round(parsed.max_hr)) if parsed.max_hr else (overlap.get("hr_max") if overlap else None))
+    dist_m = int(round(parsed.total_distance_m)) if parsed.total_distance_m else (overlap.get("distance_m") if overlap else None)
+
+    meta_blob: dict[str, Any] = {
+        "fitFile": arch_path.name,
+        "fitSha256": sha[:16],
+        "fitCrcValid": parsed.crc_valid,
+        "mergedWithMiBand11": merged_with_band or bool(band_hr_map),
+        "imu25Hz": imu_summary,
+        "pitchDetect": pitch_detect,
+    }
+    src_tag = "merged_garmin935_miband11" if (merged_with_band or bool(band_hr_map)) else "garmin_935_fit"
+    workout_row = SportWorkoutRow(
+        device_id=config.device_id,
+        start_ts_ms=target_start_ms,
+        end_ts_ms=max(en_ms, int(overlap["end_ts_ms"])) if overlap else en_ms,
+        duration_sec=max(dur_sec, int(overlap["duration_sec"])) if overlap else dur_sec,
+        exercise_type=ex_type,
+        title=clean_title,
+        calories=overlap.get("calories") if overlap else None,
+        distance_m=dist_m,
+        steps=overlap.get("steps") if overlap else None,
+        hr_avg=hr_avg,
+        hr_min=hr_min,
+        hr_max=hr_max,
+        speed_max_kmh=round(max_spd_mps * 3.6, 1) if max_spd_mps > 0 else None,
+        hr_zones_json=json.dumps(meta_blob, ensure_ascii=False),
+        has_gps=1 if len(gps_pts) >= 5 else (int(overlap.get("has_gps") or 0) if overlap else 0),
+        gpx_path=saved_gpx_path or (overlap.get("gpx_path") if overlap else None),
+        source=src_tag,
+    )
+    store.upsert_sport_workouts([workout_row])
+    if sample_rows:
+        store.upsert_sport_workout_samples(sample_rows)
+
+    # 4. Upsert into football.db when football match
+    fb_match: dict[str, Any] | None = None
+    if is_football and len(gps_pts) >= 10:
+        fb = get_football_store(config)
+        rhr_b, hrmax_b = resolve_personal_hrr_baseline(store, config.device_id)
+        rec_fb = analyze_fit_bytes(
+            raw_bytes,
+            filename=filename,
+            title=clean_title,
+            tz=config.tzinfo,
+            hr_rest=rhr_b,
+            hr_max=hrmax_b,
+            raw_store=store,
+            device_id=config.device_id,
+        )
+        fb_match = fb.upsert_match(rec_fb)
+
+    return {
+        "ok": True,
+        "archivedFile": arch_path.name,
+        "workoutStartMs": target_start_ms,
+        "source": src_tag,
+        "mergedWithMiBand11": merged_with_band or bool(band_hr_map),
+        "exerciseType": ex_type,
+        "title": clean_title,
+        "gpsPoints": len(gps_pts),
+        "hrAvg": hr_avg,
+        "hrMax": hr_max,
+        "distanceM": dist_m,
+        "imu25Hz": imu_summary,
+        "footballMatch": fb_match,
+        "healthConnectRecordId": f"miband11:sport:{target_start_ms}",
     }

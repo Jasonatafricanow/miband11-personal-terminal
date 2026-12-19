@@ -233,6 +233,28 @@ CREATE TABLE IF NOT EXISTS webhook_pushes (
 );
 CREATE INDEX IF NOT EXISTS idx_webhook_pushes_day
     ON webhook_pushes (target, day_date, pushed_at);
+
+CREATE TABLE IF NOT EXISTS body_metrics (
+    device_id           TEXT NOT NULL,
+    day_date            TEXT NOT NULL,
+    metric              TEXT NOT NULL,
+    value               REAL NOT NULL,
+    unit                TEXT NOT NULL DEFAULT '',
+    source              TEXT NOT NULL,
+    recorded_at         TEXT,
+    updated_at          TEXT NOT NULL,
+    PRIMARY KEY (device_id, day_date, metric)
+);
+CREATE INDEX IF NOT EXISTS idx_body_metrics_metric_date
+    ON body_metrics (device_id, metric, day_date DESC);
+
+CREATE TABLE IF NOT EXISTS vault_merge_audit (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    merged_at           TEXT NOT NULL,
+    run_tag             TEXT NOT NULL,
+    sources_json        TEXT NOT NULL,
+    summary_json        TEXT NOT NULL
+);
 """
 
 
@@ -389,6 +411,17 @@ class SportWorkoutRow:
     has_gps: int = 0
     gpx_path: str | None = None
     source: str = "band_sport"
+
+
+@dataclass(frozen=True)
+class BodyMetricRow:
+    device_id: str
+    day_date: str
+    metric: str
+    value: float
+    unit: str
+    source: str
+    recorded_at: str | None = None
 
 
 class HealthRawStore:
@@ -1333,13 +1366,15 @@ class HealthRawStore:
         *,
         since_ms: int = 0,
         limit: int = 100,
+        exclude_archive: bool = False,
     ) -> list[dict[str, Any]]:
+        arch_clause = " AND source NOT LIKE 'archive_%'" if exclude_archive else ""
         with self._connect() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT *
                 FROM sport_workouts
-                WHERE device_id = ? AND end_ts_ms > ?
+                WHERE device_id = ? AND end_ts_ms > ?{arch_clause}
                 ORDER BY start_ts_ms ASC
                 LIMIT ?
                 """,
@@ -1627,31 +1662,35 @@ class HealthRawStore:
                 ),
             )
 
-    def list_all_dates(self, device_id: str | None = None, since: str | None = None) -> list[str]:
-        clauses: list[str] = []
-        params: list[Any] = []
-        if device_id:
-            clauses.append("device_id = ?")
-            params.append(device_id)
-        if since:
-            clauses.append("d >= ?")
-            params.append(since)
-
-        def sub(table: str, col: str) -> str:
+    def list_all_dates(
+        self,
+        device_id: str | None = None,
+        since: str | None = None,
+        *,
+        exclude_archive: bool = False,
+    ) -> list[str]:
+        def sub(table: str, col: str) -> tuple[str, list[Any]]:
+            wheres: list[str] = []
+            ps: list[Any] = []
             if device_id:
-                return f"SELECT DISTINCT {col} AS d FROM {table} WHERE device_id = ?"
-            return f"SELECT DISTINCT {col} AS d FROM {table}"
+                wheres.append("device_id = ?")
+                ps.append(device_id)
+            if exclude_archive:
+                wheres.append("source NOT LIKE 'archive_%'")
+            w_sql = (" WHERE " + " AND ".join(wheres)) if wheres else ""
+            return f"SELECT DISTINCT {col} AS d FROM {table}{w_sql}", ps
 
-        union_params: list[Any] = []
-        if device_id:
-            union_params.extend([device_id, device_id, device_id])
+        s1, p1 = sub("sleep_sessions", "wake_date")
+        s2, p2 = sub("daily_summaries", "day_date")
+        s3, p3 = sub("activity_minutes", "local_date")
+        union_params: list[Any] = [*p1, *p2, *p3]
         sql = f"""
         SELECT DISTINCT d FROM (
-            {sub('sleep_sessions', 'wake_date')}
+            {s1}
             UNION
-            {sub('daily_summaries', 'day_date')}
+            {s2}
             UNION
-            {sub('activity_minutes', 'local_date')}
+            {s3}
         )
         """
         if since:
@@ -1660,6 +1699,116 @@ class HealthRawStore:
         sql += " ORDER BY d ASC"
         with self._connect() as conn:
             return [row["d"] for row in conn.execute(sql, union_params).fetchall()]
+
+    def upsert_body_metrics(self, rows: Iterable[BodyMetricRow]) -> int:
+        now = utc_now_iso()
+        batch = [
+            (r.device_id, r.day_date, r.metric, float(r.value), r.unit, r.source, r.recorded_at, now)
+            for r in rows
+        ]
+        if not batch:
+            return 0
+        sql = """
+        INSERT INTO body_metrics (
+            device_id, day_date, metric, value, unit, source, recorded_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(device_id, day_date, metric) DO UPDATE SET
+            value       = CASE
+                              WHEN body_metrics.source NOT LIKE 'archive_%' AND excluded.source LIKE 'archive_%'
+                              THEN body_metrics.value ELSE excluded.value
+                          END,
+            unit        = CASE
+                              WHEN body_metrics.source NOT LIKE 'archive_%' AND excluded.source LIKE 'archive_%'
+                              THEN body_metrics.unit ELSE COALESCE(NULLIF(excluded.unit, ''), body_metrics.unit)
+                          END,
+            source      = CASE
+                              WHEN body_metrics.source NOT LIKE 'archive_%' AND excluded.source LIKE 'archive_%'
+                              THEN body_metrics.source ELSE excluded.source
+                          END,
+            recorded_at = COALESCE(excluded.recorded_at, body_metrics.recorded_at),
+            updated_at  = excluded.updated_at
+        """
+        with self._connect() as conn:
+            conn.executemany(sql, batch)
+        return len(batch)
+
+    def list_body_metrics(
+        self,
+        device_id: str,
+        *,
+        metric: str | None = None,
+        since: str | None = None,
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        wheres = ["device_id = ?"]
+        params: list[Any] = [device_id]
+        if metric:
+            wheres.append("metric = ?")
+            params.append(metric)
+        if since:
+            wheres.append("day_date >= ?")
+            params.append(since)
+        params.append(max(1, int(limit)))
+        sql = f"""
+        SELECT * FROM body_metrics
+        WHERE {' AND '.join(wheres)}
+        ORDER BY day_date DESC, metric ASC
+        LIMIT ?
+        """
+        with self._connect() as conn:
+            return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    def find_overlapping_workout(
+        self,
+        device_id: str,
+        start_ts_ms: int,
+        end_ts_ms: int,
+        *,
+        tolerance_ms: int = 600_000,
+    ) -> dict[str, Any] | None:
+        """Return an existing workout in `sport_workouts` overlapping `[start_ts_ms, end_ts_ms]` within tolerance."""
+        sql = """
+        SELECT * FROM sport_workouts
+        WHERE device_id = ?
+          AND start_ts_ms <= ?
+          AND end_ts_ms >= ?
+        ORDER BY ABS(start_ts_ms - ?) ASC
+        LIMIT 1
+        """
+        with self._connect() as conn:
+            row = conn.execute(
+                sql,
+                (device_id, int(end_ts_ms) + int(tolerance_ms), int(start_ts_ms) - int(tolerance_ms), int(start_ts_ms)),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def record_vault_merge_audit(
+        self,
+        run_tag: str,
+        sources: dict[str, Any],
+        summary: dict[str, Any],
+    ) -> int:
+        now = utc_now_iso()
+        with self._connect() as conn:
+            cur = conn.execute(
+                "INSERT INTO vault_merge_audit (merged_at, run_tag, sources_json, summary_json) VALUES (?, ?, ?, ?)",
+                (now, str(run_tag), json.dumps(sources, ensure_ascii=False), json.dumps(summary, ensure_ascii=False)),
+            )
+            return int(cur.lastrowid or 0)
+
+    def list_vault_merge_audits(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM vault_merge_audit ORDER BY id DESC LIMIT ?",
+                (max(1, int(limit)),),
+            ).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["sources"] = json.loads(d.pop("sources_json") or "{}")
+                d["summary"] = json.loads(d.pop("summary_json") or "{}")
+                out.append(d)
+            return out
 
     def query_sleep_sessions(
         self, since: str | None = None, limit: int = 60, device_id: str | None = None

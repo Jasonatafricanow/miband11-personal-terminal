@@ -194,7 +194,7 @@ def build_football_dashboard_data(
 ) -> dict[str, Any]:
     """Assemble full structured dataset for the Porcelain Light NAS Web Console."""
     fb = get_football_store(config)
-    scan_football_inbox(config.data_dir / "football_inbox", fb, tz=config.tzinfo)
+    scan_football_inbox(config.data_dir / "football_inbox", fb, tz=config.tzinfo, raw_store=store, device_id=config.device_id)
 
     now_local = datetime.now(timezone.utc).astimezone(config.tzinfo)
     dates = store.list_all_dates(device_id=config.device_id)
