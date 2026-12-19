@@ -156,6 +156,17 @@ Comparing SLPDB's empirical clinical-apnea transition matrix against Walch's hea
 
 **Independent replication across healthy (Walch) AND severe clinical sleep-apnea (SLPDB) cohorts:** Full-strength `tw = 1.00` once again degrades minority stages (`DEEP F1` halved `0.204 → 0.108`, `REM F1` slashed `0.116 → 0.044`) and brief awakenings (`39.1% → 28.7%`), whereas **`tw = 0.25–0.50` achieves peak 4-stage κ and High-Apnea stability** (`κ4 = 0.3804 / κ2 = 0.4049` without any wrist accelerometer!).
 
+### 6.4 Sleep Staging v2.1 Optical Quantization (40 ms) & Wrist-Slippage Blind Audit (`b113a57`)
+
+Byte-level inspection of real Mi Band 11 `0x01` IBI payloads revealed that while stored in 10 ms units, the hardware optical front-end quantizes beats at **40 ms resolution** and exhibits intermittent **wrist-slippage missed-beat / double-beat bursts** plus ~`595.4/600` consecutive-block clock skew. Earlier naive MAD + absolute `respRegularity` thresholds could over-inflate `DEEP` sleep (`~40%`) on noisy nights.
+
+Sleep Staging **v2.1** (`v6_highfreq.py` + `sleep_calibrator.py`, commit `b113a57`) introduced five targeted upgrades verified across **4 fresh-context adversarial review cycles (`PASS`, 0 Critical / 0 Major)** and blind-replayed across all **305.4 h** of Walch + SLPDB under `4 ms`, `40 ms`, and `40 ms + synthetic wrist slippage`:
+1. **Signal A (3-stage leave-one-out optical slippage filter + per-minute `sqi`)**: anchors against hardware-filtered minute HR (`60000 / act_HR`) rather than self-corrupted local medians, preventing missed-beat clusters from inverting the reference baseline while allowing legitimate calm 40 ms quantized flat runs.
+2. **Signal B (cross-file `±2s` longer-payload-wins block dedup + consecutive clock alignment)**: deduplicates partial incremental sync fragments before beat decoding and aligns inter-block clocks (with median-ratio fallback for the final block).
+3. **Model C & E (top-quartile `respRegularity` strictly bound to stillness + vagal hard gates)**: pairs within-night relative `respRegularity` with `mot` & `LF/HF` hard gates, SQI-scaled Poincaré `SD1/SD2`, softened 10–45m REM onset taper locked to true onset, late `>3.5h` Process-S decay, cardiac telemetry calibration gate, and forward wakeup guards (`is_worn=0`, `phone_screen_on`, 1 Hz motion).
+4. **Model D (clamped Theil-Sen / bidirectional rate-limited HR detrending)**: limits linear slope to `±2.5 bpm/h` for short sleeps and uses wide `±120m` windows for `>5h` full nights with verified v6 N2 anchors.
+5. **Production impact**: lossless recalibration of 12 recent Mi Band 11 sleeps (`calId=10..21`, full pre-migration DB backup) converged inflated `DEEP` (`127m / 40.8%`) back to physiologically realistic architecture (`61m / 19.2% DEEP`, `219m LIGHT`, `37m / 11.7% REM`, `7m AWAKE`) while keeping `respRateBpm` MAE at `~0.8 breaths/min` (now powering zero-drain nocturnal illness vigilance in `smart_spo2.py`).
+
 ---
 
 ## 7. Next Research Step

@@ -1,9 +1,11 @@
-# miband-sync
+# miband-sync (`v2.5.0`)
 
-小米手环 11（`miwear.watch.q66cn` / 尾号 `EE:FF`）的**双通道本地健康数据采集与同步底座**：
+小米手环 11（`miwear.watch.q66cn`，固件 `4.100.161`）的**去云端边缘健康遥测、睡眠分期 v2.1、双档自适应血氧与专业运动科学后端底座**（`184 passed` pytest 单元测试）：
 
-- **主力通道（书房 `<1m`，Phase 2）**：飞牛 NAS（`my-nas`）内置 Intel 7265 蓝牙（`hci0`）直连只读拉取；
-- **兜底 / 外出通道（Phase 1，立即可用）**：手机 Gadgetbridge 定时自动导出 `Gadgetbridge.db`（或 `.zip`），通过 SMB / 飞牛同步落到 NAS 收件箱目录，或经 HTTP Webhook 上传。
+- **主力通道（手机 SPPv2 无头直连，`HomeHub-Android v1.5.16`）**：手机经 BT Classic SPP RFCOMM Ch5 直连手环，向 NAS `miband-sync web-console (:8788)` 上报 `raw-bin`、RPK 代理、心跳与 `.FIT`/`.GPX`，所有算法与持久化 100% 留在 NAS，手机侧同步双写 Google Health Connect (`schemaVersion: 2`)；
+- **自动热备通道（NAS `miband-ble-daemon`）**：默认启用 20 分钟 Phone ⇄ NAS 主站租约仲裁，手机在线期间静默 `STANDBY` 零抢链，断连超时自动接管；
+- **核心引擎**：`v6_highfreq.py` + `sleep_calibrator.py`（睡眠分期 v2.1：40ms 光学滑移 SQI / 时钟对齐 / 迷走与静止硬门控 / 一键回滚）、`smart_spo2.py` + `daemon.py`（双档自适应血氧与零耗电 4 信号生病预警 / 15m 确认复测 / 手动 `GET/POST /api/mobile/spo2/{status,mode}` / 重入 POSIX `flock` 原子锁）、`pro_sports.py` + `xiaomi_sports.py` + `vault_merger.py`、`miband-mcp v2.2.0` 3 工具 MCP Server 与 6 重护栏主动干预引擎；
+- **历史兼容兜底**：仍保留早期 Gadgetbridge DB 导入与 SMB/Webhook 入口（详见下文及根目录 [README.zh-CN.md](../README.zh-CN.md)）。
 
 两条通道共用同一份高粒度原始库（`health_raw.db`）和同一套幂等聚合/推送链路，自动写入你现有的 `nutrition-tracker-mcp`（`POST http://127.0.0.1:3456/api/health-webhook`，`memberId=owner`）。
 

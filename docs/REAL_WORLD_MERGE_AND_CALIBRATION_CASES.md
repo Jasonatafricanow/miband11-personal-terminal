@@ -51,6 +51,7 @@
 | **Night A（假性清醒滞回）** | 总睡跨度内标记 5 段 `18–33 min` 清醒，表观清醒高达 **`113 min (33.4%)`** | 解码 `SleepDetails v6` `type=0x00` 1 Hz 2-bit 腕动，证实多段假清醒实际仅有 **`3–4 s` 翻身微动（`0.2%–1.2%` 活跃）**、零步数且心率维持静息带；触发 1 Hz 去滞回 | 清醒校准回 **`6 min (1.8%)`**，净睡 **`332 min`**，完整保留全夜 HRV **`55 ms [21–81]`** |
 | **Night B（`<3h` 截断无分期 + IBI 漏拍伪差）** | 仅录出 **`166 min` 无分期片段**；原始未清洗 `0x01` 逐拍 IBI 因漏拍伪差将 RMSSD 抬高至 **`93–197 ms`** | ① `[350, 1600] ms` + 21 拍滑窗 **MAD 伪差剔除**将 RMSSD 还原至 **`43.6–63.5 ms`**（与手环 `inline1` 吻合）；② `type=0x00` 1 Hz `maxBoutSec` 检出入睡前 `27 s` 真实连续腕动并精准收束边界；③ 融合 87m IBI + 180m 1Hz 腕动执行 PSG 标定 HMM Viterbi 解码 | 重建 **`240 min` 完整 4 阶段睡眠**（深 `63m` / 浅 `110m` / REM `67m` / 清醒 `0m`，13 点 HRV `46 ms [21–78]`）；模拟重同步旧截断包返回 **`0` 行**防回滚，手机自动原位重绘 Google Health |
 | **Night C（早期轻睡波动截断 + 睡前刷手机边界）** | 原厂截断为 **`150 min` 无分期**（早期轻睡微波动 73–74 bpm 曾挡住简单心率前扫） | 前扫心率上限优化为 `min(sleep_hr_med+7, rhr+12)`，并引入手机零射频 `PhoneScreenMonitor` 息屏底线防止侵占睡前刷手机时长 | 全自动恢复 **`195 min` 完整分期**（深 `55m` / 浅 `96m` / REM `44m` / 清醒 `6m`，HRV `46 ms`）并自然触发新生物日周期 |
+| **Night D（v2.1 40ms 光学滑移与深睡虚高收敛，`b113a57`）** | 旧版校准在光学滑移噪声与绝对呼吸规律度阈值叠加下把深睡虚高至 **`127 min (40.8%)`** | 启用 v2.1 3 阶段留一法光学滑移清洗 + 逐分钟 `sqi` + 跨文件 `±2s` 块去重与时钟对齐 + 限斜率 Theil-Sen 去趋势心率 + 当晚前 25% 呼吸规律度绑定静止/迷走硬门控 | 无损重算近 12 场真实睡眠（`calId=10..21`），Night D 深睡收敛至 **`61 min (19.2%)`**、浅睡 `219m`、REM `37m (11.7%)`、清醒 `7m`，同步提取稳定夜间呼吸率基线 `11.7 次/分` 供零耗电生病预警使用 |
 
 ---
 
@@ -79,7 +80,7 @@
 
 ## 附录：跨仓库关键 Commit 可溯源对照表（便于外部逐条核对 Diff）
 
-> 本系统由**两个独立 Git 仓库**协作构成：后端/协议/算法主仓库 **`miband11-personal-terminal`（主版本 `v2.4.0`）** 与独立 Android 宿主应用仓库 **`HomeHub-Android`（「中枢」App，独立版本 `v1.5.15`）**。`miband11-personal-terminal/android-bridge/` 仅存放零依赖纯 Kotlin SPPv2 协议库，Android 宿主 UI、Connected-GPS 生命周期与 Health Connect 同步实现位于 `HomeHub-Android`。
+> 本系统由**两个独立 Git 仓库**协作构成：后端/协议/算法主仓库 **`miband11-personal-terminal`（主版本 `v2.5.0`）** 与独立 Android 宿主应用仓库 **`HomeHub-Android`（「中枢」App，独立版本 `v1.5.16`）**。`miband11-personal-terminal/android-bridge/` 仅存放零依赖纯 Kotlin SPPv2 协议库，Android 宿主 UI、Connected-GPS 生命周期、本地单调时钟血氧自关与 Health Connect 同步实现位于 `HomeHub-Android`。
 
 | 核对主题 | 所属仓库 | 精确 Commit | 实际改动范围（可逐条查 Diff） |
 | :--- | :--- | :---: | :--- |
@@ -91,3 +92,6 @@
 | **三端 8 年合并 + Garmin `.FIT`/25Hz IMU + 双推闭环 (`v1.5.15`)** | 双仓同步 | `16a5cf2` (`miband11`)<br>`ce24579` (`HomeHub`) | `vault_merger.py`、`garmin_fit.py`、`imu_denoiser.py`、`SportsTrackSyncManager.kt`、`SportsTrackCard.kt` |
 | **8 大全场景专业运动算法补齐 + `v2.3–v2.4` 全量文档** | `miband11-personal-terminal` | `3f5c4a2` / `ae17d8d` | `pro_sports.py`、`test_pro_sports.py`、`docs/PRO_SPORTS_ALGORITHMS.md`、本案例集、`DEV_LOG.md`、双语 README 与 `android-bridge/` 同步 |
 | **12 项运动解析审计清零 + 4 项方法学升级（10 Hz Kalman-RTS / 1 Hz 心率融 GPX / 84d ACWR / 3 档 Brage）** | `miband11-personal-terminal` | `84a49e7` | `xiaomi_sports.py`、`football_store.py`、`football_bridge.py`、`intervention_agent.py`、`mobile_bridge.py`、`raw_store.py`、`web_console.py` + 2 套回归测试 |
+| **睡眠分期算法 v2.1（40ms 光学滑移 SQI / 时钟对齐 / 去趋势心率 / 迷走与静止硬门控 / 12 场无损重算）** | `miband11-personal-terminal` | `b113a57` | `v6_highfreq.py`、`sleep_calibrator.py`、`test_sleep_calibrator.py`（4 轮对抗复审 `PASS` + 305.4h 双 PSG 盲测） |
+| **运动 v3 双表合拢加固（`gps_valid_sec` / 跨 52m 重校 / FR935 待补心率回填 / 外部 Brage 排除窗）** | `miband11-personal-terminal` | `e253e8e` | `football_store.py`、`football_bridge.py`、`mobile_bridge.py`、`raw_store.py`、`intervention_agent.py`、`web_console.py`、`xiaomi_sports.py` |
+| **双档自适应血氧调度、零耗电 4 信号生病预警、15m 低血氧复测与并发安全锁 (`v2.5.0` / `v1.5.16`)** | 双仓同步 | `de73998` / `2a6ebca` (`miband11`)<br>`fc6d495` (`HomeHub`) | `smart_spo2.py`、`daemon.py`（重入 POSIX `flock` + 字段级原子合并）、`mobile_bridge.py`、`web_console.py`、`cli.py`、`test_smart_spo2.py`；`BandBridgeService.kt`（单调时钟本地自关 + 有序拆链 + WakeLock）与 `MiWearProto.kt`（proto3 默认 0 解码） |
