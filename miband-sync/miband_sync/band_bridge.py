@@ -517,6 +517,15 @@ def resolve_sleep_cycle(
     }
 
 
+def _nutrition_service_token(config: Config | None = None) -> str:
+    tok = os.getenv("NUTRITION_API_TOKEN", "").strip()
+    if tok:
+        return tok
+    if config is not None and config.nutrition_webhook_token:
+        return config.nutrition_webhook_token.strip()
+    return os.getenv("HEALTH_WEBHOOK_TOKEN", "").strip()
+
+
 def _get_json(url: str, timeout: float = 4.0) -> Any | None:
     return get_json(url, timeout=timeout)
 
@@ -524,6 +533,15 @@ def _get_json(url: str, timeout: float = 4.0) -> Any | None:
 def _post_json(url: str, payload: dict[str, Any], headers: dict[str, str] | None = None, timeout: float = 4.0) -> Any | None:
     status, body = post_json(url, payload, headers=headers, timeout=timeout)
     return body if 200 <= status < 300 else None
+
+
+_DEFAULT_GET_JSON = _get_json
+
+
+def _get_nutrition_json(url: str, *, token: str = "", timeout: float = 4.0) -> Any | None:
+    if token and _get_json is _DEFAULT_GET_JSON:
+        return get_json(url, token=token, timeout=timeout)
+    return _get_json(url, timeout=timeout)
 
 
 def _parse_iso_ts(raw: Any) -> datetime | None:
@@ -569,15 +587,19 @@ def _fetch_meal_history_for_date(
     dt_str: str,
     *,
     headers: dict[str, str] | None = None,
+    token: str = "",
 ) -> dict[str, Any] | None:
     """Fetch full day meal history from nutrition-tracker-mcp via /api/mcp-dispatch."""
-    hdrs = headers
+    hdrs = dict(headers) if headers is not None else None
     if hdrs is None:
-        sess = _get_json(f"{base}/api/session", timeout=3.0) or {}
-        csrf = str(sess.get("csrfToken") or "")
-        if not csrf:
-            return None
-        hdrs = {"X-Nutrition-CSRF": csrf, "Origin": base}
+        if token:
+            hdrs = {"Authorization": f"Bearer {token}", "Origin": base}
+        else:
+            sess = _get_json(f"{base}/api/session", timeout=3.0) or {}
+            csrf = str(sess.get("csrfToken") or "")
+            if not csrf:
+                return None
+            hdrs = {"X-Nutrition-CSRF": csrf, "Origin": base}
     resp = _post_json(
         f"{base}/api/mcp-dispatch",
         {"memberId": member_id, "tool": "get_meal_history", "args": {"date": dt_str}},
@@ -630,6 +652,8 @@ def _fetch_last_meal_session(
     today_str: str,
     now_utc: datetime,
     tzinfo: Any,
+    *,
+    token: str = "",
 ) -> dict[str, Any] | None:
     """When today has no logged meals, fetch the most recent prior meal session via /api/mcp-dispatch."""
     hist = snap.get("history") or []
@@ -645,12 +669,14 @@ def _fetch_last_meal_session(
     if not candidate_dates:
         return None
 
-    sess = _get_json(f"{base}/api/session", timeout=3.0) or {}
-    csrf = str(sess.get("csrfToken") or "")
-    if not csrf:
-        return None
-
-    headers = {"X-Nutrition-CSRF": csrf, "Origin": base}
+    if token:
+        headers = {"Authorization": f"Bearer {token}", "Origin": base}
+    else:
+        sess = _get_json(f"{base}/api/session", timeout=3.0) or {}
+        csrf = str(sess.get("csrfToken") or "")
+        if not csrf:
+            return None
+        headers = {"X-Nutrition-CSRF": csrf, "Origin": base}
     for dt_str in candidate_dates:
         resp = _post_json(
             f"{base}/api/mcp-dispatch",
@@ -780,10 +806,11 @@ def build_band_summary(
 ) -> dict[str, Any]:
     """Assemble compact 4-tab payload: diet, recipes, supplements, sleep."""
     base = (nutrition_base_url or _nutrition_base_url(config)).rstrip("/")
-    snap_raw = _get_json(f"{base}/api/snapshot")
-    hh_raw = _get_json(f"{base}/api/household")
-    kitchen_raw = _get_json(f"{base}/api/household?view=kitchen")
-    meds_raw = _get_json(f"{base}/api/household?view=meds")
+    svc_tok = _nutrition_service_token(config)
+    snap_raw = _get_nutrition_json(f"{base}/api/snapshot", token=svc_tok)
+    hh_raw = _get_nutrition_json(f"{base}/api/household", token=svc_tok)
+    kitchen_raw = _get_nutrition_json(f"{base}/api/household?view=kitchen", token=svc_tok)
+    meds_raw = _get_nutrition_json(f"{base}/api/household?view=meds", token=svc_tok)
     nutrition_online = snap_raw is not None or hh_raw is not None
     snap = snap_raw or {}
     hh = hh_raw or {}
@@ -834,7 +861,7 @@ def build_band_summary(
             and (prev_hist.get("intake_kcal") or 0) > 0
         )
         if still_in_prev_bio_day:
-            prev_resp = _fetch_meal_history_for_date(base, config.nutrition_member_id, prev_date)
+            prev_resp = _fetch_meal_history_for_date(base, config.nutrition_member_id, prev_date, token=svc_tok)
             prev_meals = (prev_resp or {}).get("meals") or []
             if prev_meals:
                 diet_date = prev_date
@@ -861,7 +888,7 @@ def build_band_summary(
 
     if not meals_raw and nutrition_online:
         last_meal_info = _fetch_last_meal_session(
-            base, config.nutrition_member_id, snap, today_str, now_utc, config.tzinfo
+            base, config.nutrition_member_id, snap, today_str, now_utc, config.tzinfo, token=svc_tok
         )
         if last_meal_info and last_meal_info.get("meals"):
             meals_scope = "last"
@@ -1444,8 +1471,9 @@ def fetch_health_connect_nutrition_bundle(
     if not base:
         return {"meals": [], "bodyProfile": None}
 
-    snap = _get_json(f"{base}/api/snapshot", timeout=4.0) or {}
-    hh = _get_json(f"{base}/api/household", timeout=4.0) or {}
+    svc_tok = _nutrition_service_token(config)
+    snap = _get_nutrition_json(f"{base}/api/snapshot", timeout=4.0, token=svc_tok) or {}
+    hh = _get_nutrition_json(f"{base}/api/household", timeout=4.0, token=svc_tok) or {}
     if not snap and not hh:
         return {"meals": [], "bodyProfile": None}
 
@@ -1538,12 +1566,19 @@ def fetch_health_connect_nutrition_bundle(
             if len(prior_dates) >= max(0, days - 1):
                 break
     if prior_dates:
-        sess = _get_json(f"{base}/api/session", timeout=3.0) or {}
-        csrf = str(sess.get("csrfToken") or "")
-        if csrf:
-            hdrs = {"X-Nutrition-CSRF": csrf, "Origin": base}
+        hdrs: dict[str, str] | None = None
+        if svc_tok:
+            hdrs = {"Authorization": f"Bearer {svc_tok}", "Origin": base}
+        else:
+            sess = _get_json(f"{base}/api/session", timeout=3.0) or {}
+            csrf = str(sess.get("csrfToken") or "")
+            if csrf:
+                hdrs = {"X-Nutrition-CSRF": csrf, "Origin": base}
+        if hdrs:
             for d_str in prior_dates:
-                resp = _fetch_meal_history_for_date(base, config.nutrition_member_id, d_str, headers=hdrs)
+                resp = _fetch_meal_history_for_date(
+                    base, config.nutrition_member_id, d_str, headers=hdrs, token=svc_tok
+                )
                 if resp and resp.get("meals"):
                     _add_raw_meals(list(resp["meals"]), d_str)
 

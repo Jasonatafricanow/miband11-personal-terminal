@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import hmac
+import html as html_lib
 import json
 import logging
 import math
@@ -45,6 +46,15 @@ from .geo_calibration import (
     snap_vault_track_osrm,
     update_cluster_label,
     upsert_mine_site,
+)
+from .health_auth import (
+    HealthActor,
+    HouseholdRegistry,
+    build_member_capabilities,
+    has_gateway_auth_headers,
+    load_gateway_secret,
+    load_household_registry,
+    verify_gateway_headers,
 )
 from .http_utils import JsonHttpHandlerMixin, serve_http_forever
 from .intervention_agent import (
@@ -83,6 +93,7 @@ from .mobile_bridge import (
 from .pro_sports import compute_athlete_performance_profile
 from .raw_store import HealthRawStore
 from .sleep_calibrator import apply_sleep_calibration, find_sleep_start_for_date
+from .xiaomi_sports import build_workout_track_payload
 
 logger = logging.getLogger("miband_sync.web_console")
 
@@ -112,11 +123,153 @@ def load_family_dashboard_html() -> str:
 
 
 def make_console_handler(config: Config, store: HealthRawStore):
+    gateway_secret = load_gateway_secret(
+        inline_secret=config.health_gateway_secret,
+        secret_file=config.health_gateway_secret_file,
+    )
+    reg_cache: dict[str, Any] = {"mtime_ns": None, "reg": None}
+
+    def _get_registry() -> HouseholdRegistry:
+        hh_path = config.household_config_path
+        if hh_path is None:
+            env_p = (os.getenv("MIBAND_HOUSEHOLD_CONFIG") or os.getenv("HOUSEHOLD_CONFIG") or "").strip()
+            hh_path = Path(env_p) if env_p else None
+        mtime_ns: int | None = None
+        if hh_path is not None and hh_path.is_file():
+            try:
+                mtime_ns = hh_path.stat().st_mtime_ns
+            except OSError:
+                mtime_ns = None
+        if reg_cache["reg"] is None or reg_cache["mtime_ns"] != mtime_ns:
+            reg_cache["reg"] = load_household_registry(hh_path, primary_fallback=config.nutrition_member_id)
+            reg_cache["mtime_ns"] = mtime_ns
+        return reg_cache["reg"]
+
+    def _render_auth_error_html(status: int, message: str) -> bytes:
+        safe_msg = html_lib.escape(message)
+        return (
+            "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+            "<title>健康检视台 · 访问受限</title>"
+            "<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;"
+            "background:#F8F7F3;color:#1D1D1C;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',sans-serif;padding:20px}"
+            ".card{max-width:420px;background:#FFF;border:1px solid #E2DED3;border-radius:12px;padding:24px}"
+            "h1{margin:0 0 8px;font-size:18px}p{margin:0;font-size:14px;color:#4A4A47;line-height:1.6}</style>"
+            f"</head><body><main class='card'><h1>访问受限 ({status})</h1><p>{safe_msg}</p></main></body></html>"
+        ).encode("utf-8")
+
     class Handler(JsonHttpHandlerMixin):
-        server_version = "miband-web-console/2.1"
+        server_version = "miband-web-console/2.2"
 
         def log_message(self, fmt: str, *args: Any) -> None:
             logger.info("web-console %s " + fmt, self.address_string(), *args)
+
+        def _has_service_token(self) -> bool:
+            expected_candidates = [
+                tok.strip()
+                for tok in (
+                    os.environ.get("MIBAND_MOBILE_TOKEN", ""),
+                    os.environ.get("MIBAND_PRESENCE_TOKEN", ""),
+                    config.ingest_token,
+                    os.environ.get("MIBAND_INGEST_TOKEN", ""),
+                )
+                if tok and tok.strip()
+            ]
+            if not expected_candidates:
+                return False
+            got = (
+                self.headers.get("X-Presence-Token")
+                or self.headers.get("X-API-Token")
+                or self._bearer_token()
+            ).strip()
+            if not got:
+                return False
+            return any(hmac.compare_digest(got, exp) for exp in expected_candidates)
+
+        def _resolve_actor(self, *, html_error: bool = False) -> tuple[HealthActor | None, HouseholdRegistry | None]:
+            reg = _get_registry()
+            if has_gateway_auth_headers(self.headers):
+                actor, err = verify_gateway_headers(self.headers, secret=gateway_secret, registry=reg)
+                if err is not None:
+                    status, code, msg = err
+                    if html_error:
+                        self._send_bytes(status, _render_auth_error_html(status, msg), "text/html; charset=utf-8")
+                    else:
+                        self._send_json(status, {"ok": False, "code": code, "error": msg})
+                    return None, None
+                return actor, reg
+
+            if self._has_service_token():
+                pm = reg.get(reg.primary)
+                return (
+                    HealthActor(
+                        member_id=reg.primary,
+                        name=pm.name if pm else "本人",
+                        role=pm.role if pm else "guardian",
+                        mode=pm.mode if pm else "performance",
+                        managed_members=pm.managed_members if pm else (),
+                        allowed_members=tuple(m.member_id for m in reg.members),
+                        is_admin=True,
+                        source="service",
+                        family_vault_id=pm.family_vault_id if pm else None,
+                        is_service=True,
+                    ),
+                    reg,
+                )
+
+            if gateway_secret is not None:
+                msg = "请通过飞牛或中枢网关认证后访问"
+                if html_error:
+                    self._send_bytes(401, _render_auth_error_html(401, msg), "text/html; charset=utf-8")
+                else:
+                    self._send_json(401, {"ok": False, "code": "UNAUTHORIZED", "error": msg})
+                return None, None
+
+            if self._is_loopback_client():
+                pm = reg.get(reg.primary)
+                return (
+                    HealthActor(
+                        member_id=reg.primary,
+                        name=pm.name if pm else "本人",
+                        role=pm.role if pm else "guardian",
+                        mode=pm.mode if pm else "performance",
+                        managed_members=pm.managed_members if pm else (),
+                        allowed_members=tuple(m.member_id for m in reg.members),
+                        is_admin=True,
+                        source="legacy",
+                        family_vault_id=pm.family_vault_id if pm else None,
+                        is_service=True,
+                    ),
+                    reg,
+                )
+
+            if html_error:
+                self._send_bytes(401, _render_auth_error_html(401, "未授权访问"), "text/html; charset=utf-8")
+            else:
+                self._send_json(401, {"ok": False, "code": "UNAUTHORIZED", "error": "unauthorized"})
+            return None, None
+
+        def _require_owner_actor(self, *, html_error: bool = False) -> HealthActor | None:
+            actor, reg = self._resolve_actor(html_error=html_error)
+            if actor is None or reg is None:
+                return None
+            if not actor.is_service and actor.member_id != reg.primary:
+                msg = "仅本人可访问该个人数据模块"
+                if html_error:
+                    self._send_bytes(403, _render_auth_error_html(403, msg), "text/html; charset=utf-8")
+                else:
+                    self._send_json(403, {"ok": False, "code": "FORBIDDEN_MEMBER", "error": msg})
+                return None
+            return actor
+
+        def _require_service_actor(self) -> tuple[HealthActor | None, HouseholdRegistry | None]:
+            actor, reg = self._resolve_actor()
+            if actor is None or reg is None:
+                return None, None
+            if not actor.is_service:
+                self._send_json(403, {"ok": False, "code": "AGENT_ONLY", "error": "该异常提取接口仅限后台 Agent 调用"})
+                return None, None
+            return actor, reg
 
         def _check_mobile_auth(self) -> bool:
             """Allow trusted loopback (local reverse gateway :8780) or valid API/Presence/Bearer token.
@@ -126,21 +279,7 @@ def make_console_handler(config: Config, store: HealthRawStore):
             """
             if self._is_loopback_client():
                 return True
-            expected = (
-                os.environ.get("MIBAND_MOBILE_TOKEN")
-                or os.environ.get("MIBAND_PRESENCE_TOKEN")
-                or config.ingest_token
-                or os.environ.get("MIBAND_INGEST_TOKEN")
-                or ""
-            ).strip()
-            if not expected:
-                return False
-            got = (
-                self.headers.get("X-Presence-Token")
-                or self.headers.get("X-API-Token")
-                or self._bearer_token()
-            ).strip()
-            return bool(got) and hmac.compare_digest(got, expected)
+            return self._has_service_token()
 
         def _check_memory_approver_auth(self) -> tuple[bool, str]:
             """Strict owner-certification auth for editing, approving, rolling back, or amending MR-Mem records.
@@ -159,54 +298,350 @@ def make_console_handler(config: Config, store: HealthRawStore):
                 return False, "loopback_or_approver_token_required"
             return True, "loopback_owner"
 
+        def _send_redirect(self, location: str, status: int = 302) -> None:
+            self.send_response(status)
+            self.send_header("Location", location)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def _extract_ewma_readiness(self, det: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "date": det.get("date"),
+                "readinessScore": det.get("readinessScore"),
+                "readinessTier": det.get("readinessTier"),
+                "ewmaBaseline": det.get("ewmaBaseline"),
+                "hrvAutonomic": det.get("hrvAutonomic"),
+                "sleepRegularity": det.get("sleepRegularity"),
+                "current": det.get("current"),
+                "seatedMinutes": det.get("seatedMinutes"),
+                "anomalyCount": det.get("anomalyCount"),
+                "highestSeverity": det.get("highestSeverity"),
+                "anomalies": det.get("anomalies") or [],
+            }
+
+        def _build_owner_physio_bundle(self, *, date_str: str = "") -> dict[str, Any]:
+            dash = build_football_dashboard_data(store, config)
+            try:
+                det = detect_physiological_anomalies(store, config, football_dash_override=dash)
+                dash["ewmaReadiness"] = self._extract_ewma_readiness(det)
+                dash["illnessRecovery"] = det.get("illnessRecovery")
+                dash["circadianRisk"] = det.get("circadianRisk")
+                dash["hrMotionResiduals"] = det.get("hrMotionResiduals")
+            except Exception as exc:
+                logger.debug("Skipping illness/circadian enrichment on owner physio: %s", exc)
+            bstate = store.classify_band_activity_state(config.device_id)
+            spo2_snap: dict[str, Any] | None = None
+            try:
+                from .smart_spo2 import get_spo2_scheduler_readonly_summary
+
+                spo2_snap = get_spo2_scheduler_readonly_summary(config)
+            except Exception as exc:
+                logger.debug("Skipping spo2Scheduler on owner physio: %s", exc)
+            timeline_day: dict[str, Any] | None = None
+            try:
+                timeline_day = build_day_activity_timeline(store, config, date_str=date_str)
+            except Exception as exc:
+                logger.debug("Skipping timelineDay on owner physio: %s", exc)
+            return {
+                "ok": True,
+                "kind": "live_wearable",
+                "data": dash,
+                "deskStatus": {
+                    "bandState": bstate,
+                    "spo2Scheduler": spo2_snap,
+                },
+                "timelineDay": timeline_day,
+            }
+
         def do_GET(self) -> None:
             parsed_url = urllib.parse.urlsplit(self.path)
             path = parsed_url.path
             qs = urllib.parse.parse_qs(parsed_url.query)
 
+            if path == "/health":
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "service": "miband-web-console",
+                        "gatewayAuth": gateway_secret is not None,
+                    },
+                )
+                return
+
             if path in ("/", "/football", "/console", "/index.html"):
+                if gateway_secret is not None or has_gateway_auth_headers(self.headers):
+                    actor, _reg = self._resolve_actor(html_error=True)
+                    if actor is None:
+                        return
                 self._send_bytes(200, load_console_html().encode("utf-8"), "text/html; charset=utf-8")
                 return
+
+            if path in ("/family", "/family-health"):
+                # Standalone family showcase retired; redirect into authenticated per-user Clinical Ledger.
+                self._send_redirect("/")
+                return
+
             if path in ("/tracks", "/map", "/tracks-map"):
+                if self._require_owner_actor(html_error=True) is None:
+                    return
                 self._send_bytes(200, load_tracks_map_html().encode("utf-8"), "text/html; charset=utf-8")
                 return
-            if path in ("/family", "/family-health"):
-                self._send_bytes(200, load_family_dashboard_html().encode("utf-8"), "text/html; charset=utf-8")
+
+            if path == "/api/me":
+                actor, reg = self._resolve_actor()
+                if actor is None or reg is None:
+                    return
+                req_as = (qs.get("as") or [actor.member_id])[0].strip() or actor.member_id
+                if not actor.can_access(req_as):
+                    self._send_json(403, {"ok": False, "code": "FORBIDDEN_MEMBER", "error": "无权切换至该成员视角"})
+                    return
+                target_member = reg.get(req_as)
+                if target_member is None:
+                    self._send_json(404, {"ok": False, "code": "MEMBER_NOT_FOUND", "error": "未找到该家庭成员"})
+                    return
+                allowed_views: list[dict[str, Any]] = []
+                # Always show strictly self + managed children (never expose another adult in the switcher)
+                for mid in (actor.member_id, *actor.managed_members):
+                    mm = reg.get(mid)
+                    if mm is None:
+                        continue
+                    if mm.member_id != actor.member_id and mm.role != "child":
+                        continue
+                    allowed_views.append(
+                        {
+                            "memberId": mm.member_id,
+                            "name": mm.name,
+                            "role": mm.role,
+                            "mode": mm.mode,
+                            "relation": "self" if mm.member_id == actor.member_id else "child",
+                        }
+                    )
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "assistantName": reg.assistant_name,
+                        "actor": {
+                            "memberId": actor.member_id,
+                            "name": actor.name,
+                            "role": actor.role,
+                            "mode": actor.mode,
+                            "source": actor.source,
+                            "isAdmin": actor.is_admin,
+                        },
+                        "viewAs": target_member.member_id,
+                        "viewMember": {
+                            "memberId": target_member.member_id,
+                            "name": target_member.name,
+                            "role": target_member.role,
+                            "mode": target_member.mode,
+                        },
+                        "allowedViews": allowed_views,
+                        "capabilities": build_member_capabilities(
+                            target_member,
+                            data_dir=config.data_dir,
+                            primary_id=reg.primary,
+                        ),
+                        "routes": {
+                            "nutritionBase": "/nutrition",
+                            "physioBase": "",
+                        },
+                    },
+                )
                 return
-            if path == "/api/family/members":
+
+            if path == "/api/member/physio":
+                actor, reg = self._resolve_actor()
+                if actor is None or reg is None:
+                    return
+                req_as = (qs.get("as") or [actor.member_id])[0].strip() or actor.member_id
+                if not actor.can_access(req_as):
+                    self._send_json(403, {"ok": False, "code": "FORBIDDEN_MEMBER", "error": "无权访问该成员的生理数据"})
+                    return
+                target_member = reg.get(req_as)
+                if target_member is None:
+                    self._send_json(404, {"ok": False, "code": "MEMBER_NOT_FOUND", "error": "未找到该家庭成员"})
+                    return
+                days_raw = (qs.get("days") or ["45"])[0].strip()
+                days = max(7, min(365, int(days_raw))) if days_raw.isdigit() else 45
+                date_str = (qs.get("date") or [""])[0].strip()
+                if target_member.member_id == reg.primary:
+                    bundle = self._build_owner_physio_bundle(date_str=date_str)
+                    bundle["memberId"] = target_member.member_id
+                    bundle["name"] = target_member.name
+                    self._send_json(200, bundle)
+                    return
+                if target_member.family_vault_id:
+                    ov = build_family_member_overview(
+                        config.data_dir,
+                        member_id=target_member.family_vault_id,
+                        days=days,
+                    )
+                    # Strip cross-member listing and server paths from personal response
+                    sanitized = {k: v for k, v in ov.items() if k not in ("members", "isolatedDir")}
+                    self._send_json(
+                        200 if ov.get("ok") else 404,
+                        {
+                            "ok": bool(ov.get("ok")),
+                            "memberId": target_member.member_id,
+                            "name": target_member.name,
+                            "kind": "apple_health_archive",
+                            "archive": sanitized,
+                        },
+                    )
+                    return
+                if target_member.role == "child":
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "memberId": target_member.member_id,
+                            "name": target_member.name,
+                            "kind": "child_profile",
+                            "note": "儿童档案生理信息由饮食摄入、补剂、体温与用药/症状记录统一承接。",
+                        },
+                    )
+                    return
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "memberId": target_member.member_id,
+                        "name": target_member.name,
+                        "kind": "minimal_profile",
+                        "note": "当前尚未绑定实时可穿戴设备数据源。",
+                    },
+                )
+                return
+
+            if path == "/api/agent/family-anomalies":
+                actor, reg = self._require_service_actor()
+                if actor is None or reg is None:
+                    return
                 if not self._check_mobile_auth():
                     self._send_json(401, {"ok": False, "error": "unauthorized"})
                     return
-                self._send_json(200, {"ok": True, "members": list_family_members(config.data_dir)})
+                day_str = (qs.get("date") or [""])[0].strip() or None
+                member_alerts: list[dict[str, Any]] = []
+                for m in reg.members:
+                    if m.member_id == reg.primary:
+                        try:
+                            det = detect_physiological_anomalies(store, config, as_of_date=day_str)
+                            illness = det.get("illnessRecovery") or {}
+                            circ = det.get("circadianRisk") or {}
+                            brage = det.get("hrMotionResiduals") or {}
+                            member_alerts.append(
+                                {
+                                    "memberId": m.member_id,
+                                    "name": m.name,
+                                    "source": "live_wearable",
+                                    "date": det.get("date"),
+                                    "readinessScore": det.get("readinessScore"),
+                                    "readinessTier": det.get("readinessTier"),
+                                    "highestSeverity": det.get("highestSeverity"),
+                                    "anomalies": det.get("anomalies") or [],
+                                    "illnessActive": bool(illness.get("active")),
+                                    "illnessPhase": illness.get("phase"),
+                                    "circadianSeverity": circ.get("severity"),
+                                    "sleepHrElevated": bool(
+                                        (brage.get("tiers") or {}).get("sleep", {}).get("elevatedEpisodes")
+                                    ),
+                                }
+                            )
+                        except Exception as exc:
+                            member_alerts.append({"memberId": m.member_id, "name": m.name, "error": str(exc)})
+                    elif m.family_vault_id:
+                        ov = build_family_member_overview(config.data_dir, member_id=m.family_vault_id, days=14)
+                        if ov.get("ok"):
+                            canon = next((p for p in (ov.get("phaseSummaries") or []) if p.get("isCanonical")), None)
+                            canon_rhr = (canon or {}).get("vitals", {}).get("avgRhr")
+                            if canon_rhr is None:
+                                canon_rhr = (ov.get("canonicalVitals") or {}).get("avgRhr")
+                            rec30 = ov.get("recent30d") or {}
+                            latest_rhr = rec30.get("avgRhr")
+                            latest_date = rec30.get("asOfDate")
+                            alerts: list[str] = []
+                            if (
+                                canon_rhr is not None
+                                and latest_rhr is not None
+                                and float(latest_rhr) - float(canon_rhr) >= 8.0
+                            ):
+                                alerts.append(f"近30日静息心率均值 {latest_rhr} bpm 较基线 {canon_rhr} 偏高")
+                            member_alerts.append(
+                                {
+                                    "memberId": m.member_id,
+                                    "name": m.name,
+                                    "source": "apple_health_archive",
+                                    "exportDate": (ov.get("member") or {}).get("exportDate"),
+                                    "latestDate": latest_date,
+                                    "latestRhr": latest_rhr,
+                                    "canonicalRhr": canon_rhr,
+                                    "anomalies": alerts,
+                                }
+                            )
+                self._send_json(200, {"ok": True, "members": member_alerts})
                 return
+
+            if path == "/api/family/members":
+                actor, _reg = self._resolve_actor()
+                if actor is None:
+                    return
+                if not self._check_mobile_auth():
+                    self._send_json(401, {"ok": False, "error": "unauthorized"})
+                    return
+                all_members = list_family_members(config.data_dir)
+                if not actor.is_service:
+                    all_members = [
+                        {k: v for k, v in m.items() if k != "isolatedDir"}
+                        for m in all_members
+                        if actor.family_vault_id and m.get("memberId") == actor.family_vault_id
+                    ]
+                self._send_json(200, {"ok": True, "members": all_members})
+                return
+
             if path == "/api/family/overview":
+                actor, _reg = self._resolve_actor()
+                if actor is None:
+                    return
                 if not self._check_mobile_auth():
                     self._send_json(401, {"ok": False, "error": "unauthorized"})
                     return
                 member_id = (qs.get("member") or [""])[0].strip()
+                if not actor.is_service:
+                    if not actor.family_vault_id or (member_id and member_id != actor.family_vault_id):
+                        self._send_json(403, {"ok": False, "code": "FORBIDDEN_MEMBER", "error": "无权访问其他成员档案"})
+                        return
+                    member_id = actor.family_vault_id
                 days_raw = (qs.get("days") or ["45"])[0].strip()
                 days = int(days_raw) if days_raw.isdigit() else 45
                 res = build_family_member_overview(config.data_dir, member_id=member_id, days=days)
+                if not actor.is_service:
+                    res = {k: v for k, v in res.items() if k not in ("members", "isolatedDir")}
                 self._send_json(200 if res.get("ok") else 404, res)
                 return
+
             if path == "/api/tracks/overview":
+                if self._require_owner_actor() is None:
+                    return
                 if not self._check_mobile_auth():
                     self._send_json(401, {"ok": False, "error": "unauthorized"})
                     return
-                reg = (qs.get("region") or [""])[0].strip()
+                reg_q = (qs.get("region") or [""])[0].strip()
                 yr_raw = (qs.get("year") or [""])[0].strip()
                 yr = int(yr_raw) if yr_raw.isdigit() else None
                 cat = (qs.get("category") or [""])[0].strip()
                 vault_dir = resolve_vault_dir(config.archive_dir)
-                self._send_json(200, build_tracks_overview(vault_dir, region=reg, year=yr, category=cat))
+                self._send_json(200, build_tracks_overview(vault_dir, region=reg_q, year=yr, category=cat))
                 return
-            if path == "/health":
-                self._send_json(200, {"ok": True, "service": "miband-web-console"})
-                return
+
             if path == "/api/data":
+                if self._require_owner_actor() is None:
+                    return
                 dash = build_football_dashboard_data(store, config)
                 try:
                     det = detect_physiological_anomalies(store, config, football_dash_override=dash)
+                    dash["ewmaReadiness"] = self._extract_ewma_readiness(det)
                     dash["illnessRecovery"] = det.get("illnessRecovery")
                     dash["circadianRisk"] = det.get("circadianRisk")
                     dash["hrMotionResiduals"] = det.get("hrMotionResiduals")
@@ -214,7 +649,10 @@ def make_console_handler(config: Config, store: HealthRawStore):
                     logger.debug("Skipping illness/circadian enrichment on /api/data: %s", exc)
                 self._send_json(200, dash)
                 return
+
             if path == "/api/desk-status":
+                if self._require_owner_actor() is None:
+                    return
                 bstate = store.classify_band_activity_state(config.device_id)
                 pc = load_pc_presence(config.data_dir)
                 coach = DeskCoach(config.data_dir)
@@ -238,6 +676,8 @@ def make_console_handler(config: Config, store: HealthRawStore):
                 return
 
             if path == "/api/agent/status":
+                if self._require_owner_actor() is None:
+                    return
                 if not self._check_mobile_auth():
                     self._send_json(401, {"ok": False, "error": "unauthorized"})
                     return
@@ -256,6 +696,8 @@ def make_console_handler(config: Config, store: HealthRawStore):
                 return
 
             if path == "/api/memory/proposals":
+                if self._require_owner_actor() is None:
+                    return
                 if not self._check_mobile_auth():
                     self._send_json(401, {"ok": False, "error": "unauthorized"})
                     return
@@ -266,6 +708,8 @@ def make_console_handler(config: Config, store: HealthRawStore):
                 return
 
             if path.startswith("/api/memory/proposals/"):
+                if self._require_owner_actor() is None:
+                    return
                 if not self._check_mobile_auth():
                     self._send_json(401, {"ok": False, "error": "unauthorized"})
                     return
@@ -275,6 +719,8 @@ def make_console_handler(config: Config, store: HealthRawStore):
                 return
 
             if path == "/api/mobile/health/export":
+                if self._require_owner_actor() is None:
+                    return
                 if not self._check_mobile_auth():
                     self._send_json(401, {"ok": False, "error": "unauthorized"})
                     return
@@ -300,6 +746,8 @@ def make_console_handler(config: Config, store: HealthRawStore):
                 return
 
             if path in ("/api/sports/pro-profile", "/api/mobile/sports/pro-profile"):
+                if self._require_owner_actor() is None:
+                    return
                 if path.startswith("/api/mobile/") and not self._check_mobile_auth():
                     self._send_json(401, {"ok": False, "error": "unauthorized"})
                     return
@@ -322,7 +770,36 @@ def make_console_handler(config: Config, store: HealthRawStore):
                 )
                 return
 
+            if path in ("/api/sports/workout-track", "/api/mobile/sports/workout-track"):
+                if self._require_owner_actor() is None:
+                    return
+                if path.startswith("/api/mobile/") and not self._check_mobile_auth():
+                    self._send_json(401, {"ok": False, "error": "unauthorized"})
+                    return
+                st_raw = (qs.get("start_ts_ms") or qs.get("startTsMs") or [""])[0].strip()
+                st_ms = int(st_raw) if st_raw.isdigit() else None
+                mp_raw = (qs.get("max_points") or qs.get("maxPoints") or ["500"])[0].strip()
+                mp_i = int(mp_raw) if mp_raw.isdigit() else 500
+                rhr_p, hrmax_p = resolve_personal_hrr_baseline(
+                    store, config.device_id, default_hr_max=getattr(config, "user_hr_max", 190)
+                )
+                self._send_json(
+                    200,
+                    build_workout_track_payload(
+                        store,
+                        device_id=config.device_id,
+                        tz=config.tzinfo,
+                        start_ts_ms=st_ms,
+                        hr_rest=rhr_p,
+                        hr_max=hrmax_p,
+                        max_points=mp_i,
+                    ),
+                )
+                return
+
             if path == "/api/mobile/timeline/day":
+                if self._require_owner_actor() is None:
+                    return
                 if not self._check_mobile_auth():
                     self._send_json(401, {"ok": False, "error": "unauthorized"})
                     return
@@ -331,6 +808,8 @@ def make_console_handler(config: Config, store: HealthRawStore):
                 return
 
             if path == "/api/mobile/spo2/status":
+                if self._require_owner_actor() is None:
+                    return
                 if not self._check_mobile_auth():
                     self._send_json(401, {"ok": False, "error": "unauthorized"})
                     return
@@ -353,6 +832,8 @@ def make_console_handler(config: Config, store: HealthRawStore):
                 return
 
             if path.startswith("/api/mobile/band/artifact/"):
+                if self._require_owner_actor() is None:
+                    return
                 if not self._check_mobile_auth():
                     self._send_json(401, {"ok": False, "error": "unauthorized"})
                     return
@@ -365,6 +846,12 @@ def make_console_handler(config: Config, store: HealthRawStore):
 
         def do_POST(self) -> None:
             path = urllib.parse.urlsplit(self.path).path
+            if path != "/api/pc-presence":
+                if self._require_owner_actor() is None:
+                    return
+            elif has_gateway_auth_headers(self.headers):
+                if self._require_owner_actor() is None:
+                    return
             max_post = MAX_TIMELINE_POST_BYTES if path == "/api/tracks/import-google-timeline" else MAX_CONSOLE_POST_BYTES
             raw, body_err = self._read_raw_body(max_bytes=max_post)
             if body_err is not None:

@@ -2293,3 +2293,202 @@ def parse_workout_gps(
         use_kalman_rts=use_kalman_rts,
     )
     return row, points
+
+
+def build_workout_track_payload(
+    store: Any,
+    *,
+    device_id: str,
+    tz: Any,
+    start_ts_ms: int | None = None,
+    hr_rest: float = 58.0,
+    hr_max: float = 190.0,
+    max_points: int = 500,
+) -> dict[str, Any]:
+    """Assemble phase-tagged 1 Hz workout GPS track + telemetry for the shared Leaflet map.
+
+    When `start_ts_ms` is omitted, automatically selects the latest workout that has GPS samples.
+    Preserves phase transitions, peak speed, and peak HR while bounding point count to `max_points`.
+    """
+    from .geo_calibration import guess_region, wgs84_to_gcj02
+
+    recent_rows = list(reversed(store.list_sport_workouts(device_id, limit=60)))
+    gps_workouts: list[dict[str, Any]] = []
+    target_row: dict[str, Any] | None = None
+    req_ms = int(start_ts_ms) if start_ts_ms and int(start_ts_ms) > 0 else None
+
+    for w in recent_rows:
+        st_ms = int(w.get("start_ts_ms") or 0)
+        if st_ms <= 0:
+            continue
+        if int(w.get("has_gps") or 0) > 0 or w.get("gpx_path"):
+            dt_l = datetime.fromtimestamp(st_ms / 1000.0, tz=timezone.utc).astimezone(tz)
+            gps_workouts.append(
+                {
+                    "startTsMs": st_ms,
+                    "date": dt_l.strftime("%Y-%m-%d"),
+                    "startTime": dt_l.strftime("%H:%M"),
+                    "title": str(w.get("title") or w.get("exercise_type") or "运动"),
+                    "exerciseType": str(w.get("exercise_type") or "walking"),
+                    "durationSec": int(w.get("duration_sec") or 0),
+                    "distanceM": w.get("distance_m"),
+                    "speedMaxKmh": w.get("speed_max_kmh"),
+                    "hrAvg": w.get("hr_avg"),
+                }
+            )
+        if req_ms is not None and abs(st_ms - req_ms) <= 10_000 and target_row is None:
+            target_row = w
+
+    if req_ms is None:
+        if gps_workouts:
+            req_ms = int(gps_workouts[0]["startTsMs"])
+            target_row = next(
+                (w for w in recent_rows if int(w.get("start_ts_ms") or 0) == req_ms),
+                None,
+            )
+        else:
+            return {
+                "ok": True,
+                "found": False,
+                "availableGpsWorkouts": [],
+                "points": [],
+                "phases": [],
+            }
+
+    samples = store.list_sport_workout_samples(device_id, req_ms, limit=25_000, tolerance_ms=10_000)
+    if not samples:
+        return {
+            "ok": True,
+            "found": False,
+            "workoutStartMs": req_ms,
+            "availableGpsWorkouts": gps_workouts[:20],
+            "points": [],
+            "phases": [],
+        }
+
+    ex_type_s = str((target_row or {}).get("exercise_type") or "walking")
+    telemetry = analyze_workout_telemetry(
+        samples,
+        exercise_type=ex_type_s,
+        rhr_bpm=hr_rest,
+        hr_max_bpm=hr_max,
+    )
+    phases = list(telemetry.get("phases") or [])
+
+    # Two-pointer phase lookup by ts_sec matching telemetry["phases"]
+    p_idx = 0
+    raw_gps: list[dict[str, Any]] = []
+    t0_sec = int(samples[0].get("ts_sec") or (req_ms // 1000))
+    for s in samples:
+        lat = s.get("lat")
+        lon = s.get("lon")
+        if lat is None or lon is None:
+            continue
+        try:
+            f_lat, f_lon = float(lat), float(lon)
+        except (TypeError, ValueError):
+            continue
+        if not (-90.0 <= f_lat <= 90.0 and -180.0 <= f_lon <= 180.0) or (f_lat == 0.0 and f_lon == 0.0):
+            continue
+        ts_s = int(s.get("ts_sec") or t0_sec)
+        while p_idx + 1 < len(phases) and ts_s > int(phases[p_idx].get("endTsSec") or 0):
+            p_idx += 1
+        ph_lbl = "STOP" if int(s.get("is_stationary") or 0) else "SLOW_WALK"
+        ph_i = -1
+        if p_idx < len(phases):
+            ps = int(phases[p_idx].get("startTsSec") or 0)
+            pe = int(phases[p_idx].get("endTsSec") or 0)
+            if ps <= ts_s <= pe:
+                ph_lbl = str(phases[p_idx].get("label") or ph_lbl)
+                ph_i = p_idx
+        spd_mps = s.get("speed_mps")
+        spd_kmh = round(float(spd_mps) * 3.6, 2) if spd_mps is not None else None
+        raw_hr = s.get("heart_rate") if s.get("heart_rate") is not None else s.get("hr")
+        raw_gps.append(
+            {
+                "ts": ts_s,
+                "offsetSec": max(0, ts_s - t0_sec),
+                "lat": round(f_lat, 6),
+                "lon": round(f_lon, 6),
+                "speedKmh": spd_kmh,
+                "hr": int(raw_hr) if raw_hr is not None else None,
+                "cadence": int(s["cadence_spm"]) if s.get("cadence_spm") is not None else None,
+                "altM": round(float(s["alt_m"]), 1) if s.get("alt_m") is not None else None,
+                "phase": ph_lbl,
+                "phaseIdx": ph_i,
+            }
+        )
+
+    cap = max(50, min(2000, int(max_points or 500)))
+    if len(raw_gps) > cap:
+        keep_idx: set[int] = {0, len(raw_gps) - 1}
+        # Preserve every phase boundary + peak speed + peak HR
+        for i in range(1, len(raw_gps)):
+            if raw_gps[i]["phaseIdx"] != raw_gps[i - 1]["phaseIdx"] or raw_gps[i]["phase"] != raw_gps[i - 1]["phase"]:
+                keep_idx.add(i - 1)
+                keep_idx.add(i)
+        spd_candidates = [(p["speedKmh"], i) for i, p in enumerate(raw_gps) if p["speedKmh"] is not None]
+        if spd_candidates:
+            keep_idx.add(max(spd_candidates)[1])
+        hr_candidates = [(p["hr"], i) for i, p in enumerate(raw_gps) if p["hr"] is not None]
+        if hr_candidates:
+            keep_idx.add(max(hr_candidates)[1])
+        rem_slots = max(0, cap - len(keep_idx))
+        if rem_slots > 0:
+            step = max(1.0, len(raw_gps) / float(rem_slots))
+            pos = 0.0
+            while int(pos) < len(raw_gps) and len(keep_idx) < cap:
+                keep_idx.add(int(pos))
+                pos += step
+        sampled = [raw_gps[i] for i in sorted(keep_idx)]
+    else:
+        sampled = raw_gps
+
+    region = "other"
+    needs_gcj02 = False
+    if sampled:
+        lats = sorted(p["lat"] for p in sampled)
+        lons = sorted(p["lon"] for p in sampled)
+        med_lat = lats[len(lats) // 2]
+        med_lon = lons[len(lons) // 2]
+        region = guess_region(med_lat, med_lon)
+        needs_gcj02 = region == "china_mainland"
+        for p in sampled:
+            if needs_gcj02:
+                glat, glon = wgs84_to_gcj02(p["lat"], p["lon"])
+                p["gcjLat"] = glat
+                p["gcjLon"] = glon
+            else:
+                p["gcjLat"] = p["lat"]
+                p["gcjLon"] = p["lon"]
+
+    dt_start = datetime.fromtimestamp(req_ms / 1000.0, tz=timezone.utc).astimezone(tz)
+    return {
+        "ok": True,
+        "found": bool(sampled),
+        "workoutStartMs": req_ms,
+        "date": dt_start.strftime("%Y-%m-%d"),
+        "startTime": dt_start.strftime("%H:%M"),
+        "title": str((target_row or {}).get("title") or (target_row or {}).get("exercise_type") or "运动"),
+        "exerciseType": str((target_row or {}).get("exercise_type") or "walking"),
+        "durationSec": int((target_row or {}).get("duration_sec") or telemetry.get("durationSec") or 0),
+        "distanceM": (target_row or {}).get("distance_m") or telemetry.get("totalDistM"),
+        "region": region,
+        "needsGcj02": needs_gcj02,
+        "rawPointCount": len(raw_gps),
+        "pointCount": len(sampled),
+        "phases": phases,
+        "telemetrySummary": {
+            "banisterTrimp": telemetry.get("banisterTrimp"),
+            "edwardsTrimp": telemetry.get("edwardsTrimp"),
+            "hrr60": telemetry.get("hrr60"),
+            "hrr120": telemetry.get("hrr120"),
+            "hrr60Status": telemetry.get("hrr60Status"),
+            "hrr120Status": telemetry.get("hrr120Status"),
+            "peakEpocProxyScore": telemetry.get("peakEpocProxyScore"),
+            "cardiacEfficiencyMPerBeat": telemetry.get("cardiacEfficiencyMPerBeat"),
+            "totalDistM": telemetry.get("totalDistM"),
+        },
+        "points": sampled,
+        "availableGpsWorkouts": gps_workouts[:20],
+    }

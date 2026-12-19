@@ -103,6 +103,9 @@ class Config:
     circadian_target_sleep_hours: float = 7.25
     circadian_guard_enabled: bool = True
     mobile_smart_spo2_enabled: bool = True
+    health_gateway_secret: str = ""
+    health_gateway_secret_file: Path | None = None
+    household_config_path: Path | None = None
 
     @property
     def tzinfo(self) -> ZoneInfo:
@@ -117,6 +120,12 @@ class Config:
 
         authkey_file_raw = os.getenv("MIBAND_BLE_AUTHKEY_FILE", "").strip()
         authkey_file = Path(authkey_file_raw) if authkey_file_raw else None
+
+        gw_secret_file_raw = os.getenv("HEALTH_GATEWAY_SECRET_FILE", "").strip()
+        gw_secret_file = Path(gw_secret_file_raw) if gw_secret_file_raw else None
+
+        hh_cfg_raw = (os.getenv("MIBAND_HOUSEHOLD_CONFIG") or os.getenv("HOUSEHOLD_CONFIG") or "").strip()
+        hh_cfg_path = Path(hh_cfg_raw) if hh_cfg_raw else None
 
         wb_token = os.getenv("WORKBENCH_OWNER_TOKEN", "").strip()
         wb_env_file = os.getenv("WORKBENCH_ENV_FILE", "").strip()
@@ -209,4 +218,7 @@ class Config:
             ),
             circadian_guard_enabled=_env_bool("MIBAND_CIRCADIAN_GUARD_ENABLED", True),
             mobile_smart_spo2_enabled=_env_bool("MIBAND_MOBILE_SMART_SPO2", True),
+            health_gateway_secret=os.getenv("HEALTH_GATEWAY_SECRET", "").strip(),
+            health_gateway_secret_file=gw_secret_file,
+            household_config_path=hh_cfg_path,
         )
