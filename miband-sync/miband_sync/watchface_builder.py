@@ -1719,16 +1719,85 @@ function MUI.vis_supps()
     return vis, pending_supps
 end
 
+function MUI.undo_is_active()
+    return (next(MUI.supp_pend) ~= nil) or ((MUI.water_pend or 0) > 0) or ((MUI.supp_toast_sec or 0) > 0)
+end
+
+function MUI.tmr_method(t, name)
+    local ok, fn = pcall(function() return t[name] end)
+    if ok and type(fn) == "function" then return fn end
+    return nil
+end
+
+function MUI.arm_undo_tmr()
+    local t = MUI.undo_tmr
+    if not t or MUI.undo_running then return end
+    local fn_pause = MUI.tmr_method(t, "pause")
+    local fn_resume = MUI.tmr_method(t, "resume")
+    local fn_sp = MUI.tmr_method(t, "set_period")
+    local fn_set = MUI.tmr_method(t, "set")
+    local fn_reset = MUI.tmr_method(t, "reset")
+    local ok = false
+    if fn_pause and fn_resume then
+        ok = pcall(fn_resume, t)
+    elseif fn_sp then
+        ok = pcall(fn_sp, t, 1000)
+    elseif fn_set then
+        ok = pcall(fn_set, t, { period = 1000 })
+    else
+        ok = true
+    end
+    if ok then
+        MUI.undo_running = true
+        local did_reset = false
+        if fn_reset then
+            did_reset = pcall(fn_reset, t)
+        end
+        -- Vela luavgl lv_timer_resume()/set({period}) leaves last_run stale when reset() is absent,
+        -- causing an immediate (~16ms) tick that would cut 1s off the 5s undo / 3s toast.
+        MUI.undo_skip_first = (not did_reset)
+    end
+end
+
+function MUI.idle_undo_tmr()
+    local t = MUI.undo_tmr
+    if not t or not MUI.undo_running then return end
+    local fn_pause = MUI.tmr_method(t, "pause")
+    local fn_resume = MUI.tmr_method(t, "resume")
+    local fn_sp = MUI.tmr_method(t, "set_period")
+    local fn_set = MUI.tmr_method(t, "set")
+    local ok = false
+    if fn_pause and fn_resume then
+        ok = pcall(fn_pause, t)
+    elseif fn_sp then
+        ok = pcall(fn_sp, t, 25000)
+    elseif fn_set then
+        ok = pcall(fn_set, t, { period = 25000 })
+    end
+    if ok then
+        MUI.undo_running = false
+        MUI.undo_skip_first = false
+    end
+end
+
 function MUI.set_supp_toast(msg, secs, col)
     MUI.supp_toast_sec = secs or 3
     pcall(function()
         MUI.supp_toast:set({ text = msg or "", text_color = col or "#047857" })
         set_hidden(MUI.supp_cycle, (MUI.supp_toast_sec > 0))
     end)
+    if MUI.supp_toast_sec > 0 then
+        MUI.arm_undo_tmr()
+    end
 end
 
 function MUI.tick_supp_1s()
-    if not next(MUI.supp_pend) and (MUI.water_pend or 0) <= 0 and (MUI.supp_toast_sec or 0) <= 0 then
+    if MUI.undo_skip_first then
+        MUI.undo_skip_first = false
+        return
+    end
+    if not MUI.undo_is_active() then
+        MUI.idle_undo_tmr()
         return
     end
     pcall(function()
@@ -1790,6 +1859,9 @@ function MUI.tick_supp_1s()
             render_health_detail()
         end
     end)
+    if not MUI.undo_is_active() then
+        MUI.idle_undo_tmr()
+    end
 end
 
 local function render_health_detail()
@@ -2356,6 +2428,9 @@ toggle_supp_slot = function(slot)
             MUI.water_pend = 5
             MUI.set_supp_toast("5秒后记喝水 · 再点撤销", 3, "#0284C7")
         end
+        if MUI.undo_is_active() then
+            MUI.arm_undo_tmr()
+        end
         render_health_detail()
         return
     end
@@ -2365,6 +2440,9 @@ toggle_supp_slot = function(slot)
     else
         MUI.supp_pend[item.name] = 5
         MUI.set_supp_toast("5秒后自动记入 · 再点撤销", 3, "#059669")
+    end
+    if MUI.undo_is_active() then
+        MUI.arm_undo_tmr()
     end
     render_health_detail()
 end
@@ -2864,19 +2942,23 @@ draw_clock(true)
 load_dashboard_files(true)
 
 if lvgl.Timer then
-    MUI.tick_n = 0
     pcall(function()
-        lvgl.Timer({
+        MUI.poll_tmr = lvgl.Timer({
+            period = 25000,
+            cb = function()
+                pcall(load_dashboard_files, false)
+            end,
+        })
+        MUI.undo_tmr = lvgl.Timer({
             period = 1000,
             cb = function()
                 MUI.tick_supp_1s()
-                MUI.tick_n = (MUI.tick_n or 0) + 1
-                if MUI.tick_n >= 25 then
-                    MUI.tick_n = 0
-                    pcall(load_dashboard_files, false)
-                end
             end,
         })
+        MUI.undo_running = true
+        if not MUI.undo_is_active() then
+            MUI.idle_undo_tmr()
+        end
     end)
 end
 '''

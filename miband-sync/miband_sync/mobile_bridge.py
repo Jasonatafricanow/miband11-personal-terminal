@@ -18,10 +18,12 @@ import json
 import logging
 import os
 import shutil
+import threading
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from .band_bridge import (
     build_band_summary,
@@ -67,6 +69,21 @@ MOBILE_CMD_RESULTS_FILE = "mobile_cmd_results.json"
 BATTERY_HISTORY_FILE = "battery_history.jsonl"
 
 _OTA_CMD_TYPES = {"install_rpk", "install_watchface", "raw_command"}
+_LAST_WB_WARN_BY_URL: dict[str, float] = {}
+_WB_WARN_LOCK = threading.Lock()
+
+
+def _sanitize_url_for_log(raw_url: str) -> str:
+    try:
+        u = urlsplit(str(raw_url or "").strip())
+        if u.scheme and u.hostname:
+            host = f"[{u.hostname}]" if ":" in u.hostname else u.hostname
+            port_s = f":{u.port}" if u.port else ""
+            clean_path = (u.path or "").split(";", 1)[0]
+            return f"{u.scheme}://{host}{port_s}{clean_path}"
+    except Exception:
+        pass
+    return "<configured>"
 
 
 def _parse_semver_tuple(ver: str) -> tuple[int, ...]:
@@ -312,6 +329,7 @@ def detect_auto_workouts(
     act_rows: list[dict[str, Any]],
     *,
     blocked_ranges: list[tuple[int, int]] | None = None,
+    post_workout_ends_ms: list[int] | None = None,
     phone_activity_intervals: list[dict[str, Any]] | None = None,
     rhr_bpm: float = 62.0,
     hr_max_bpm: float = 190.0,
@@ -325,11 +343,13 @@ def detect_auto_workouts(
     - `biking`: phone `ON_BICYCLE` + sustained personal cardiovascular effort (`%HRR >= 0.28`), even with 0 band steps.
     - `running`: high step cadence (`>= 130` or `>= 110` with `%HRR >= 0.48` / phone `RUNNING`).
     - `walking`: sustained brisk walking (`>= 12 min`, `>= 900` steps, cadence `>= 75`, `%HRR >= 0.30` or phone `WALKING`).
-    - `strength_training`: low-cadence (`< 45 spm`) elevated `%HRR` sets (`active >= 4 min`, `dur >= 5 min`,
-      `peak %HRR >= 0.46`, `active avg %HRR >= 0.42`, allowing up to 3-min inter-set rest gaps) strictly outside
-      `IN_VEHICLE` and `ON_BICYCLE` intervals.
+    - `strength_training`: low-cadence (`< 45 spm`) elevated `%HRR` sets with real wrist motion
+      (`raw_intensity >= 1` or `steps >= 8`, `active >= 4 min`, `dur >= 5 min`, `peak %HRR >= 0.46`,
+      `active avg %HRR >= 0.42`, allowing up to 3-min inter-set rest gaps) strictly outside
+      `IN_VEHICLE` and `ON_BICYCLE` intervals, with a 15-min post-workout EPOC recovery guard.
     """
     blocks = list(blocked_ranges or [])
+    workout_ends = [int(t) for t in (post_workout_ends_ms or []) if int(t) > 0]
     pa_intervals = list(phone_activity_intervals or [])
     rows_sorted = sorted(act_rows or [], key=lambda r: int(r.get("ts_ms") or 0))
     if not rows_sorted:
@@ -408,6 +428,7 @@ def detect_auto_workouts(
             }
         )
         blocks.append((ca, cb))
+        workout_ends.append(cb)
 
     # Path B: Band personal %HRR + step cadence + raw_intensity (with 3-min inter-set rest tolerance)
     def _is_exercise_min(r: dict[str, Any]) -> bool:
@@ -422,7 +443,9 @@ def detect_auto_workouts(
         if hr_m <= 0:
             return False
         hrr_m = compute_personal_hrr(hr_m, rhr_bpm, hr_max_bpm)
-        return (hrr_m >= 0.42 and (inten_m >= 1 or st_m >= 8)) or (hrr_m >= 0.50)
+        # Require actual wrist motion or steps so motionless elevated HR (post-cardio recovery, hot shower, stress)
+        # never masquerades as strength training.
+        return hrr_m >= 0.42 and (inten_m >= 1 or st_m >= 8)
 
     ex_runs: list[list[dict[str, Any]]] = []
     cur_run: list[dict[str, Any]] = []
@@ -447,7 +470,7 @@ def detect_auto_workouts(
         dur_min = max(1, int(round((r_end - r_start) / 60_000.0)))
         if dur_min < 5:
             continue
-        if _overlaps(r_start, r_end, blocks, pad_ms=2 * 60_000):
+        if _overlaps(r_start, r_end, blocks, pad_ms=0):
             continue
         if settled_only and now_ms is not None and r_end > (now_ms - settle_margin_ms):
             continue
@@ -495,8 +518,11 @@ def detect_auto_workouts(
             and active_avg_hrr >= 0.42
             and peak_hrr >= 0.46
         ):
-            auto_ex_type = "strength_training"
-            auto_title = f"自动识别 · 力量/无氧 ({dur_min}分 · 均心率 {int(round(avg_hr))})"
+            in_post_workout_recovery = any(-60_000 <= (r_start - w_end) <= 15 * 60_000 for w_end in workout_ends)
+            avg_act_inten = sum(int(x.get("raw_intensity") or 0) for x in run) / float(len(run))
+            if not in_post_workout_recovery or (active_min >= 5 and avg_act_inten >= 2.0 and kcal >= 10):
+                auto_ex_type = "strength_training"
+                auto_title = f"自动识别 · 力量/无氧 ({dur_min}分 · 均心率 {int(round(avg_hr))})"
 
         if auto_ex_type:
             note_parts = [f"均心率 {int(round(avg_hr))} / 峰值 {max_hr} bpm", f"{int(round(avg_hrr * 100))}% HRR"]
@@ -528,6 +554,8 @@ def detect_auto_workouts(
                 }
             )
             blocks.append((r_start, r_end))
+            if auto_ex_type in ("biking", "running", "walking"):
+                workout_ends.append(r_end)
 
     detected.sort(key=lambda x: x["startTsMs"])
     return detected
@@ -546,14 +574,19 @@ def _load_workouts_for_export(
     """Collect structured workouts: Mi Band 11 native `sport_workouts` + Kettlebell + Football."""
     out: list[dict[str, Any]] = []
     native_soccer_ranges: list[tuple[int, int]] = []
+    recent_workout_ends_ms: list[int] = []
+    recovery_lookback_ms = max(0, int(since_ms) - 15 * 60_000)
 
     # 0. Native Mi Band 11 `TYPE_SPORTS` workouts (1 Hz HR + optional phone Connected-GPS)
     if store is not None and device_id:
         try:
-            for sw in store.list_sport_workouts(device_id, since_ms=since_ms, limit=100):
+            for sw in store.list_sport_workouts(device_id, since_ms=recovery_lookback_ms, limit=100):
                 st_ms = int(sw["start_ts_ms"])
                 en_ms = int(sw["end_ts_ms"])
-                if en_ms <= st_ms or en_ms <= since_ms:
+                if en_ms <= st_ms or en_ms < recovery_lookback_ms:
+                    continue
+                recent_workout_ends_ms.append(en_ms)
+                if en_ms <= since_ms:
                     continue
                 ex_type = str(sw.get("exercise_type") or "exercise_other")
                 if ex_type == "soccer":
@@ -605,6 +638,9 @@ def _load_workouts_for_export(
             continue
         end_ms = int(round(end_ts * 1000))
         start_ms = max(0, end_ms - dur_sec * 1000)
+        if end_ms < recovery_lookback_ms:
+            continue
+        recent_workout_ends_ms.append(end_ms)
         if end_ms <= since_ms:
             continue
         reps = int(item.get("reps") or 0)
@@ -634,7 +670,10 @@ def _load_workouts_for_export(
             for m in fb.list_matches(limit=30):
                 st_ms = int(m.get("start_ts_ms") or 0)
                 en_ms = int(m.get("end_ts_ms") or 0)
-                if st_ms <= 0 or en_ms <= st_ms or en_ms <= since_ms:
+                if st_ms <= 0 or en_ms <= st_ms or en_ms < recovery_lookback_ms:
+                    continue
+                recent_workout_ends_ms.append(en_ms)
+                if en_ms <= since_ms:
                     continue
                 # Deduplicate if already covered by an overlapping native band soccer workout (±10 min)
                 if any(st_ms <= b + 600_000 and en_ms >= a - 600_000 for a, b in native_soccer_ranges):
@@ -666,14 +705,17 @@ def _load_workouts_for_export(
         try:
             cur_now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
             auto_since_ms = max(int(since_ms), cur_now_ms - 7 * 86400 * 1000)
-            act_rows, day_rhr = store.get_activity_window(device_id, auto_since_ms, cur_now_ms)
+            # Include a 2-hour pre-cutoff activity lookback so unrecorded auto-detected cardio workouts
+            # ending right before `since_ms` still feed the 15-min post-workout recovery guard.
+            auto_lookback_ms = max(0, auto_since_ms - 2 * 3600_000)
+            act_rows, day_rhr = store.get_activity_window(device_id, auto_lookback_ms, cur_now_ms)
             if act_rows:
                 rhr_bpm, eff_hr_max = resolve_personal_hrr_baseline(
                     store, device_id, fallback_rhr=day_rhr, default_hr_max=hr_max_bpm
                 )
-                blockers: list[tuple[int, int]] = [
-                    (int(w["startTsMs"]) - 5 * 60_000, int(w["endTsMs"]) + 5 * 60_000) for w in out
-                ]
+                # Keep exact recorded workout spans (detect_auto_workouts already enforces 2-min overlap
+                # padding + 15-min post_workout_ends_ms recovery guard), matching build_day_activity_timeline.
+                blockers: list[tuple[int, int]] = [(int(w["startTsMs"]), int(w["endTsMs"])) for w in out]
                 for ep in store.list_merged_sleep_episodes(device_id, limit_rows=80):
                     st_s = int(ep.get("start_ts_ms") or 0)
                     en_s = int(ep.get("wakeup_ts_ms") or ep.get("end_ts_ms") or 0)
@@ -698,16 +740,18 @@ def _load_workouts_for_export(
                             blockers.append((drive_st, ets))
                         drive_st = None
                 pa_ivs = extract_phone_activity_intervals(mob_ev, end_cap_ms=cur_now_ms)
+                workout_ends_ms = sorted(set(recent_workout_ends_ms + [int(w["endTsMs"]) for w in out]))
                 for aw in detect_auto_workouts(
                     act_rows,
                     blocked_ranges=blockers,
+                    post_workout_ends_ms=workout_ends_ms,
                     phone_activity_intervals=pa_ivs,
                     rhr_bpm=rhr_bpm,
                     hr_max_bpm=eff_hr_max,
                     now_ms=cur_now_ms,
                     settled_only=True,
                 ):
-                    if int(aw["endTsMs"]) > since_ms:
+                    if int(aw["endTsMs"]) > auto_since_ms:
                         out.append(aw)
         except Exception as exc:
             logger.warning("Skipping auto-detected workouts export: %s", exc)
@@ -1481,6 +1525,21 @@ def record_mobile_heartbeat_and_poll_outbox(
 
         # 1. Evaluate DeskCoach stand-up alert (sleep-cycle water + away/sleep safe)
         wb_snap = build_workbench_summary(config)
+        if not wb_snap.get("ok") and config.workbench_url:
+            clean_wb_url = _sanitize_url_for_log(config.workbench_url)
+            should_warn = False
+            with _WB_WARN_LOCK:
+                prev_ts = _LAST_WB_WARN_BY_URL.get(clean_wb_url, 0.0)
+                if prev_ts <= 0.0 or abs(now_ts - prev_ts) >= 900.0:
+                    _LAST_WB_WARN_BY_URL[clean_wb_url] = now_ts
+                    should_warn = True
+            if should_warn:
+                logger.warning(
+                    "WorkBench summary unavailable during mobile heartbeat (url=%s, token_configured=%s): %s",
+                    clean_wb_url,
+                    bool(config.workbench_owner_token),
+                    wb_snap.get("error") or "unknown error",
+                )
         coach = DeskCoach(config.data_dir)
         alert = coach.evaluate(
             binfo,
@@ -1980,6 +2039,8 @@ def build_day_activity_timeline(
     # Load before outings so outings subtract overlapping workouts instead of emitting duplicate stacked rows.
     workout_ranges: list[tuple[int, int]] = []
     workout_entries: list[tuple[int, int, dict[str, Any]]] = []
+    timeline_workout_ends_ms: list[int] = []
+    pre_day_workout_blocks: list[tuple[int, int]] = []
     for w in _load_workouts_for_export(
         config.data_dir,
         since_ms=s_ms - 6 * 3600_000,
@@ -1988,7 +2049,11 @@ def build_day_activity_timeline(
     ):
         st = int(w["startTsMs"])
         en = int(w["endTsMs"])
+        if (s_ms - 15 * 60_000) <= en <= e_ms:
+            timeline_workout_ends_ms.append(en)
         if en <= s_ms or st >= e_ms:
+            if en > (s_ms - 2 * 3600_000) and st < e_ms:
+                pre_day_workout_blocks.append((st, en))
             continue
         notes = str(w.get("notes") or "").strip()
         title = str(w.get("title") or "运动训练")
@@ -2262,7 +2327,7 @@ def build_day_activity_timeline(
         )
 
     # 6b. Layer A — Backend Auto-Workout Detection (%HRR + Band Motion + Phone ActivityRecognition)
-    auto_blockers = [
+    auto_blockers = list(pre_day_workout_blocks) + [
         (seg["startTsMs"], seg["endTsMs"])
         for seg in segments
         if seg["kind"] in ("sleep_main", "sleep_nap", "workout", "hr_alert", "breathing", "driving")
@@ -2275,18 +2340,29 @@ def build_day_activity_timeline(
     )
     rhr_base = int(round(rhr_bpm))
     phone_act_ivs = extract_phone_activity_intervals(mob_events, end_cap_ms=min(e_ms, now_ms))
+    workout_ends_ms = sorted(
+        set(timeline_workout_ends_ms + [int(seg["endTsMs"]) for seg in segments if seg["kind"] == "workout"])
+    )
+    # Include 2-hour pre-midnight activity lookback so unrecorded late-night cardio feeds Day 2's 15-min recovery guard
+    pre_act_rows, _ = store.get_activity_window(config.device_id, max(0, s_ms - 2 * 3600_000), max(0, s_ms - 1))
+    auto_act_rows = list(pre_act_rows) + list(act_rows)
     for aw in detect_auto_workouts(
-        act_rows,
+        auto_act_rows,
         blocked_ranges=auto_blockers,
+        post_workout_ends_ms=workout_ends_ms,
         phone_activity_intervals=phone_act_ivs,
         rhr_bpm=rhr_bpm,
         hr_max_bpm=hr_max_bpm,
         now_ms=now_ms,
         settled_only=False,
     ):
+        aw_st = int(aw["startTsMs"])
+        aw_en = int(aw["endTsMs"])
+        if aw_en <= s_ms or aw_st >= e_ms:
+            continue
         _add_seg(
-            int(aw["startTsMs"]),
-            int(aw["endTsMs"]),
+            max(aw_st, s_ms),
+            min(aw_en, e_ms),
             "workout",
             str(aw["title"]),
             source="auto_detected",
