@@ -1,36 +1,40 @@
-# miband11-personal-terminal
+# miband11-personal-terminal (`v2.5.0`)
 
-> Cloud-free Xiaomi Smart Band 11 (`miwear.watch.q66cn`, stock firmware `4.100.161`) personal terminal, physiological telemetry pipeline, and 3-tool MCP server — zero vendor cloud, zero firmware flashing, 100% reversible, with all raw data stored in local SQLite on your own NAS.
+> Cloud-free Xiaomi Smart Band 11 (`miwear.watch.q66cn`, stock firmware `4.100.161`) modular personal terminal, physiological telemetry pipeline, and governed 3-tool MCP server — zero vendor cloud, zero firmware flashing, 100% reversible, with all raw data stored in local SQLite on your own NAS.
 
-This repository shows how to turn an inexpensive stock consumer wearable into an owned, auditable local-first health telemetry and AI agent platform without rooting, flashing custom firmware, or sending biometric streams to third-party clouds.
+Every module in this repository works **standalone without any external private app**: external users can run the complete cloud-free loop directly between Mi Band 11 and a Linux/NAS host (`miband-ble-daemon` + `web-console` + `miband-mcp` + built-in Lua watchface & 4 Vela wrist apps), or reuse the pure-Kotlin `android-bridge/` protocol library, Sleep v2.1 calibrator, adaptive SpO2 scheduler, 8-year vault merger, or sports science engine independently. The companion Android HCI host app (`HomeHub-Android`) is currently in a private repo while iterating toward a release-ready state and is planned to be open-sourced once stabilized.
 
-## Key Capabilities
+## Key Capabilities (`v2.5.0`)
 
-- **Zero-cloud direct Bluetooth (`SPPv2`) & auto-failover**: Zero-dependency Kotlin Android headless bridge (`android-bridge/`) + automatic-standby Python daemon (`miband-sync/`, `--phone-failover-timeout 1200`) speaking BT Classic SPP RFCOMM Channel 5 (`SPPv2 0xA5A5 + CRC-16`, `HKDF-SHA256 + AES-128-CCM/CTR`) with your local 16-byte AuthKey, plus reconnect `GET_SPO2` patrol, screen-on/30s notification anti-flood, and `battery_history.jsonl` drain telemetry.
-- **Hidden high-frequency telemetry extraction**: Decodes `SleepDetails v6` (`type=0x01` 10 ms beat-to-beat IBI and `type=0x00` 1 Hz 2-bit wrist motion), `DailySummary v5`, `DailyDetails v4`, native breathing sessions (`00_06_00_v2`), and `TYPE_SPORTS` 1 Hz `Details v9` with cadence-coupled ZUPT GPS denoising.
-- **Evidence-based sleep calibration & dual clinical PSG audits**: HMM + Viterbi 4-stage sleep calibration with 1 Hz dehysteresis and lossless rollback (`sleep_calibration_history`), validated via strict LOSO cross-validation on **PhysioNet Walch (2019, N=31 / 220.4h PSG)** and **PhysioNet SLPDB sleep-apnea PSG (18 recordings / 16 patients / 85.0h / 368k R-peaks)**. Computes 28-day EWMA load, Plews `LnRMSSD` (7d SWC/CV), and 14-day Sleep Regularity Index (`SRI`).
-- **Custom wrist UI & phone-free OTA**: Pure-Python WatchFace V2 (`0x5AA53412`) Lua/LVGL compiler ("Personal Hub v4.16") + 4 Vela QuickApps (Health, WorkBench, Focus/Stretch, Football) + wireless OTA & Health Connect `schemaVersion: 2` sync.
-- **Zero-dependency 3-tool MCP Server (`miband-mcp v2.2.0`)**: Exposes `miband.query` (read-only telemetry/readiness), `miband.memory` (MR-Mem TrueSpan v4.1.1 recall + owner-token-gated admission and physical `/v1/memory/purge` rollback), and `miband.intervene` (6-layer safety-guarded proactive coaching).
-- **Versioning**: Repository & `miband-sync` / `miband-mcp` semver is **`v2.2.0`** (official GitHub Release `v2.2.0`). Component UI revisions (such as the "Personal Hub" Lua watchface, which started at `v4.2` in the initial commit and is now `v4.16`) are tracked independently.
+- **Direct Cloud-Free Bluetooth (`SPPv2`) & Auto-Failover**: Zero-dependency Python daemon (`miband-sync/`, standalone NAS Bluetooth direct-connect + automatic 20-min Phone ⇄ NAS standby failover) and pure-Kotlin protocol library (`android-bridge/`) speaking BT Classic SPP Channel 5 (`SPPv2 0xA5A5 + CRC-16`, `HKDF-SHA256 + AES-128-CCM/CTR`) with your locally extracted 16-byte AuthKey.
+- **Hidden High-Frequency Sleep Extraction & Sleep Staging v2.1 (`v6_highfreq.py`, `sleep_calibrator.py`)**: Decodes `SleepDetails v6` (`type=0x01` 40ms-quantized beat-to-beat IBI with 3-stage leave-one-out optical slippage filtering + per-minute `sqi` + cross-file clock alignment, and `type=0x00` 1 Hz 2-bit wrist motion). Eliminates stock `<3h` blank naps and `113m → 6m` fake wakefulness lag with 1-command lossless `--revert`.
+  - **Strict PSG Metric Distinction (49 recordings / 305.4 h: PhysioNet Walch N=31 + SLPDB N=18)**:
+    - Offline LOSO-trained `GBDT+PV` (*hardware signal ceiling, not shipped on NAS*): Walch `κ₄ = 0.399` (1Hz 2-bit matches 50Hz), SLPDB `κ₄ = 0.315` (10ms IBI matches 4ms ECG within LOSO variance and doubles cardiac-only κ over ~0.2Hz HR).
+    - Shipped zero-training `sleep_calibrator.py` v2.1 (intentionally zero-training to avoid lab-to-free-living covariate shift): under single-modality amputated PSG tests, scores Walch (no IBI) `κ₄ = 0.135` / `κ₂ = 0.346` (`>90%` sleep/wake) and SLPDB (no wrist motion, 40ms) sleep-only `L/D/R κ = 0.167` (`3×` over v1, `0` `DEEP↔REM` cross-errors).
+- **Dual-Tier Adaptive Blood Oxygen & Zero-Drain Illness Vigilance (`smart_spo2.py`, `daemon.py`)**: Normal power-saving tier (`3 h` awake / `2.5 h` sleep, `<1%/day` drain) + zero-extra-drain 4-signal early illness auto-escalation (`60 m` awake / `45 m` sleep triggered by nocturnal HR `+5.5 bpm`, HRV `LnRMSSD` suppression, v6 nocturnal breathing rate `+2.0 breaths/min`, or Brage non-mechanical resting/sleep HR residuals) + deduplicated 15-min low-SpO2 confirmation retest + `GET/POST /api/mobile/spo2/{status,mode}` + reentrant POSIX `flock` & field-scoped atomic state persistence.
+- **Governed 3-Tool MCP Server (`miband-mcp`)**: Standard JSON-RPC 2.0 (`2024-11-05`) with 3 orthogonal tools (`miband.query`, `miband.memory`, `miband.intervene`), owner-token-gated memory admission (blocking agent self-approval), fail-closed `/v1/memory/purge` physical rollback, tenant-isolated scopes, and 6 non-bypassable post-reasoning safety guardrails.
+- **8-Year 3-Device Vault Merger, Pro Sports Science & Built-In Wrist Suite**: Lossless Garmin / Apple Watch / Mi Band 11 merger (`vault_merger.py`), Garmin `.FIT`/25 Hz IMU decoder (`garmin_fit.py`, `imu_denoiser.py`), cross-sport science engine (`pro_sports.py`, Kalman-RTS/ZUPT, 84-day zero-init ACWR, 3-tier Brage residuals), plus pure-Python WatchFace V2 Lua/LVGL compiler and 4 built-in Vela wrist apps.
 
-## Quickstart & 1-Command Reproducible Demo
+## Quickstart & Reproducibility
 
-- Run full offline demo (zero API keys, zero hardware required): `python scripts/demo_agent_closed_loop.py`
-- Install & run unit test suite (`111 passed`): `cd miband-sync && pip install -e ".[dev]" && pytest -q`
-- Start local NAS console + mobile bridge + AI agent server: `miband-sync web-console --host 127.0.0.1 --port 8788`
+- Run full offline MCP closed-loop demo (zero API keys, zero hardware): `python scripts/demo_agent_closed_loop.py`
+- Run full offline Python test suite (`185 passed`): `cd miband-sync && pip install -e ".[dev]" && pytest -q`
+- Reproduce clinical PSG benchmarks: `python scripts/eval_walch_psg.py` and `python scripts/eval_slpdb_psg.py`
+- Start local NAS web console (`:8788`): `miband-sync web-console --host 127.0.0.1 --port 8788`
 
-## Non-Destructive Scope & Honest Hardware Boundaries
+## Honest Scope & Audit Boundary
 
-- **100% non-destructive & reversible**: Runs exclusively on stock Mi Band 11 firmware (`4.100.161`). Re-pairing with the official Mi Fitness app restores factory state.
-- **Hardware/firmware limits documented openly**: Standard Mi Band 11 has no built-in GNSS (handled via on-demand phone Connected-GPS or planned ESP32-C3 10Hz pod); stock firmware omits sleep stages for `<3h` naps; Vela exposes 20Hz 3-axis accelerometer only (no gyroscope callback); `@system.interconnect` payload ceiling is ~2 KB (enforced `<1,750 B`).
-- Calibrated specifically for Xiaomi Smart Band 11 (`miwear.watch.q66cn`, firmware `4.100.161`), not a generic multi-vendor wearable framework.
+- **100% non-destructive & reversible**: Runs on stock Mi Band 11 firmware (`4.100.161`, N=1 longitudinal tuning); future firmware OTAs could change undocumented binary layouts.
+- **Internal engineering verification**: All unit tests (`185 passed`), internal fresh-context AI review cycles, and PhysioNet offline benchmarks are author-run and reproducible from source — **not an external third-party clinical or institutional audit**.
 
 ## Documentation
 
 - [README (English)](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/README.md)
 - [README (中文完整版)](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/README.zh-CN.md)
-- [AI Agent Closed Loop & 3-Tool MCP Spec](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/docs/AI_AGENT_CLOSED_LOOP.md)
-- [Dual Clinical PSG Validation Report (Walch N=31 + SLPDB N=18 Apnea)](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/docs/PSG_VALIDATION_REPORT.md)
+- [Dual Clinical PSG Validation Report (Walch N=31 + SLPDB N=18)](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/docs/PSG_VALIDATION_REPORT.md)
+- [AI Agent Closed Loop & 3-Tool MCP Governance Spec](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/docs/AI_AGENT_CLOSED_LOOP.md)
+- [Battery Optimization & Dual-Tier Adaptive SpO2 Report](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/docs/BATTERY_OPTIMIZATION_REPORT.md)
+- [Pro Sports Science Algorithms Reference](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/docs/PRO_SPORTS_ALGORITHMS.md)
+- [Real-World Merge & Calibration Casebook (Anonymized)](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/docs/REAL_WORLD_MERGE_AND_CALIBRATION_CASES.md)
 - [Android Bridge & Health Connect v2 Spec](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/docs/ANDROID_BRIDGE_SPEC.md)
-- [Battery Optimization & SpO2 Audit Report](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/docs/BATTERY_OPTIMIZATION_REPORT.md)
-- [Full Development Log (v1.0 → v2.2.0)](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/DEV_LOG.md)
+- [Full 22-Stage Development Log (`v1.0 → v2.5.0`)](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/DEV_LOG.md)

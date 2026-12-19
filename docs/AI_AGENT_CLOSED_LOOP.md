@@ -22,7 +22,7 @@ flowchart LR
     Statebar -->|"Live Context & Active States"| Reasoner
     SQLite -->|"4-State Wrist / PC Presence / Away"| Guard["6-Layer Defense-in-Depth Guardrails"]
     Reasoner -->|"Structured JSON Action"| Guard
-    Guard -->|"Allowed: desk_alert -> mobile_outbox.json"| Phone["Android SPPv2 Bridge (v1.4.14)"]
+    Guard -->|"Allowed: desk_alert -> mobile_outbox.json"| Phone["Android SPPv2 Bridge (android-bridge/ · NAS direct fallback)"]
     Phone -->|"Native Wrist Alert + RPK Launch"| Band
     Guard -->|"Optional Webhook"| Agent["Companion Agent / Mind-Runtime (:8881)"]
     Guard -->|"Episodic Receipt Writeback"| MRMem
