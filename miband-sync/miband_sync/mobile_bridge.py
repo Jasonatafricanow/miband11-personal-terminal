@@ -1670,6 +1670,7 @@ def record_mobile_heartbeat_and_poll_outbox(
     _append_battery_history_if_needed(config.data_dir, rec, tzinfo=config.tzinfo)
 
     commands: list[dict[str, Any]] = []
+    spo2_status: dict[str, Any] | None = None
     if rec["connected"]:
         local_day = datetime.now(config.tzinfo).strftime("%Y-%m-%d")
         binfo = store.classify_band_activity_state(config.device_id)
@@ -1725,34 +1726,23 @@ def record_mobile_heartbeat_and_poll_outbox(
                 }
             )
 
-        # 2. Evaluate SmartSpO2 rest-window transitions + Stuck-ALL_DAY self-healing guard
+        # 2. Evaluate adaptive dual-tier SmartSpO2 transitions + Stuck-ALL_DAY self-healing guard
         state_store = AutoPushStateStore(config.data_dir / "auto_push_state.json")
         coord = AutoPushCoordinator(state_store)
-        spo2_sched = SmartSpo2Scheduler(coord)
-        if spo2_sched.window_open and spo2_sched.should_close_window(now_wall=now_ts):
-            spo2_sched.mark_closed(now_wall=now_ts)
-            commands.append({"type": "set_spo2_mode", "mode": 0, "reason": "window_elapsed"})
-        elif not spo2_sched.window_open:
-            # Self-healing guard: if NAS believes SpO2 is OFF yet the band keeps emitting
-            # 10-min readings (>=2 readings in last 25m, after a closed window), force mode=0!
-            recent_spo2_cnt = store.count_recent_spo2_samples(
-                config.device_id, window_min=25, now_ms=int(now_ts * 1000)
+        try:
+            from .smart_spo2 import evaluate_mobile_spo2_step
+
+            spo2_cmds, spo2_status = evaluate_mobile_spo2_step(
+                store,
+                config,
+                coord,
+                binfo,
+                pc,
+                now_ts=now_ts,
             )
-            spo2_meta = coord.get_meta_section(SmartSpo2Scheduler.META_KEY)
-            last_rec_close = float(spo2_meta.get("lastRecoveryCloseAt") or 0.0)
-            since_last_done = (now_ts - spo2_sched.last_done_at) if spo2_sched.last_done_at > 0 else 9999.0
-            if recent_spo2_cnt >= 2 and since_last_done >= 300.0 and (now_ts - last_rec_close) >= 180.0:
-                spo2_meta["lastRecoveryCloseAt"] = round(now_ts, 1)
-                coord.set_meta_section(SmartSpo2Scheduler.META_KEY, spo2_meta)
-                commands.append({"type": "set_spo2_mode", "mode": 0, "reason": "stuck_all_day_guard"})
-            elif getattr(config, "mobile_smart_spo2_enabled", True):
-                last_sp_ms = store.get_latest_spo2_ts_ms(config.device_id)
-                ok_open, reason = spo2_sched.should_open_window(
-                    binfo, pc, latest_spo2_ts_ms=last_sp_ms, now_wall=now_ts
-                )
-                if ok_open:
-                    spo2_sched.mark_opened(now_wall=now_ts)
-                    commands.append({"type": "set_spo2_mode", "mode": 2, "durationSec": 240, "reason": reason})
+            commands.extend(spo2_cmds)
+        except Exception as exc:
+            logger.warning("Mobile SmartSpO2 check error: %s", exc)
 
         # 2.5 Evaluate live circadian guardrails (02:30 focus cutoff + post-allnighter anti-noon lock-in)
         if alert is None and getattr(config, "circadian_guard_enabled", True):
@@ -1832,11 +1822,14 @@ def record_mobile_heartbeat_and_poll_outbox(
         except Exception as exc:
             logger.warning("Mobile outbox pop failed: %s", exc)
 
-    return {
+    out_hb: dict[str, Any] = {
         "ok": True,
         "mobileHost": rec,
         "commands": commands,
     }
+    if spo2_status is not None:
+        out_hb["spo2Scheduler"] = spo2_status
+    return out_hb
 
 
 def append_mobile_timeline_events(config: Config, events: list[dict[str, Any]]) -> dict[str, Any]:

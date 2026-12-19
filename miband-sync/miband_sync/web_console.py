@@ -15,6 +15,7 @@ import base64
 import hmac
 import json
 import logging
+import math
 import os
 import urllib.parse
 from dataclasses import asdict
@@ -216,6 +217,13 @@ def make_console_handler(config: Config, store: HealthRawStore):
                 bstate = store.classify_band_activity_state(config.device_id)
                 pc = load_pc_presence(config.data_dir)
                 coach = DeskCoach(config.data_dir)
+                spo2_snap: dict[str, Any] | None = None
+                try:
+                    from .smart_spo2 import get_spo2_scheduler_readonly_summary
+
+                    spo2_snap = get_spo2_scheduler_readonly_summary(config)
+                except Exception as exc:
+                    logger.debug("Skipping spo2Scheduler on /api/desk-status: %s", exc)
                 self._send_json(
                     200,
                     {
@@ -223,6 +231,7 @@ def make_console_handler(config: Config, store: HealthRawStore):
                         "bandState": bstate,
                         "pcPresence": pc,
                         "coachState": coach.snapshot(),
+                        "spo2Scheduler": spo2_snap,
                     },
                 )
                 return
@@ -318,6 +327,28 @@ def make_console_handler(config: Config, store: HealthRawStore):
                     return
                 day_str = (qs.get("date") or [""])[0].strip()
                 self._send_json(200, build_day_activity_timeline(store, config, date_str=day_str))
+                return
+
+            if path == "/api/mobile/spo2/status":
+                if not self._check_mobile_auth():
+                    self._send_json(401, {"ok": False, "error": "unauthorized"})
+                    return
+                try:
+                    from .smart_spo2 import get_spo2_scheduler_status
+
+                    force_r = (qs.get("refresh") or ["0"])[0] in ("1", "true", "True")
+                    self._send_json(
+                        200,
+                        get_spo2_scheduler_status(
+                            store,
+                            config,
+                            force_eval=force_r,
+                            min_force_gap_sec=30.0 if force_r else 0.0,
+                        ),
+                    )
+                except Exception as exc:
+                    logger.warning("GET /api/mobile/spo2/status error: %s", exc)
+                    self._send_json(500, {"ok": False, "error": "internal_error"})
                 return
 
             if path.startswith("/api/mobile/band/artifact/"):
@@ -592,6 +623,42 @@ def make_console_handler(config: Config, store: HealthRawStore):
                 if path == "/api/mobile/timeline/events":
                     evs = body.get("events") if isinstance(body.get("events"), list) else [body]
                     self._send_json(200, append_mobile_timeline_events(config, evs))
+                    return
+
+                if path == "/api/mobile/spo2/mode":
+                    if not isinstance(body, dict):
+                        self._send_json(400, {"ok": False, "error": "JSON object required"})
+                        return
+                    from .smart_spo2 import set_spo2_manual_mode
+
+                    mode_s = str(body.get("mode") or "").strip()
+                    raw_hours = body.get("hours")
+                    if isinstance(raw_hours, bool):
+                        self._send_json(400, {"ok": False, "error": "invalid hours"})
+                        return
+                    try:
+                        dur_h = float(raw_hours if raw_hours is not None else 48.0)
+                    except (TypeError, ValueError):
+                        self._send_json(400, {"ok": False, "error": "invalid hours"})
+                        return
+                    if not math.isfinite(dur_h) or dur_h <= 0.0:
+                        self._send_json(400, {"ok": False, "error": "hours must be a finite positive number"})
+                        return
+                    note_s = str(body.get("note") or "")
+                    raw_clear = body.get("clearAuto", True)
+                    if isinstance(raw_clear, str):
+                        clear_a = raw_clear.strip().lower() not in ("0", "false", "no", "off")
+                    else:
+                        clear_a = bool(raw_clear)
+                    res = set_spo2_manual_mode(
+                        store,
+                        config,
+                        mode=mode_s,
+                        duration_hours=dur_h,
+                        note=note_s,
+                        clear_auto=clear_a,
+                    )
+                    self._send_json(200 if res.get("ok") else 400, res)
                     return
 
                 if path == "/api/mobile/sleep/calibrate":
