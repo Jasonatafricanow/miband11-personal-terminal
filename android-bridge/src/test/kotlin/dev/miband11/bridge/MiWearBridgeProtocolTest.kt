@@ -2,6 +2,7 @@ package dev.miband11.bridge
 
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -411,5 +412,63 @@ class MiWearBridgeProtocolTest {
             assertTrue(rawReply!!.toString(Charsets.UTF_8).contains("com.xiaomi.miwear.breath"))
         }
         bandThread.join(500)
+    }
+
+    @Test
+    fun incrementalActivitySkipPolicyProtectsGrowingChunksManualSamplesAndSleep() {
+        fun makeFid(tsSec: Long, fileType: Int, subtype: Int, detailType: Int, version: Int = 4): ActivityFileId {
+            val flags = ((fileType and 1) shl 7) or ((subtype and 0x1F) shl 2) or (detailType and 0x03)
+            val raw = ByteBuffer.allocate(7).order(ByteOrder.LITTLE_ENDIAN)
+                .putInt(tsSec.toInt())
+                .put(32)
+                .put(version.toByte())
+                .put(flags.toByte())
+                .array()
+            return ActivityFileId(raw, tsSec, 32, version, fileType, subtype, detailType)
+        }
+
+        val nowSec = 1_797_650_000L
+        // 1. DailySummary (0,0,1) must NEVER be skipped even when archived long after tsSec
+        val dailySummary = makeFid(nowSec - 10 * 3600L, 0, 0, 1, version = 5)
+        assertFalse(MiWearSppSession.shouldSkipArchivedFile(dailySummary, true, emptySet(), nowSec))
+
+        // 2. DailyDetails (0,0,0): MUST verify archive CAPTURE age (archivedAtSec - fid.tsSec >= 1h),
+        //    so a stale partial snapshot captured 5 min after fid.tsSec is NEVER skipped even 90 min later!
+        val liveDd = makeFid(nowSec - 600L, 0, 0, 0)
+        val recentDd = makeFid(nowSec - 4_000L, 0, 0, 0)
+        val oldDd = makeFid(nowSec - 5_400L, 0, 0, 0) // started 90 min ago
+        val recentHexes = setOf(MiWearCrypto.bytesToHex(liveDd.raw), MiWearCrypto.bytesToHex(recentDd.raw))
+        // Stale early capture (captured only 5 min after chunk opened) -> MUST NOT skip!
+        assertFalse(MiWearSppSession.shouldSkipArchivedFile(oldDd, true, recentHexes, oldDd.tsSec + 300L))
+        assertFalse(MiWearSppSession.shouldSkipArchivedFile(oldDd, false, recentHexes, oldDd.tsSec + 300L))
+        // Complete capture (captured 70 min after chunk opened) -> safe to skip when not in newest 2
+        assertTrue(MiWearSppSession.shouldSkipArchivedFile(oldDd, true, recentHexes, oldDd.tsSec + 4_200L))
+        assertFalse(MiWearSppSession.shouldSkipArchivedFile(recentDd, true, recentHexes, recentDd.tsSec + 4_200L))
+        // Un-uploaded (null archive time) -> NEVER skip
+        assertFalse(MiWearSppSession.shouldSkipArchivedFile(oldDd, true, recentHexes, null))
+
+        // 3. SleepDetails (0,8,1): fid.tsSec is sleep START -> stale mid-sleep capture (3h after start)
+        //    MUST NOT be skipped even 15h later; only skip when captured >=14h after sleep start!
+        val sleepFid = makeFid(nowSec - 15 * 3600L, 0, 8, 1, version = 6)
+        assertFalse(MiWearSppSession.shouldSkipArchivedFile(sleepFid, true, recentHexes, sleepFid.tsSec + 3 * 3600L))
+        assertFalse(MiWearSppSession.shouldSkipArchivedFile(sleepFid, false, recentHexes, sleepFid.tsSec + 3 * 3600L))
+        assertTrue(MiWearSppSession.shouldSkipArchivedFile(sleepFid, true, recentHexes, sleepFid.tsSec + 14 * 3600L))
+        assertTrue(MiWearSppSession.shouldSkipArchivedFile(sleepFid, false, recentHexes, sleepFid.tsSec + 14 * 3600L))
+
+        // 4. MANUAL_SAMPLES (0,6,0) and SLEEP_STAGES (0,3,0) MUST NEVER be skipped (reused midnight fid / growing)
+        val manualSamples = makeFid(nowSec - 24 * 3600L, 0, 6, 0, version = 1)
+        val sleepStages = makeFid(nowSec - 5 * 3600L, 0, 3, 0, version = 1)
+        assertFalse(MiWearSppSession.shouldSkipArchivedFile(manualSamples, false, recentHexes, nowSec))
+        assertFalse(MiWearSppSession.shouldSkipArchivedFile(sleepStages, false, recentHexes, nowSec))
+
+        // 5. Finished TYPE_SPORTS (1, 0x16, 0/1/2) is immutable once uploaded & archived
+        val sportDet = makeFid(nowSec - 1_800L, 1, 0x16, 0, version = 9)
+        assertTrue(MiWearSppSession.shouldSkipArchivedFile(sportDet, true, recentHexes, nowSec - 600L))
+        assertFalse(MiWearSppSession.shouldSkipArchivedFile(sportDet, true, recentHexes, null))
+
+        // 6. Safe ACK guard keeps newest <20m DailyDetails un-acked even when today window is full
+        val newestHex = MiWearCrypto.bytesToHex(liveDd.raw)
+        assertFalse(MiWearSppSession.isSafeToAckArchived(liveDd, true, newestHex, todayFull = true, nowSec = nowSec))
+        assertTrue(MiWearSppSession.isSafeToAckArchived(oldDd, true, newestHex, todayFull = false, nowSec = nowSec))
     }
 }

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "miband-sync"
-version = "2.2.0"
+version = "2.4.0"
 description = "Dual-path Mi Band 11 local health data collector (NAS BLE + Gadgetbridge DB fallback) for nutrition-tracker-mcp and Statebar."
 readme = "README.md"
 requires-python = ">=3.10"

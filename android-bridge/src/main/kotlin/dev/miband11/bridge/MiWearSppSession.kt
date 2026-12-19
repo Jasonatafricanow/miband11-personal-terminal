@@ -45,6 +45,7 @@ class MiWearSppSession(
 
     private val decoder = V2StreamDecoder()
     private val activityAssembler = ActivityChunkAssembler()
+    private val assemblerLock = Any()
     private val txLock = Any()
     private val seqGen = AtomicInteger(0)
     private val running = AtomicBoolean(false)
@@ -141,6 +142,14 @@ class MiWearSppSession(
         return list
     }
 
+    data class ActivityBatchResult(
+        val files: List<Pair<ActivityFileId, ByteArray>>,
+        val todayCount: Int,
+        val pastCount: Int,
+        val skippedCount: Int,
+        val ackedSkippedCount: Int,
+    )
+
     /**
      * Fetch one page of Today (and optionally Past) activity `.bin` files.
      * Caller MUST upload returned files to NAS `POST /api/mobile/band/raw-bin` first, and only
@@ -149,7 +158,23 @@ class MiWearSppSession(
     fun fetchActivityBatch(
         timeoutMs: Long = 12_000L,
         includePast: Boolean = true,
-    ): List<Pair<ActivityFileId, ByteArray>> {
+    ): List<Pair<ActivityFileId, ByteArray>> =
+        fetchActivityBatchWithSkip(timeoutMs = timeoutMs, includePast = includePast).files
+
+    /**
+     * Incremental activity batch fetch mirroring Python `xiaomi_v2.py` `skip_existing_past`:
+     * skips files already fetched on an earlier page of this sync (`alreadyHandledHexes`) and
+     * allowlisted immutable files whose archived copy was captured AFTER immutability age
+     * (`uploadedArchiveTimeSec`), pacing ACKs (50 ms) so band flash commits cleanly.
+     */
+    fun fetchActivityBatchWithSkip(
+        timeoutMs: Long = 12_000L,
+        includePast: Boolean = true,
+        alreadyHandledHexes: MutableSet<String> = mutableSetOf(),
+        uploadedArchiveTimeSec: (ByteArray) -> Long? = { null },
+        ackSkippedArchived: Boolean = false,
+        nowSec: Long = System.currentTimeMillis() / 1000L,
+    ): ActivityBatchResult {
         val todayFut = CompletableFuture<List<ActivityFileId>>()
         fetchTodayFuture = todayFut
         sendCommand(MiWearProto.encodeHealthFetchToday(0), encrypted = true)
@@ -164,22 +189,98 @@ class MiWearSppSession(
             emptyList()
         }
 
+        val todayHexes = todayIds.map { MiWearCrypto.bytesToHex(it.raw) }.toSet()
+        val todayFull = todayIds.size >= 10
+        val todayDailySorted = todayIds
+            .filter { it.fileType == 0 && it.subtype == 0 && it.detailType == 0 }
+            .sortedBy { it.tsSec }
+        val recentTodayDailyHexes = todayDailySorted.takeLast(2).map { MiWearCrypto.bytesToHex(it.raw) }.toSet()
+        val newestLiveDailyHex = todayDailySorted.lastOrNull()?.let { MiWearCrypto.bytesToHex(it.raw) }
+
         val seen = LinkedHashSet<String>()
-        val orderedIds = buildList {
-            for (fid in todayIds + pastIds) {
-                val hex = MiWearCrypto.bytesToHex(fid.raw)
-                if (seen.add(hex)) add(fid)
+        val queue = mutableListOf<ActivityFileId>()
+        val skippedToAck = mutableListOf<ActivityFileId>()
+        var skippedCount = 0
+
+        for (fid in todayIds + pastIds) {
+            val hex = MiWearCrypto.bytesToHex(fid.raw)
+            if (!seen.add(hex)) continue
+            if (hex in alreadyHandledHexes) {
+                skippedCount += 1
+                continue
+            }
+            val isToday = hex in todayHexes
+            if (shouldSkipArchivedFile(
+                    fid = fid,
+                    isToday = isToday,
+                    recentTodayDailyHexes = recentTodayDailyHexes,
+                    uploadedArchiveTimeSec = uploadedArchiveTimeSec(fid.raw),
+                )
+            ) {
+                skippedCount += 1
+                alreadyHandledHexes.add(hex)
+                if (ackSkippedArchived && isSafeToAckArchived(
+                        fid = fid,
+                        isToday = isToday,
+                        newestLiveDailyHex = newestLiveDailyHex,
+                        todayFull = todayFull,
+                        nowSec = nowSec,
+                    )
+                ) {
+                    skippedToAck.add(fid)
+                }
+                continue
+            }
+            queue.add(fid)
+        }
+
+        var ackedSkippedCount = 0
+        for (fid in skippedToAck) {
+            sendCommand(MiWearProto.encodeHealthAckFile(fid.raw), encrypted = true)
+            ackedSkippedCount += 1
+            try {
+                Thread.sleep(ACK_PACING_MS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                break
             }
         }
+
         val files = mutableListOf<Pair<ActivityFileId, ByteArray>>()
-        for (fid in orderedIds) {
+        for (fid in queue) {
             val fFut = CompletableFuture<Pair<ActivityFileId, ByteArray>>()
-            activityFileFuture = fFut
-            sendCommand(MiWearProto.encodeHealthRequestFile(fid.raw), encrypted = true)
-            val downloaded = runCatching { fFut.get(timeoutMs, TimeUnit.MILLISECONDS) }.getOrNull()
-            if (downloaded != null) files.add(downloaded)
+            val downloaded = try {
+                synchronized(assemblerLock) {
+                    activityAssembler.reset()
+                    activityFileFuture = fFut
+                }
+                sendCommand(MiWearProto.encodeHealthRequestFile(fid.raw), encrypted = true)
+                runCatching { fFut.get(timeoutMs, TimeUnit.MILLISECONDS) }.getOrNull()
+            } finally {
+                synchronized(assemblerLock) {
+                    if (activityFileFuture === fFut) {
+                        activityFileFuture = null
+                    }
+                }
+            }
+            if (downloaded != null) {
+                val rxHex = MiWearCrypto.bytesToHex(downloaded.first.raw)
+                alreadyHandledHexes.add(rxHex)
+                if (!downloaded.first.raw.contentEquals(fid.raw)) {
+                    onDiagnosticLog?.invoke(
+                        "Activity file mismatch: requested=${MiWearCrypto.bytesToHex(fid.raw)} received=$rxHex",
+                    )
+                }
+                files.add(downloaded)
+            }
         }
-        return files
+        return ActivityBatchResult(
+            files = files,
+            todayCount = todayIds.size,
+            pastCount = pastIds.size,
+            skippedCount = skippedCount,
+            ackedSkippedCount = ackedSkippedCount,
+        )
     }
 
     /** Safe ACK: only call on archived chunks (>20m old) AFTER NAS confirms persistence. */
@@ -189,6 +290,12 @@ class MiWearSppSession(
             val isLiveDaily = fid.fileType == 0 && fid.subtype == 0 && fid.detailType == 0 && (nowSec - fid.tsSec) < 1200L
             if (isLiveDaily) continue
             sendCommand(MiWearProto.encodeHealthAckFile(fid.raw), encrypted = true)
+            try {
+                Thread.sleep(ACK_PACING_MS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                break
+            }
         }
     }
 
@@ -509,8 +616,11 @@ class MiWearSppSession(
             body = k.decryptV2(body)
         }
         if (frame.channel == MiWearV2Frame.CHANNEL_ACTIVITY) {
-            val assembled = activityAssembler.addChunk(body)
-            if (assembled != null) activityFileFuture?.complete(assembled)
+            val pair = synchronized(assemblerLock) {
+                val assembled = activityAssembler.addChunk(body)
+                if (assembled != null) assembled to activityFileFuture else null
+            }
+            pair?.second?.complete(pair.first)
             return
         }
         if (frame.channel != MiWearV2Frame.CHANNEL_PROTOBUF) return
@@ -672,5 +782,58 @@ class MiWearSppSession(
         running.set(false)
         runCatching { transport.close() }
         readerThread?.interrupt()
+    }
+
+    companion object {
+        internal const val DAILY_DETAILS_IMMUTABLE_AGE_SEC = 3_600L
+        internal const val SLEEP_IMMUTABLE_AGE_SEC = 14L * 3_600L
+        private const val ACK_PACING_MS = 50L
+
+        /**
+         * Strict allowlist skip policy based on archive CAPTURE age (`uploadedArchiveTimeSec - fid.tsSec`),
+         * never current wall clock alone:
+         * - Prevents skipping & permanently ACKing a stale early snapshot of a still-growing DailyDetails or SleepDetails file.
+         * - Never skips DailySummary (0,0,1), MANUAL_SAMPLES (0,6,0 which reuses midnight fid for incremental batches),
+         *   SLEEP_STAGES (0,3,*), HR_ALERT (0,9,0), or unknown future file types.
+         */
+        internal fun shouldSkipArchivedFile(
+            fid: ActivityFileId,
+            isToday: Boolean,
+            recentTodayDailyHexes: Set<String>,
+            uploadedArchiveTimeSec: Long?,
+        ): Boolean {
+            if (uploadedArchiveTimeSec == null || fid.tsSec <= 0L) return false
+            val capturedAgeSec = uploadedArchiveTimeSec - fid.tsSec
+            // 1) Completed TYPE_SPORTS (fileType=1): band only emits after workout finish; never mutates once archived (>12B)
+            if (fid.fileType == 1) return true
+            // 2) DailyDetails v4 (0,0,0): only immutable when the archived copy itself was captured >= 1h after chunk start
+            if (fid.fileType == 0 && fid.subtype == 0 && fid.detailType == 0) {
+                if (capturedAgeSec < DAILY_DETAILS_IMMUTABLE_AGE_SEC) return false
+                if (isToday && MiWearCrypto.bytesToHex(fid.raw) in recentTodayDailyHexes) return false
+                return true
+            }
+            // 3) SleepDetails v6 (0,8,*): fid.tsSec is sleep START; only immutable when captured >= 14h after sleep start
+            if (fid.fileType == 0 && fid.subtype == 8) {
+                return capturedAgeSec >= SLEEP_IMMUTABLE_AGE_SEC
+            }
+            return false
+        }
+
+        internal fun isSafeToAckArchived(
+            fid: ActivityFileId,
+            isToday: Boolean,
+            newestLiveDailyHex: String?,
+            todayFull: Boolean,
+            nowSec: Long,
+        ): Boolean {
+            if (fid.tsSec <= 0L) return false
+            val ageSec = nowSec - fid.tsSec
+            if (!isToday) return ageSec >= 1_800L
+            val hex = MiWearCrypto.bytesToHex(fid.raw)
+            if (hex == newestLiveDailyHex) {
+                return todayFull && ageSec >= 1_200L
+            }
+            return ageSec >= if (todayFull) 1_200L else 1_800L
+        }
     }
 }
