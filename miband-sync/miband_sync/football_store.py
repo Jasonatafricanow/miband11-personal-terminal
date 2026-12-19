@@ -2819,6 +2819,51 @@ def compute_28d_load_trend(
     }
 
 
+_INBOX_SHADOW_LOCK = threading.Lock()
+# Maps (resolved_db_path_lower, resolved_file_path_lower) ->
+#   (shadowed_sid, winner_sid, shadowed_hr_rank, has_raw_store, hr_watermark)
+# Avoids re-parsing lower-rank inbox GPX files on every /api/data poll once a higher-rank match (e.g. FIT)
+# has canonically superseded them, while auto-invalidating on file change, winner deletion, winner HR downgrade,
+# raw_store becoming available, or new Band HR arriving in health_raw.db for an HR-less/1-min winner.
+_INBOX_SHADOW_CACHE: dict[tuple[str, str], tuple[str, str, int, bool, tuple[int, int]]] = {}
+
+
+def _band_hr_watermark(
+    raw_store: HealthRawStore | None,
+    device_id: str,
+    start_ts_ms: int,
+    end_ts_ms: int,
+) -> tuple[int, int]:
+    """Cheap indexed Band HR row-count watermark `(sws_hr_cnt, act_hr_cnt)` over `[start, end] ± 2 min`."""
+    if raw_store is None or not device_id or start_ts_ms <= 0 or end_ts_ms <= start_ts_ms:
+        return (0, 0)
+    st_s = max(0, int(start_ts_ms // 1000) - 120)
+    en_s = int(end_ts_ms // 1000) + 120
+    try:
+        with raw_store._connect() as conn:
+            c1 = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) FROM sport_workout_samples
+                    WHERE device_id = ? AND ts_sec BETWEEN ? AND ? AND heart_rate IS NOT NULL
+                    """,
+                    (device_id, st_s, en_s),
+                ).fetchone()[0]
+            )
+            c2 = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) FROM activity_minutes
+                    WHERE device_id = ? AND ts_ms BETWEEN ? AND ? AND heart_rate IS NOT NULL
+                    """,
+                    (device_id, max(0, int(start_ts_ms) - 120_000), int(end_ts_ms) + 120_000),
+                ).fetchone()[0]
+            )
+            return (c1, c2)
+    except Exception:
+        return (-1, -1)
+
+
 def scan_football_inbox(
     inbox_dir: Path,
     fb_store: FootballStore,
@@ -2833,6 +2878,8 @@ def scan_football_inbox(
     if not inbox_dir.is_dir():
         return []
     imported: list[dict[str, Any]] = []
+    db_key = str(fb_store.db_path.resolve()).lower()
+    has_raw = raw_store is not None and bool(device_id)
     seen_files: set[str] = set()
     inbox_files: list[Path] = []
     for p in sorted(list(inbox_dir.glob("*.gpx")) + list(inbox_dir.glob("*.fit")) + list(inbox_dir.glob("*.FIT"))):
@@ -2842,6 +2889,7 @@ def scan_football_inbox(
             inbox_files.append(p)
     for p in inbox_files:
         try:
+            file_key = str(p.resolve()).lower()
             raw = p.read_bytes()
             is_fit = p.suffix.lower() == ".fit" or (len(raw) >= 12 and raw[8:12] == b".FIT")
             prefix = "fit_" if is_fit else "gpx_"
@@ -2849,8 +2897,33 @@ def scan_football_inbox(
             existing = fb_store.get_match_by_session_id(sid)
             if existing is not None:
                 # Re-check HR-less OR 1-min-fallback existing matches once 1 Hz band HR arrives in health_raw.db
-                if _match_hr_rank(existing) >= 3 or raw_store is None or not device_id:
+                if _match_hr_rank(existing) >= 3 or not has_raw:
                     continue
+            else:
+                with _INBOX_SHADOW_LOCK:
+                    shadow = _INBOX_SHADOW_CACHE.get((db_key, file_key))
+                if shadow is not None and shadow[0] == sid:
+                    _, winner_sid, shadowed_hr_rank, cached_has_raw, cached_wm = shadow
+                    winner = fb_store.get_match_by_session_id(winner_sid)
+                    can_skip = False
+                    if winner is not None:
+                        w_hr = _match_hr_rank(winner)
+                        if w_hr >= 3:
+                            can_skip = True
+                        elif not has_raw:
+                            can_skip = w_hr >= shadowed_hr_rank
+                        elif cached_has_raw and w_hr >= shadowed_hr_rank and cached_wm != (-1, -1):
+                            cur_wm = _band_hr_watermark(
+                                raw_store,
+                                device_id,
+                                int(winner.get("start_ts_ms") or 0),
+                                int(winner.get("end_ts_ms") or 0),
+                            )
+                            can_skip = cur_wm == cached_wm
+                    if can_skip:
+                        continue
+                    with _INBOX_SHADOW_LOCK:
+                        _INBOX_SHADOW_CACHE.pop((db_key, file_key), None)
             ex_title = str(existing["title"]) if existing is not None and existing.get("title") else ""
             ex_geo = (existing.get("geo") or {}) if existing is not None else {}
             pitch_ov = float(ex_geo["pitch_len_m"]) if ex_geo.get("calibrated") and ex_geo.get("pitch_len_m") else None
@@ -2889,7 +2962,30 @@ def scan_football_inbox(
                 pass
             saved = fb_store.upsert_match(rec, raw_bytes=raw, filename=p.name, raw_store=raw_store, device_id=device_id)
             if saved.get("session_id") == rec["session_id"]:
+                with _INBOX_SHADOW_LOCK:
+                    _INBOX_SHADOW_CACHE.pop((db_key, file_key), None)
                 imported.append(saved)
+            elif saved.get("session_id"):
+                wm = (
+                    _band_hr_watermark(
+                        raw_store,
+                        device_id,
+                        int(saved.get("start_ts_ms") or 0),
+                        int(saved.get("end_ts_ms") or 0),
+                    )
+                    if has_raw and _match_hr_rank(saved) < 3
+                    else (0, 0)
+                )
+                with _INBOX_SHADOW_LOCK:
+                    if len(_INBOX_SHADOW_CACHE) >= 2048:
+                        _INBOX_SHADOW_CACHE.clear()
+                    _INBOX_SHADOW_CACHE[(db_key, file_key)] = (
+                        sid,
+                        str(saved["session_id"]),
+                        _match_hr_rank(rec),
+                        has_raw,
+                        wm,
+                    )
         except Exception as exc:
             logger.warning("Failed to ingest football inbox file %s: %s", p.name, exc)
             continue

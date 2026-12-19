@@ -1432,5 +1432,506 @@ def test_v3_dual_watch_merge_backfill_cross52m_and_brage_windows(tmp_path: Path)
     assert dec_sleep["wrist_body"].count("（") == dec_sleep["wrist_body"].count("）")  # Clean, no mid-paren truncation!
 
 
+def test_v3_seal_polish_dedup_shadow_cache_and_personal_hrr(tmp_path: Path, monkeypatch) -> None:
+    """Regression guards for post-v3 audit deferred items:
+    1) Non-football reverse-order FIT-first + Mi-Band-second dual-watch sessions merge into 1 session (no 2x TRIMP)
+       for both <=10s and >10s start offsets, while keeping separate consecutive workouts distinct.
+    2) scan_football_inbox skips re-parsing GPX files already shadowed by a higher-rank canonical match (e.g. FIT),
+       and auto-invalidates on winner deletion or inbox file content update.
+    3) Direct /api/upload-gpx, /api/mobile/sports/upload-track, and /api/quick-match honor personal (hr_rest, hr_max).
+    """
+    import re
+    from dataclasses import replace
+    from zoneinfo import ZoneInfo
+
+    import miband_sync.football_store as fb_mod
+    from miband_sync.football_bridge import collect_multisport_load_sessions
+    from miband_sync.football_store import (
+        FootballStore,
+        _bannister_trimp,
+        analyze_gpx_bytes,
+        compute_28d_load_trend,
+        scan_football_inbox,
+    )
+    from miband_sync.raw_store import ActivityMinuteRow, DailySummaryRow, SportWorkoutRow, SportWorkoutSampleRow
+
+    tz = ZoneInfo("Asia/Shanghai")
+
+    # 1) Non-football reverse-order dual-watch run: FR935 FIT (file_subtype=0, HR-less) uploaded BEFORE Mi Band (subtype=8, 1Hz HR)
+    cfg_run = replace(Config.from_env(tmp_path / "run_dedup"), device_id="dev_run", timezone="Asia/Shanghai")
+    raw_run = HealthRawStore(cfg_run.data_dir / "health_raw.db")
+    t_run = int(datetime(2026, 12, 18, 8, 0, 0, tzinfo=tz).timestamp())
+    # 1a) Start offset +5s (inside list_sport_workout_samples ±10s window)
+    raw_run.upsert_sport_workouts(
+        [
+            SportWorkoutRow(
+                device_id="dev_run",
+                start_ts_ms=(t_run + 5) * 1000,
+                end_ts_ms=(t_run + 1205) * 1000,
+                duration_sec=1200,
+                file_subtype=0,
+                exercise_type="running",
+                title="FR935 户外路跑",
+                distance_m=3840,
+                hr_avg=None,
+                has_gps=1,
+                source="garmin_935_fit",
+            ),
+            SportWorkoutRow(
+                device_id="dev_run",
+                start_ts_ms=t_run * 1000,
+                end_ts_ms=(t_run + 1200) * 1000,
+                duration_sec=1200,
+                file_subtype=8,
+                exercise_type="running",
+                title="手环跑步",
+                hr_avg=158,
+                hr_max=170,
+                has_gps=0,
+                source="mobile_spp",
+            ),
+        ]
+    )
+    raw_run.upsert_sport_workout_samples(
+        [
+            SportWorkoutSampleRow(
+                device_id="dev_run",
+                workout_start_ms=(t_run + 5) * 1000,
+                ts_sec=t_run + 5 + k,
+                speed_mps=3.2,
+                cadence_spm=172,
+                source="garmin_935_fit",
+            )
+            for k in range(1200)
+        ]
+        + [
+            SportWorkoutSampleRow(
+                device_id="dev_run",
+                workout_start_ms=t_run * 1000,
+                ts_sec=t_run + k,
+                heart_rate=158,
+                steps=3,
+                cadence_spm=170,
+                speed_mps=0.0,
+                is_stationary=1,  # Band ZUPT false stationary MUST NOT wipe Garmin FR935 moving speed!
+                source="mobile_spp",
+            )
+            for k in range(1200)
+        ]
+    )
+    # 1b) Second dual-watch run on next day with 25s start offset (outside ±10s tolerance!)
+    t_run2 = int(datetime(2026, 12, 19, 8, 0, 0, tzinfo=tz).timestamp())
+    raw_run.upsert_sport_workouts(
+        [
+            SportWorkoutRow(
+                device_id="dev_run",
+                start_ts_ms=(t_run2 + 25) * 1000,
+                end_ts_ms=(t_run2 + 1225) * 1000,
+                duration_sec=1200,
+                file_subtype=0,
+                exercise_type="running",
+                title="FR935 晨跑2",
+                distance_m=3600,
+                hr_avg=None,
+                has_gps=1,
+                source="garmin_935_fit",
+            ),
+            SportWorkoutRow(
+                device_id="dev_run",
+                start_ts_ms=t_run2 * 1000,
+                end_ts_ms=(t_run2 + 1200) * 1000,
+                duration_sec=1200,
+                file_subtype=8,
+                exercise_type="running",
+                title="手环晨跑2",
+                hr_avg=155,
+                has_gps=0,
+                source="mobile_spp",
+            ),
+        ]
+    )
+    raw_run.upsert_sport_workout_samples(
+        [
+            SportWorkoutSampleRow(
+                device_id="dev_run",
+                workout_start_ms=(t_run2 + 25) * 1000,
+                ts_sec=t_run2 + 25 + k,
+                speed_mps=3.0,
+                cadence_spm=168,
+                source="garmin_935_fit",
+            )
+            for k in range(1200)
+        ]
+        + [
+            SportWorkoutSampleRow(
+                device_id="dev_run",
+                workout_start_ms=t_run2 * 1000,
+                ts_sec=t_run2 + k,
+                heart_rate=155,
+                steps=3,
+                cadence_spm=166,
+                source="mobile_spp",
+            )
+            for k in range(1200)
+        ]
+    )
+    # 1c) Distinct non-overlapping cooldown walk 5 min after run2 (MUST remain a separate session)
+    t_walk = t_run2 + 1500
+    raw_run.upsert_sport_workouts(
+        [
+            SportWorkoutRow(
+                device_id="dev_run",
+                start_ts_ms=t_walk * 1000,
+                end_ts_ms=(t_walk + 600) * 1000,
+                duration_sec=600,
+                file_subtype=8,
+                exercise_type="walking",
+                title="放松步行",
+                hr_avg=112,
+                has_gps=0,
+                source="mobile_spp",
+            )
+        ]
+    )
+    # 1d) Aborted 6s false start 8s BEFORE a 20-min run (within ±10s!) MUST NOT borrow the run's samples (no 2x TRIMP!)
+    t_abort = int(datetime(2026, 12, 17, 7, 0, 0, tzinfo=tz).timestamp())
+    raw_run.upsert_sport_workouts(
+        [
+            SportWorkoutRow(
+                device_id="dev_run",
+                start_ts_ms=t_abort * 1000,
+                end_ts_ms=(t_abort + 6) * 1000,
+                duration_sec=6,
+                file_subtype=1,
+                exercise_type="walking",
+                title="误触取消",
+                hr_avg=None,
+                has_gps=0,
+                source="mobile_spp",
+            ),
+            SportWorkoutRow(
+                device_id="dev_run",
+                start_ts_ms=(t_abort + 8) * 1000,
+                end_ts_ms=(t_abort + 1208) * 1000,
+                duration_sec=1200,
+                file_subtype=8,
+                exercise_type="running",
+                title="正式晨跑",
+                hr_avg=160,
+                has_gps=0,
+                source="mobile_spp",
+            ),
+        ]
+    )
+    raw_run.upsert_sport_workout_samples(
+        [
+            SportWorkoutSampleRow(
+                device_id="dev_run",
+                workout_start_ms=(t_abort + 8) * 1000,
+                ts_sec=t_abort + 8 + k,
+                heart_rate=160,
+                steps=3,
+                cadence_spm=170,
+                source="mobile_spp",
+            )
+            for k in range(1200)
+        ]
+    )
+    # 1e) Transitive 3-row cluster [A(0..1800), B(1000..3600), C(1020..1800)] + stray 1s HR dead-zone fallback (live beats archive!)
+    t_tr = int(datetime(2026, 12, 16, 10, 0, 0, tzinfo=tz).timestamp())
+    raw_run.upsert_sport_workouts(
+        [
+            SportWorkoutRow(
+                device_id="dev_run",
+                start_ts_ms=t_tr * 1000,
+                end_ts_ms=(t_tr + 1800) * 1000,
+                duration_sec=1800,
+                file_subtype=8,
+                exercise_type="running",
+                title="LiveA",
+                hr_avg=152,
+                has_gps=0,
+                source="mobile_spp",
+            ),
+            SportWorkoutRow(
+                device_id="dev_run",
+                start_ts_ms=(t_tr + 1000) * 1000,
+                end_ts_ms=(t_tr + 3600) * 1000,
+                duration_sec=2600,
+                file_subtype=0,
+                exercise_type="running",
+                title="ArchiveB",
+                hr_avg=110,  # Stale archive row is longer, MUST lose to live mobile_spp hr_avg=152!
+                has_gps=0,
+                source="archive_garmin",
+            ),
+            SportWorkoutRow(
+                device_id="dev_run",
+                start_ts_ms=(t_tr + 1020) * 1000,
+                end_ts_ms=(t_tr + 1800) * 1000,
+                duration_sec=780,
+                file_subtype=0,
+                exercise_type="running",
+                title="BridgeC",
+                hr_avg=None,
+                has_gps=1,
+                source="garmin_935_fit",
+            ),
+        ]
+    )
+    # Single stray HR sample yielding 0 < banisterTrimp <= 0.5 MUST fall back to live hr_avg=152 (not drop session!)
+    raw_run.upsert_sport_workout_samples(
+        [
+            SportWorkoutSampleRow(
+                device_id="dev_run",
+                workout_start_ms=(t_tr + 1020) * 1000,
+                ts_sec=t_tr + 1020,
+                heart_rate=150,
+                source="garmin_935_fit",
+            )
+        ]
+    )
+    # Confirm raw table genuinely contains 10 rows (3+2+2+2+1)
+    assert len(raw_run.list_sport_workouts("dev_run", since_ms=0, limit=50)) == 10
+    sessions = collect_multisport_load_sessions(raw_run, cfg_run, as_of_date="2026-12-19", rhr_bpm=58.0, hr_max_bpm=190.0)
+    assert len(sessions) == 5  # 1 transitive cluster + 1 non-borrowed run + 2 merged runs + 1 distinct walk!
+    tr_sess, abort_run, run1, run2, walk = sessions
+    # Transitive cluster fell back to live mobile_spp hr_avg=152 (30 min -> ~55 TRIMP), NOT archive 110 bpm or dropped!
+    exp_tr_live = _bannister_trimp(30.0, 152.0, hr_rest=58.0, hr_max=190.0)
+    assert abs(tr_sess["cardio_load"] - exp_tr_live) <= 1.0
+    assert abort_run["title"] == "正式晨跑"
+    assert run1["title"] == "FR935 户外路跑"
+    assert run1["sport"] == "running"
+    expected_single_trimp = _bannister_trimp(20.0, 158.0, hr_rest=58.0, hr_max=190.0)
+    assert abs(run1["cardio_load"] - expected_single_trimp) <= 3.0  # Single-counted (~43-45), never 2x!
+    assert run1["telemetry"]["totalDistanceM"] >= 3500.0  # Garmin FR935 GPS speed overrides Band ZUPT is_stationary=1!
+    assert run2["title"] == "FR935 晨跑2"
+    assert run2["telemetry"]["totalDistanceM"] >= 3200.0  # 25s-offset dual-watch STILL fused cleanly!
+    assert walk["sport"] == "walking"
+    lt_run = compute_28d_load_trend([], tz=tz, extra_sessions=sessions, as_of_date="2026-12-19")
+    assert lt_run["sessions_28d"] == 5
+
+    # 2) Shadowed inbox GPX skip cache + auto-invalidation on winner deletion and file content update
+    cfg_sh = replace(Config.from_env(tmp_path / "shadow_cache"), device_id="dev_sh", timezone="Asia/Shanghai")
+    fb_sh = FootballStore(cfg_sh.data_dir / "football.db")
+    raw_sh = HealthRawStore(cfg_sh.data_dir / "health_raw.db")
+    inbox_sh = cfg_sh.data_dir / "football_inbox"
+    inbox_sh.mkdir(parents=True)
+    gpx_raw_sample = _make_sample_gpx(minutes=25, include_spike=False)
+    gpx_plain = re.sub(rb"<extensions>.*?</extensions>", b"", gpx_raw_sample)
+    gpx_file = inbox_sh / "20261212_soccer.gpx"
+    gpx_file.write_bytes(gpx_plain)
+    # Seed a higher-rank canonical FIT match on the exact same session (initially HR-less)
+    base_rec = analyze_gpx_bytes(gpx_plain, filename="20261212_soccer.gpx", tz=tz)
+    fit_win = dict(base_rec)
+    fit_win["session_id"] = "fit_winner_canonical"
+    fit_win["source"] = "garmin_fit_gps"
+    fit_win["avg_hr"] = None
+    fit_win["max_hr"] = None
+    fit_win["hr_zones"] = {}
+    fit_win["cardio_load"] = round(float(fit_win["active_min"]) * 1.15, 1)
+    fit_win["load_method"] = "GPS 时长估算 (无心率)"
+    fit_win["metabolic"] = dict(fit_win.get("metabolic") or {}, hr_resolution="none")
+    saved_fit = fb_sh.upsert_match(fit_win)
+    assert saved_fit["session_id"] == "fit_winner_canonical"
+
+    orig_analyze_gpx = fb_mod.analyze_gpx_bytes
+    gpx_parse_calls = {"n": 0}
+
+    def _counting_analyze_gpx(*args, **kwargs):
+        gpx_parse_calls["n"] += 1
+        return orig_analyze_gpx(*args, **kwargs)
+
+    monkeypatch.setattr(fb_mod, "analyze_gpx_bytes", _counting_analyze_gpx)
+    # First scan parses once, sees FIT wins, and caches the shadowed inbox file; scans 2 & 3 MUST skip parsing!
+    assert scan_football_inbox(inbox_sh, fb_sh, tz=tz, raw_store=raw_sh, device_id="dev_sh") == []
+    assert scan_football_inbox(inbox_sh, fb_sh, tz=tz, raw_store=raw_sh, device_id="dev_sh") == []
+    assert scan_football_inbox(inbox_sh, fb_sh, tz=tz, raw_store=raw_sh, device_id="dev_sh") == []
+    assert gpx_parse_calls["n"] == 1
+    assert len(fb_sh.list_matches()) == 1
+
+    # Deleting the winning FIT match MUST invalidate the shadow cache and re-import the inbox GPX!
+    assert fb_sh.delete_match(saved_fit["id"]) is True
+    imp_after_del = scan_football_inbox(inbox_sh, fb_sh, tz=tz, raw_store=raw_sh, device_id="dev_sh")
+    assert len(imp_after_del) == 1
+    assert imp_after_del[0]["session_id"].startswith("gpx_")
+    assert gpx_parse_calls["n"] == 2
+
+    # Re-insert HR-less FIT winner -> scan twice -> 1 parse then skipped again
+    fb_sh.upsert_match(fit_win)
+    assert len(fb_sh.list_matches()) == 1
+    scan_football_inbox(inbox_sh, fb_sh, tz=tz, raw_store=raw_sh, device_id="dev_sh")
+    scan_football_inbox(inbox_sh, fb_sh, tz=tz, raw_store=raw_sh, device_id="dev_sh")
+    assert gpx_parse_calls["n"] == 3
+
+    # Delayed Band 1 Hz HR arriving in health_raw.db (WITHOUT touching GPX file on disk!) MUST invalidate shadow watermark!
+    t_sh_s = int(fit_win["start_ts_ms"] // 1000)
+    raw_sh.upsert_sport_workout_samples(
+        [
+            SportWorkoutSampleRow(
+                device_id="dev_sh",
+                workout_start_ms=t_sh_s * 1000,
+                ts_sec=t_sh_s + k,
+                heart_rate=166,
+                source="mobile_spp",
+            )
+            for k in range(25 * 60)
+        ]
+    )
+    scan_football_inbox(inbox_sh, fb_sh, tz=tz, raw_store=raw_sh, device_id="dev_sh")
+    assert gpx_parse_calls["n"] == 4  # Watermark changed (0,0) -> (1500,0): invalidated & fused 1Hz Band HR!
+    fit_after_band_hr = fb_sh.get_match_by_session_id("fit_winner_canonical")
+    assert fit_after_band_hr is not None and fit_after_band_hr["avg_hr"] == 166
+    # Subsequent poll skips cleanly because winner now has hr_rank=3!
+    scan_football_inbox(inbox_sh, fb_sh, tz=tz, raw_store=raw_sh, device_id="dev_sh")
+    assert gpx_parse_calls["n"] == 4
+
+    # Overwriting the inbox GPX with 1Hz embedded HR changes sha256 sid -> MUST invalidate cache!
+    gpx_with_hr = re.sub(rb"<gpxtpx:hr>\d+</gpxtpx:hr>", b"<gpxtpx:hr>170</gpxtpx:hr>", gpx_raw_sample)
+    gpx_file.write_bytes(gpx_with_hr)
+    # Reset fit_winner to HR-less to verify modified GPX donates its embedded 170 bpm HR cleanly
+    fb_sh.delete_match(fit_after_band_hr["id"])
+    fb_sh.upsert_match(fit_win)
+    scan_football_inbox(inbox_sh, fb_sh, tz=tz, raw_store=None, device_id="")
+    assert gpx_parse_calls["n"] == 5
+    upgraded_fit = fb_sh.get_match_by_session_id("fit_winner_canonical")
+    assert upgraded_fit is not None and upgraded_fit["avg_hr"] == 170
+    # Next poll skips the updated shadowed GPX too!
+    scan_football_inbox(inbox_sh, fb_sh, tz=tz, raw_store=raw_sh, device_id="dev_sh")
+    assert gpx_parse_calls["n"] == 5
+
+    # 3) Web / mobile direct GPX upload & quick-match honor personal (hr_rest=50, hr_max=196) baseline
+    cfg_web = replace(
+        Config.from_env(tmp_path / "web_hrr"),
+        device_id="dev_web_hrr",
+        timezone="Asia/Shanghai",
+        ingest_token="tok_hrr_test",
+    )
+    raw_web = HealthRawStore(cfg_web.data_dir / "health_raw.db")
+    raw_web.upsert_daily_summaries(
+        [
+            DailySummaryRow(
+                device_id="dev_web_hrr",
+                day_date=f"2026-12-{10 + i:02d}",
+                ts_ms=int(datetime(2026, 12, 10 + i, 0, 0, tzinfo=tz).timestamp() * 1000),
+                steps=7000,
+                hr_resting=50,
+                hr_avg=68,
+                hr_min=46,
+                hr_max=110,
+                spo2_avg=98,
+                spo2_min=96,
+                spo2_max=99,
+                stress_avg=30,
+                stress_min=18,
+                stress_max=50,
+                calories=300,
+                active_calories=300,
+                standing=10,
+                recovery_hours=12,
+                vitality_current=70,
+                source="band",
+            )
+            for i in range(5)
+        ]
+    )
+    raw_web.upsert_sport_workouts(
+        [
+            SportWorkoutRow(
+                device_id="dev_web_hrr",
+                start_ts_ms=int(datetime(2026, 12, 10, 10, 0, tzinfo=tz).timestamp() * 1000),
+                end_ts_ms=int(datetime(2026, 12, 10, 10, 30, tzinfo=tz).timestamp() * 1000),
+                duration_sec=1800,
+                file_subtype=8,
+                exercise_type="running",
+                title="历史极值",
+                hr_avg=160,
+                hr_max=196,
+                has_gps=0,
+                source="mobile_spp",
+            )
+        ]
+    )
+    # Seed 30 min of 175 bpm activity_minutes on 2026-12-11 14:00-14:30 for /api/quick-match
+    qm_start_ms = int(datetime(2026, 12, 11, 14, 0, tzinfo=tz).timestamp() * 1000)
+    raw_web.upsert_activity_minutes(
+        [
+            ActivityMinuteRow(
+                device_id="dev_web_hrr",
+                ts_ms=qm_start_ms + m * 60_000,
+                local_date="2026-12-11",
+                steps=80,
+                heart_rate=175,
+                spo2=None,
+                stress=None,
+                distance_cm=6000,
+                active_calories=10,
+                energy=10,
+                raw_kind=0,
+                raw_intensity=4,
+                is_worn=1,
+                source="band",
+            )
+            for m in range(30)
+        ]
+    )
+
+    def _gpx_with_175_hr(day_offset: int) -> bytes:
+        base_b = _make_sample_gpx(minutes=25, include_spike=False, day_offset=day_offset)
+        return re.sub(rb"<gpxtpx:hr>\d+</gpxtpx:hr>", b"<gpxtpx:hr>175</gpxtpx:hr>", base_b)
+
+    gpx_d0 = _gpx_with_175_hr(day_offset=0)
+    gpx_d1 = _gpx_with_175_hr(day_offset=2)
+    exp_personal_gpx = analyze_gpx_bytes(gpx_d0, filename="u1.gpx", tz=tz, hr_rest=50.0, hr_max=196.0)["cardio_load"]
+    exp_default_gpx = analyze_gpx_bytes(gpx_d0, filename="u1.gpx", tz=tz, hr_rest=57.0, hr_max=188.0)["cardio_load"]
+    assert exp_default_gpx - exp_personal_gpx >= 8.0  # Clear separation between default (57/188) and personal (50/196)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_football_handler(cfg_web, raw_web))
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    base_url = f"http://127.0.0.1:{port}"
+    try:
+        # 3a) /api/upload-gpx
+        req1 = urllib.request.Request(
+            f"{base_url}/api/upload-gpx",
+            data=gpx_d0,
+            headers={"X-Filename": "u1.gpx"},
+            method="POST",
+        )
+        res1 = json.loads(urllib.request.urlopen(req1).read())
+        assert res1["ok"] is True
+        assert abs(res1["match"]["cardio_load"] - exp_personal_gpx) <= 0.2
+
+        # 3b) /api/mobile/sports/upload-track
+        req2 = urllib.request.Request(
+            f"{base_url}/api/mobile/sports/upload-track",
+            data=gpx_d1,
+            headers={"X-Filename": "u2.gpx", "X-API-Token": "tok_hrr_test"},
+            method="POST",
+        )
+        res2 = json.loads(urllib.request.urlopen(req2).read())
+        assert res2["ok"] is True
+        assert abs(res2["match"]["cardio_load"] - exp_personal_gpx) <= 0.2
+
+        # 3c) /api/quick-match
+        req3 = urllib.request.Request(
+            f"{base_url}/api/quick-match",
+            data=json.dumps({"date": "2026-12-11", "start": "14:00", "durationMin": 30, "rpe": 7, "title": "基线快录"}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        res3 = json.loads(urllib.request.urlopen(req3).read())
+        assert res3["ok"] is True
+        exp_qm_personal = round(_bannister_trimp(30.0, 175.0, hr_rest=50.0, hr_max=196.0), 1)
+        exp_qm_default = round(_bannister_trimp(30.0, 175.0, hr_rest=57.0, hr_max=188.0), 1)
+        assert abs(res3["match"]["cardio_load"] - exp_qm_personal) <= 0.2
+        assert abs(res3["match"]["cardio_load"] - exp_qm_default) >= 8.0
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+
 
 

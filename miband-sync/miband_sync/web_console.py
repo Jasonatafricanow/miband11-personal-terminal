@@ -78,6 +78,7 @@ from .mobile_bridge import (
     read_mobile_artifact_json,
     record_mobile_command_result,
     record_mobile_heartbeat_and_poll_outbox,
+    resolve_personal_hrr_baseline,
 )
 from .pro_sports import compute_athlete_performance_profile
 from .raw_store import HealthRawStore
@@ -384,11 +385,16 @@ def make_console_handler(config: Config, store: HealthRawStore):
                         )
                         self._send_json(200, {"ok": True, "match": res_fit.get("footballMatch"), "fit": res_fit})
                     else:
+                        rhr_p, hrmax_p = resolve_personal_hrr_baseline(
+                            store, config.device_id, default_hr_max=getattr(config, "user_hr_max", 190)
+                        )
                         rec = analyze_gpx_bytes(
                             raw,
                             filename=fname,
                             title=title,
                             tz=config.tzinfo,
+                            hr_rest=rhr_p,
+                            hr_max=hrmax_p,
                             raw_store=store,
                             device_id=config.device_id,
                         )
@@ -437,11 +443,16 @@ def make_console_handler(config: Config, store: HealthRawStore):
                         )
                         self._send_json(200, res_fit)
                     else:
+                        rhr_p, hrmax_p = resolve_personal_hrr_baseline(
+                            store, config.device_id, default_hr_max=getattr(config, "user_hr_max", 190)
+                        )
                         rec = analyze_gpx_bytes(
                             file_bytes,
                             filename=fname,
                             title=title,
                             tz=config.tzinfo,
+                            hr_rest=rhr_p,
+                            hr_max=hrmax_p,
                             raw_store=store,
                             device_id=config.device_id,
                         )
@@ -522,6 +533,9 @@ def make_console_handler(config: Config, store: HealthRawStore):
                     return
 
                 if path == "/api/quick-match":
+                    rhr_p, hrmax_p = resolve_personal_hrr_baseline(
+                        store, config.device_id, default_hr_max=getattr(config, "user_hr_max", 190)
+                    )
                     rec = build_quick_match_from_band_hr(
                         store,
                         device_id=config.device_id,
@@ -531,6 +545,8 @@ def make_console_handler(config: Config, store: HealthRawStore):
                         duration_min=int(body.get("durationMin") or 90),
                         title=str(body.get("title") or ""),
                         rpe=int(body.get("rpe") or 7),
+                        hr_rest=rhr_p,
+                        hr_max=hrmax_p,
                     )
                     saved = fb.upsert_match(rec)
                     self._send_json(200, {"ok": True, "match": saved})
