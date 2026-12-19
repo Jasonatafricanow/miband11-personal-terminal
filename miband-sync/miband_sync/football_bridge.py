@@ -15,7 +15,13 @@ from typing import Any
 
 from .aggregator import aggregate_day
 from .config import Config
-from .football_store import FootballStore, _bannister_trimp, compute_28d_load_trend, scan_football_inbox
+from .football_store import (
+    FootballStore,
+    _bannister_trimp,
+    _matches_overlap_same_session,
+    compute_28d_load_trend,
+    scan_football_inbox,
+)
 from .raw_store import HealthRawStore
 from .xiaomi_sports import analyze_workout_telemetry
 
@@ -57,6 +63,75 @@ def save_football_sprint_test(config: Config, payload: dict[str, Any]) -> dict[s
     return fb.save_sprint_test(payload, tz=config.tzinfo)
 
 
+def _sw_source_rank(sw: dict[str, Any]) -> int:
+    src = str(sw.get("source") or "")
+    if src == "merged_garmin935_miband11":
+        return 4
+    if src == "garmin_935_fit":
+        return 3
+    if src.startswith("archive_"):
+        return 1
+    return 2
+
+
+def _sample_source_prio(source: Any) -> int:
+    src = str(source or "")
+    if src.startswith("archive_"):
+        return 0
+    if src == "merged_garmin935_miband11":
+        return 2
+    if src == "garmin_935_fit":
+        return 3
+    return 1
+
+
+def _merge_cluster_samples(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Deterministically fuse per-second samples across cluster streams.
+
+    Sorts by `(ts_sec, source_priority, workout_start_ms)` so higher-priority GPS/speed (Garmin FIT)
+    overrides lower-priority Band GPS speed & ZUPT `is_stationary` (matching `raw_store.py:1605`)
+    while preserving non-null Band 1 Hz `heart_rate`, `steps`, `stride_cm`, and `cadence_spm`.
+    """
+    ordered = sorted(
+        rows,
+        key=lambda r: (
+            int(r.get("ts_sec") or 0),
+            _sample_source_prio(r.get("source")),
+            int(r.get("workout_start_ms") or 0),
+        ),
+    )
+    merged: dict[int, dict[str, Any]] = {}
+    for r in ordered:
+        ts_v = r.get("ts_sec")
+        if ts_v is None:
+            continue
+        ts_i = int(ts_v)
+        prev = merged.get(ts_i)
+        if prev is None:
+            merged[ts_i] = dict(r)
+        else:
+            for k in (
+                "heart_rate",
+                "steps",
+                "cadence_spm",
+                "pace_sec_km",
+                "dist_dm",
+                "stride_cm",
+                "lat",
+                "lon",
+                "alt_m",
+                "acc_m",
+                "speed_mps",
+            ):
+                if r.get(k) is not None:
+                    prev[k] = r[k]
+            if r.get("lat") is not None or r.get("speed_mps") is not None:
+                prev["is_stationary"] = r.get("is_stationary")
+            elif prev.get("is_stationary") is None:
+                prev["is_stationary"] = r.get("is_stationary")
+    return [merged[t] for t in sorted(merged.keys())]
+
+
 def collect_multisport_load_sessions(
     store: HealthRawStore,
     config: Config,
@@ -80,20 +155,82 @@ def collect_multisport_load_sessions(
     sessions: list[dict[str, Any]] = []
     sport_ranges: list[tuple[int, int]] = []
 
-    # 1. Native Mi Band 11 workouts (`sport_workouts` + 1 Hz `sport_workout_samples` Banister TRIMP & full telemetry)
+    # 1. Native Mi Band 11 + Garmin FIT workouts (`sport_workouts` + 1 Hz `sport_workout_samples` Banister TRIMP & telemetry)
+    # Cluster overlapping dual-watch rows (>=50% intersection, e.g. FR935 FIT uploaded before Mi Band 01_v11+00_v9)
+    # so non-football multi-device recordings are fused into one session instead of double-counting TRIMP.
     try:
-        for sw in store.list_sport_workouts(config.device_id, since_ms=cutoff_ms, limit=300):
-            st_ms = int(sw.get("start_ts_ms") or 0)
-            en_ms = int(sw.get("end_ts_ms") or 0)
-            if st_ms <= 0 or en_ms <= st_ms or st_ms >= end_cap_ms:
-                continue
-            ex_type = str(sw.get("exercise_type") or "workout")
-            title = str(sw.get("title") or "运动训练")
+        raw_sws = [
+            sw
+            for sw in store.list_sport_workouts(config.device_id, since_ms=cutoff_ms, limit=300)
+            if int(sw.get("start_ts_ms") or 0) > 0
+            and int(sw.get("end_ts_ms") or 0) > int(sw.get("start_ts_ms") or 0)
+            and int(sw.get("start_ts_ms") or 0) < end_cap_ms
+        ]
+        sw_clusters: list[list[dict[str, Any]]] = []
+        for sw in raw_sws:
+            st_i = int(sw["start_ts_ms"])
+            en_i = int(sw["end_ts_ms"])
+            matched_idxs = [
+                idx
+                for idx, cl in enumerate(sw_clusters)
+                if any(
+                    _matches_overlap_same_session(st_i, en_i, int(m["start_ts_ms"]), int(m["end_ts_ms"]))
+                    for m in cl
+                )
+            ]
+            if not matched_idxs:
+                sw_clusters.append([sw])
+            else:
+                primary = sw_clusters[matched_idxs[0]]
+                primary.append(sw)
+                for idx in reversed(matched_idxs[1:]):
+                    primary.extend(sw_clusters.pop(idx))
+
+        all_sw_starts = {int(sw["start_ts_ms"]) for sw in raw_sws}
+
+        for cl in sw_clusters:
+            rep = max(
+                cl,
+                key=lambda m: (
+                    _sw_source_rank(m),
+                    int(bool(m.get("has_gps"))),
+                    int(m.get("hr_avg") is not None),
+                    int(m.get("duration_sec") or 0),
+                    -int(m["start_ts_ms"]),
+                ),
+            )
+            st_ms = min(int(m["start_ts_ms"]) for m in cl)
+            en_ms = max(int(m["end_ts_ms"]) for m in cl)
+            cl_starts = {int(m["start_ts_ms"]) for m in cl}
+            other_starts = all_sw_starts - cl_starts
+            cl_min_sec = max(0, (st_ms // 1000) - 15)
+            cl_max_sec = (en_ms // 1000) + 15
+            ex_type = str(rep.get("exercise_type") or "workout")
+            title = str(rep.get("title") or "运动训练")
             local_date = datetime.fromtimestamp(st_ms / 1000.0, tz=timezone.utc).astimezone(config.tzinfo).strftime("%Y-%m-%d")
 
             cardio_load = 0.0
             tel: dict[str, Any] | None = None
-            samples = store.list_sport_workout_samples(config.device_id, st_ms, limit=20_000)
+            seen_s: dict[tuple[int, int], dict[str, Any]] = {}
+            for m in cl:
+                m_st = int(m["start_ts_ms"])
+                # First fetch exact workout_start_ms stream (up to 50k sec ~13.8h, never truncated by sibling interleaving)
+                for row_s in store.list_sport_workout_samples(config.device_id, m_st, limit=50_000, tolerance_ms=0):
+                    ts_s = int(row_s.get("ts_sec") or 0)
+                    k_s = (int(row_s.get("workout_start_ms") or 0), ts_s)
+                    if k_s not in seen_s:
+                        seen_s[k_s] = row_s
+                # Then include ±10s orphan companion streams (e.g. 00_v9 header 2s off 01_v9 Summary) ONLY when they
+                # do NOT belong to another cluster's workout_start_ms and stay inside this cluster's time bounds.
+                for row_s in store.list_sport_workout_samples(config.device_id, m_st, limit=60_000, tolerance_ms=10_000):
+                    ws_s = int(row_s.get("workout_start_ms") or 0)
+                    ts_s = int(row_s.get("ts_sec") or 0)
+                    if ws_s in other_starts or ts_s < cl_min_sec or ts_s > cl_max_sec:
+                        continue
+                    k_s = (ws_s, ts_s)
+                    if k_s not in seen_s:
+                        seen_s[k_s] = row_s
+            samples = _merge_cluster_samples(list(seen_s.values())) if seen_s else []
             if samples:
                 tel = analyze_workout_telemetry(
                     samples,
@@ -102,11 +239,19 @@ def collect_multisport_load_sessions(
                     hr_max_bpm=hr_max_bpm,
                 )
                 cardio_load = float(tel.get("banisterTrimp") or 0.0)
-            if cardio_load <= 0.0 and sw.get("hr_avg"):
-                dur_min = max(1.0, float(sw.get("duration_sec") or ((en_ms - st_ms) // 1000)) / 60.0)
-                cardio_load = _bannister_trimp(dur_min, float(sw["hr_avg"]), hr_rest=rhr_bpm, hr_max=hr_max_bpm)
-            elif cardio_load <= 0.0 and sw.get("workout_load"):
-                cardio_load = float(sw["workout_load"])
+            if cardio_load <= 0.5:
+                hr_cands = [m for m in cl if m.get("hr_avg")]
+                if hr_cands:
+                    best_hr = max(
+                        hr_cands,
+                        key=lambda m: (_sw_source_rank(m), int(m.get("duration_sec") or 0)),
+                    )
+                    dur_min = max(1.0, float(best_hr.get("duration_sec") or ((en_ms - st_ms) // 1000)) / 60.0)
+                    cardio_load = _bannister_trimp(dur_min, float(best_hr["hr_avg"]), hr_rest=rhr_bpm, hr_max=hr_max_bpm)
+                else:
+                    wl_vals = [float(m["workout_load"]) for m in cl if m.get("workout_load")]
+                    if wl_vals:
+                        cardio_load = max(wl_vals)
 
             if cardio_load > 0.5:
                 sport_ranges.append((st_ms, en_ms))
@@ -237,7 +382,9 @@ def build_football_dashboard_data(
     if as_of_date is None:
         from .mobile_bridge import resolve_personal_hrr_baseline
 
-        rhr_p, hrmax_p = resolve_personal_hrr_baseline(store, config.device_id)
+        rhr_p, hrmax_p = resolve_personal_hrr_baseline(
+            store, config.device_id, default_hr_max=getattr(config, "user_hr_max", 190)
+        )
         fb.backfill_pending_match_hr(
             store,
             device_id=config.device_id,
