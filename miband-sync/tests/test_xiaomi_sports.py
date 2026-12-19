@@ -634,6 +634,305 @@ def test_v9_dist_bit15_mask_hardware_cadence_pace_and_workout_telemetry(tmp_path
     assert all(math.isfinite(krts_nan[i]["lat"]) and math.isfinite(krts_nan[i]["lon"]) for i in (0, 1, 3, 4, 5))
 
 
+def test_audit_v2_xiaomi_sports_fixes(tmp_path: Path) -> None:
+    """Adversarial regression suite covering external cross-model audit findings in xiaomi_sports + raw_store."""
+    from miband_sync.raw_store import HealthRawStore, SportWorkoutRow, SportWorkoutSampleRow
+    from miband_sync.xiaomi_sports import (
+        _find_companion_bin_files,
+        analyze_workout_telemetry,
+        denoise_gps_track,
+        parse_workout_details_v9,
+        smooth_gps_kalman_rts,
+        write_workout_gpx,
+    )
+
+    st_sec = 1_797_644_291
+
+    # 1) Empty count==0 sentinel segment (middle + tail) skipped cleanly; bit-15 (1km lap flag) masked; hrBySec/strideBySec extracted
+    flags = (1 << 7) | (0x16 << 2) | 0
+    fid_bytes = struct.pack("<IbBB", st_sec, 32, 9, flags)
+    fid = ActivityFileId.from_bytes(fid_bytes)
+    header19 = fid_bytes + b"\x00" + b"\x00" * 11
+    seg_hdr_real = struct.pack("<IIBIIIH", 2, st_sec, 0x7F, 3, 2, 4, 500)
+    rec0 = bytearray(25)
+    rec0[0] = 0x12  # 2 steps
+    rec0[1] = 148   # HR
+    struct.pack_into("<H", rec0, 6, 0x800D)  # bit-15 1.0km auto-lap flag + 13 dm
+    struct.pack_into("<H", rec0, 8, 65)      # stride 65 cm
+    rec0[14] = 140
+    struct.pack_into("<H", rec0, 15, 480)
+    rec1 = bytearray(rec0)
+    struct.pack_into("<H", rec1, 6, 14)
+    seg_hdr_empty = struct.pack("<IIBIIIH", 0, st_sec + 2, 0x7F, 0, 0, 0, 0)
+    raw_v9 = header19 + seg_hdr_real + bytes(rec0) + bytes(rec1) + b"\x00\x00\x00\x00" + seg_hdr_empty
+    det = parse_workout_details_v9(fid, raw_v9)
+    assert det is not None
+    assert len(det["segments"]) == 1
+    assert det["pauseCount"] == 0
+    assert det["totalDistanceM"] == 2.7  # (13 + 14) / 10
+    assert det["hrBySec"] == {st_sec: 148, st_sec + 1: 148}
+    assert det["strideBySec"] == {st_sec: 65, st_sec + 1: 65}
+
+    # 2) write_workout_gpx embeds <gpxtpx:hr>, <speed>, <hAcc> & companion finder tolerates ±10s drift
+    gpx_out = write_workout_gpx(
+        [
+            {"tsSec": st_sec, "lat": 30.397, "lon": 120.263, "alt": 12.3, "speedMps": 2.45, "accM": 3.5},
+            {"tsSec": st_sec + 1, "lat": 30.39702, "lon": 120.263, "alt": 12.4, "speedMps": 2.50, "accM": 3.2},
+        ],
+        tmp_path / "band_soccer.gpx",
+        name="足球",
+        hr_by_sec={st_sec: 162, st_sec + 1: 166},
+    )
+    gpx_txt = gpx_out.read_text(encoding="utf-8")
+    assert 'xmlns:miband="https://miband-sync.local/gpx/1"' in gpx_txt
+    assert "<gpxtpx:hr>162</gpxtpx:hr>" in gpx_txt
+    assert "<miband:kalmanSpeed>2.45</miband:kalmanSpeed>" in gpx_txt
+    assert "<speed>" not in gpx_txt  # Must NOT emit bare <speed> that GPX parser mistakes for GNSS Doppler
+    assert "<miband:hAcc>3.50</miband:hAcc>" in gpx_txt
+
+    raw_dir = tmp_path / "raw_bin"
+    raw_dir.mkdir()
+    shifted_stamp = datetime.fromtimestamp(st_sec + 3, tz=timezone.utc).strftime("%Y%m%dT%H%M%S")
+    (raw_dir / f"{shifted_stamp}_01_16_00_v9.bin").write_bytes(raw_v9)
+    found = _find_companion_bin_files(raw_dir, fid, detail_type=0, ts_tolerance_sec=10)
+    assert len(found) == 1
+
+    # 3) Kalman-RTS defaults to True, preserves Kalman state velocity (not overwritten by raw seg/dt), and supports 10 Hz
+    pts_10hz = [
+        {"tsSec": float(st_sec) + i * 0.1, "lat": 30.397 + i * 0.000004, "lon": 120.263, "accM": 1.5}
+        for i in range(25)
+    ]
+    sm_10hz, st_10hz = smooth_gps_kalman_rts(pts_10hz)
+    assert st_10hz["segmentsSmoothed"] == 1
+    # 0.000004 deg lat / 0.1s ≈ 4.45 m/s; old dt=max(1.0) bug distorted this by 10x!
+    assert 3.5 <= sm_10hz[12]["speedMps"] <= 5.2
+
+    pts_zig = [
+        {"tsSec": st_sec + i, "lat": 30.397 + i * 0.000014, "lon": 120.263 + (0.000035 if i % 2 else -0.000035), "accM": 8.0}
+        for i in range(20)
+    ]
+    clean_def, stats_def = denoise_gps_track(pts_zig, exercise_type="walking")
+    assert stats_def["smootherMode"] == "kalman_rts"
+    # Verify Kalman velocity is preserved (not overwritten by higher raw 2-point chord speed)
+    assert clean_def[10]["speedMps"] is not None
+
+    # 4) STOP phase zero-step dist_dm=78 MUST gate to 0.0 km/h (no 28.08 km/h leak), and stride_cm=85 clips 16.45 km/h jog spike
+    stop_samples = [
+        {"ts_sec": st_sec + i, "heart_rate": 115, "steps": 2, "cadence_spm": 118, "dist_dm": 14, "stride_cm": 70}
+        for i in range(20)
+    ] + [
+        {
+            "ts_sec": st_sec + 20 + i,
+            "heart_rate": 95,
+            "steps": 0,
+            "cadence_spm": 0,
+            "dist_dm": 78 if i == 10 else 0,
+            "is_stationary": 0,
+        }
+        for i in range(30)
+    ]
+    stop_samples_clean = [dict(s, dist_dm=0 if s["ts_sec"] == st_sec + 30 else s["dist_dm"]) for s in stop_samples]
+    tel_stop = analyze_workout_telemetry(stop_samples, exercise_type="walking")
+    tel_stop_ref = analyze_workout_telemetry(stop_samples_clean, exercise_type="walking")
+    stop_phases = [p for p in tel_stop["phases"] if p["label"] == "STOP"]
+    # Zero-step dist_dm=78 MUST contribute 0.0m and never leak 28.08 km/h into STOP phase
+    assert tel_stop["totalDistanceM"] == tel_stop_ref["totalDistanceM"]
+    assert stop_phases and all(p["maxSpeedKmh"] < 6.5 for p in stop_phases)
+
+    # 173 spm jog with measured 85 cm stride + single 16.45 km/h (4.57 m/s) GPS spike
+    pts_jog_spike = []
+    cad_map: dict[int, int] = {}
+    stride_map: dict[int, int] = {}
+    steps_map: dict[int, int] = {}
+    lat_j = 30.397
+    for i in range(20):
+        lat_j += 0.000042 if i == 10 else 0.000022  # ~16.8 km/h spike vs ~8.8 km/h jog
+        pts_jog_spike.append({"tsSec": st_sec + i, "lat": lat_j, "lon": 120.263, "accM": 5.0})
+        cad_map[st_sec + i] = 173
+        stride_map[st_sec + i] = 85
+        steps_map[st_sec + i] = 3
+    _, stats_js = denoise_gps_track(
+        pts_jog_spike,
+        steps_by_sec=steps_map,
+        cadence_spm_by_sec=cad_map,
+        stride_cm_by_sec=stride_map,
+        exercise_type="walking",
+    )
+    assert stats_js["spikesRemoved"] >= 1
+    assert stats_js["cleanMaxSpeedKmh"] < 13.5
+
+    # 5) HRR-60s MUST reject peak 165 -> 48s rest -> +49s sprint re-acceleration (passes wide rec60 avg, caught ONLY by at60 gate!)
+    reaccel = (
+        [{"ts_sec": st_sec + i, "heart_rate": 165, "cadence_spm": 175, "speed_mps": 3.2} for i in range(20)]
+        + [{"ts_sec": st_sec + 20 + i, "heart_rate": 165 - i, "cadence_spm": 0, "speed_mps": 0.0} for i in range(48)]
+        + [{"ts_sec": st_sec + 68 + i, "heart_rate": 135 + i, "cadence_spm": 180, "speed_mps": 4.2} for i in range(25)]
+    )
+    tel_re = analyze_workout_telemetry(reaccel, exercise_type="running", rhr_bpm=58.0, hr_max_bpm=190.0)
+    assert tel_re["hrr60"] is None
+    assert tel_re["hrrGateReason"] == "reacceleration_during_hrr_window"
+    assert tel_re["epocMethod"] == "dual_exp_hrr_proxy"
+    assert tel_re["peakEpocProxyScore"] > 0.0
+
+    # 6) Partial 60s GPS MUST NOT overwrite full 1595s Summary speed_max_kmh / distance_m in ANY arrival order,
+    #    whereas full-coverage (>=85%) denoised GPS cleanly supersedes raw inflated Summary without MAX() ratchet!
+    for order in (("summary_first", "gps_first")):
+        st_db = HealthRawStore(tmp_path / f"order_{order}.db")
+        s_row = SportWorkoutRow(
+            device_id="dev1", start_ts_ms=st_sec * 1000, end_ts_ms=(st_sec + 1595) * 1000,
+            duration_sec=1595, file_subtype=0x16, exercise_type="walking", title="健走",
+            distance_m=798, speed_max_kmh=10.86, has_gps=0, source="band_sport",
+        )
+        g_partial = SportWorkoutRow(
+            device_id="dev1", start_ts_ms=st_sec * 1000, end_ts_ms=(st_sec + 60) * 1000,
+            duration_sec=60, file_subtype=0x16, exercise_type="walking", title="健走",
+            distance_m=83, speed_max_kmh=8.31, has_gps=1, gpx_path="/tmp/p.gpx", source="band_sport",
+        )
+        batch = [s_row, g_partial] if order == "summary_first" else [g_partial, s_row]
+        for r in batch:
+            st_db.upsert_sport_workouts([r])
+        got = st_db.list_sport_workouts("dev1")[0]
+        assert got["distance_m"] == 798
+        assert got["speed_max_kmh"] == 10.86
+        assert got["has_gps"] == 1
+
+        # Full-coverage denoised GPS (>=85%) supersedes inflated summary (no MAX lock-in)
+        s_full = SportWorkoutRow(
+            device_id="dev1", start_ts_ms=(st_sec + 5000) * 1000, end_ts_ms=(st_sec + 6000) * 1000,
+            duration_sec=1000, file_subtype=0x16, exercise_type="walking", title="健走",
+            distance_m=1066, speed_max_kmh=14.9, has_gps=0, source="band_sport",
+        )
+        g_full = SportWorkoutRow(
+            device_id="dev1", start_ts_ms=(st_sec + 5000) * 1000, end_ts_ms=(st_sec + 5950) * 1000,
+            duration_sec=950, file_subtype=0x16, exercise_type="walking", title="健走",
+            distance_m=950, speed_max_kmh=11.3, has_gps=1, gpx_path="/tmp/f.gpx", source="band_sport",
+        )
+        for r in ([s_full, g_full] if order == "summary_first" else [g_full, s_full]):
+            st_db.upsert_sport_workouts([r])
+        got_f = [w for w in st_db.list_sport_workouts("dev1") if w["start_ts_ms"] == (st_sec + 5000) * 1000][0]
+        assert got_f["distance_m"] == 950
+        assert got_f["speed_max_kmh"] == 11.3
+
+    # 7) Cycle-1 regression guards:
+    # 7a) _resolve_workout_start_ms MUST NOT poison cadence/stride lookup with GPS-only rows (cadence_spm IS NULL)
+    st_c1 = HealthRawStore(tmp_path / "cycle1_guards.db")
+    st_c1.upsert_sport_workout_samples(
+        [
+            SportWorkoutSampleRow(device_id="dev1", workout_start_ms=st_sec * 1000, ts_sec=st_sec, lat=30.397, lon=120.263, source="band_gps"),
+            SportWorkoutSampleRow(device_id="dev1", workout_start_ms=(st_sec + 2) * 1000, ts_sec=st_sec + 2, steps=2, cadence_spm=120, stride_cm=70, source="band_v9"),
+        ]
+    )
+    assert st_c1.get_workout_cadence_by_sec("dev1", st_sec * 1000) == {st_sec + 2: 120}
+    assert st_c1.get_workout_stride_by_sec("dev1", st_sec * 1000) == {st_sec + 2: 70}
+
+    # 7b) list_sport_workouts(limit=2) MUST return the 2 NEWEST workouts in ascending order (never drop newest!)
+    for idx_w in range(5):
+        t_w = (st_sec + 10000 + idx_w * 3600) * 1000
+        st_c1.upsert_sport_workouts(
+            [
+                SportWorkoutRow(
+                    device_id="dev1", start_ts_ms=t_w, end_ts_ms=t_w + 1800_000,
+                    duration_sec=1800, file_subtype=0x16, exercise_type="walking", title=f"W{idx_w}",
+                    distance_m=1000, source="band_sport",
+                )
+            ]
+        )
+    newest2 = st_c1.list_sport_workouts("dev1", limit=2)
+    assert [w["title"] for w in newest2] == ["W3", "W4"]
+
+    # 7c) Non-ambulatory biking workout MUST preserve dist_dm when steps == 0
+    bike_samples = [
+        {"ts_sec": st_sec + i, "heart_rate": 132, "steps": 0, "cadence_spm": 0, "dist_dm": 55, "is_stationary": 0}
+        for i in range(30)
+    ]
+    tel_bike = analyze_workout_telemetry(bike_samples, exercise_type="biking")
+    assert tel_bike["totalDistanceM"] >= 150.0
+
+    # 7d) Cadence-only HRR re-acceleration (no GPS speed) MUST still be rejected
+    reaccel_cad = (
+        [{"ts_sec": st_sec + i, "heart_rate": 166, "cadence_spm": 175} for i in range(20)]
+        + [{"ts_sec": st_sec + 20 + i, "heart_rate": 166 - i, "cadence_spm": 0} for i in range(48)]
+        + [{"ts_sec": st_sec + 68 + i, "heart_rate": 138 + i, "cadence_spm": 178} for i in range(20)]
+    )
+    tel_cad_re = analyze_workout_telemetry(reaccel_cad, exercise_type="running", rhr_bpm=58.0, hr_max_bpm=190.0)
+    assert tel_cad_re["hrr60"] is None
+    assert tel_cad_re["hrrGateReason"] == "reacceleration_during_hrr_window"
+
+    # 7e) Outdoor soccer sprint (6.5 m/s = 23.4 km/h) MUST NOT be clipped to 5.0 m/s walking cap when exercise_type="soccer"
+    lat_s = 30.397
+    pts_soc = []
+    for i in range(20):
+        lat_s += (6.5 if 6 <= i <= 12 else 2.5) / 111132.0
+        pts_soc.append({"tsSec": st_sec + i, "lat": lat_s, "lon": 120.263, "accM": 2.5})
+    _, stats_soc = denoise_gps_track(pts_soc, exercise_type="soccer")
+    assert stats_soc["cleanMaxSpeedKmh"] >= 20.0
+    assert stats_soc["spikesRemoved"] == 0
+
+    # 8) Cycle-2 regression guards:
+    # 8a) smooth_gps_kalman_rts stats must be JSON-serializable (no raw set leak)
+    import json as _json
+
+    _json.dumps(st_10hz)
+
+    # 8b) load_companion_sport_meta decodes companion v9 01_16_01_v9.bin header (NOT GPS v2!) -> resolves soccer (600)
+    from miband_sync.xiaomi_sports import load_companion_sport_meta
+
+    raw_soc_dir = tmp_path / "raw_soc_v9"
+    raw_soc_dir.mkdir()
+    sum_flags = (1 << 7) | (0x16 << 2) | 1
+    sum_fid_bytes = struct.pack("<IbBB", st_sec, 32, 9, sum_flags)
+    # Build realistic v9 0x16 summary: 8-byte prefix (7-byte fid + 1) + 13-byte v9 header (with non-zero bytes[16:20])
+    # + fields at offset 8+13=21: u16 xiaomi_type=600, u32 ts_start, u32 ts_end, u32 dur
+    body_soc = bytearray(sum_fid_bytes + b"\x00")  # 8 bytes prefix
+    body_soc += b"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0A\x0B\x0C\x0D"  # 13 bytes v9 header (non-zero!)
+    body_soc += struct.pack("<HIII", 600, st_sec, st_sec + 3600, 3600)
+    body_soc += b"\x00" * 60
+    import zlib as _zlib
+
+    raw_sum_v9 = bytes(body_soc) + struct.pack("<I", _zlib.crc32(body_soc) & 0xFFFFFFFF)
+    stamp_s = datetime.fromtimestamp(st_sec, tz=timezone.utc).strftime("%Y%m%dT%H%M%S")
+    (raw_soc_dir / f"{stamp_s}_01_16_01_v9.bin").write_bytes(raw_sum_v9)
+    # Corrupt second file to verify logger.warning never raises NameError
+    (raw_soc_dir / f"{stamp_s}_01_16_00_v9.bin").write_bytes(b"\x00" * 45)
+    gps_fid_v2 = ActivityFileId.from_bytes(struct.pack("<IbBB", st_sec + 2, 32, 2, (1 << 7) | (0x16 << 2) | 2))
+    assert load_companion_sport_meta(raw_soc_dir, gps_fid_v2) == ("soccer", "足球")
+
+    # 8c) Same-batch ±10s upsert_sport_workouts([summary, gps]) snaps into ONE row (not 2 duplicates)
+    #     AND get_workout_exercise_type ignores GPS-only rows (xiaomi_type IS NULL)
+    st_c2 = HealthRawStore(tmp_path / "cycle2_batch.db")
+    g_only = SportWorkoutRow(
+        device_id="dev1", start_ts_ms=(st_sec + 3) * 1000, end_ts_ms=(st_sec + 63) * 1000,
+        duration_sec=60, file_subtype=0x16, exercise_type="walking", title="户外运动",
+        distance_m=80, speed_max_kmh=8.0, has_gps=1, source="band_gps",
+    )
+    st_c2.upsert_sport_workouts([g_only])
+    assert st_c2.get_workout_exercise_type("dev1", (st_sec + 3) * 1000) is None  # Must NOT return unverified GPS guess!
+    st_c2_b = HealthRawStore(tmp_path / "cycle2_samebatch.db")
+    s_b = SportWorkoutRow(
+        device_id="dev1", start_ts_ms=st_sec * 1000, end_ts_ms=(st_sec + 1800) * 1000,
+        duration_sec=1800, file_subtype=0x16, xiaomi_type=600, exercise_type="soccer", title="足球",
+        distance_m=2400, speed_max_kmh=21.5, has_gps=0, source="band_sport",
+    )
+    g_b = SportWorkoutRow(
+        device_id="dev1", start_ts_ms=(st_sec + 3) * 1000, end_ts_ms=(st_sec + 63) * 1000,
+        duration_sec=60, file_subtype=0x16, exercise_type="walking", title="户外运动",
+        distance_m=80, speed_max_kmh=8.0, has_gps=1, source="band_sport",
+    )
+    st_c2_b.upsert_sport_workouts([s_b, g_b])
+    rows_b = st_c2_b.list_sport_workouts("dev1")
+    assert len(rows_b) == 1
+    assert rows_b[0]["distance_m"] == 2400 and rows_b[0]["speed_max_kmh"] == 21.5 and rows_b[0]["has_gps"] == 1
+    assert st_c2_b.get_workout_exercise_type("dev1", (st_sec + 3) * 1000) == "soccer"
+
+    # 8d) swimming_open_water with 6 false arm-stroke steps MUST preserve 100% of dist_dm
+    swim_samples = [
+        {"ts_sec": st_sec + i, "heart_rate": 140, "steps": 1 if i < 6 else 0, "cadence_spm": 0, "dist_dm": 12, "is_stationary": 0}
+        for i in range(60)
+    ]
+    tel_swim = analyze_workout_telemetry(swim_samples, exercise_type="swimming_open_water")
+    assert tel_swim["totalDistanceM"] == 72.0
+
+
+
 
 
 

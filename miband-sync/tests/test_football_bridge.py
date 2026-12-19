@@ -664,3 +664,336 @@ def test_unified_multisport_acwr_and_hr_motion_residuals(tmp_path: Path) -> None
     assert res_iv["elevatedEpisodes"] == []
 
 
+def test_audit_v2_football_acwr_and_brage_fixes(tmp_path: Path) -> None:
+    """Adversarial regression suite covering external cross-model audit findings in football_store + intervention_agent."""
+    from datetime import datetime, timedelta, timezone
+    from zoneinfo import ZoneInfo
+
+    from miband_sync.config import Config
+    from miband_sync.football_store import (
+        FootballStore,
+        _bannister_trimp,
+        analyze_gpx_bytes,
+        compute_28d_load_trend,
+        scan_football_inbox,
+    )
+    from miband_sync.intervention_agent import compute_ewma_readiness, compute_hr_motion_residuals
+    from miband_sync.raw_store import (
+        DailySummaryRow,
+        HealthRawStore,
+        SportWorkoutRow,
+        SportWorkoutSampleRow,
+    )
+
+    tz = ZoneInfo("Asia/Shanghai")
+
+    # 1) Non-Doppler GPX with Watch6,18 0.995s integer-second collision MUST NOT fabricate 2x (~26 km/h) false sprint
+    t0 = datetime(2023, 11, 26, 13, 45, 0, tzinfo=timezone.utc)
+    lat0, lon0 = -25.9778, 32.5774
+    m_lat = 111132.0
+    trkpts: list[str] = []
+    # Constant 3.67 m/s (13.2 km/h) jog sampled every 0.995s, floored to integer seconds -> collision at k=15
+    pos_m = 0.0
+    for k in range(35):
+        true_t = k * 0.995
+        # Force an exact integer-second floor collision at k=15 and k=16 (same second, 3.67m apart)
+        ts_sec = k if k <= 15 else (k - 1)
+        t_iso = (t0 + timedelta(seconds=ts_sec)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        pos_m += 3.67
+        lat = lat0 + (pos_m if k < 20 else (pos_m - 2 * (pos_m - 20 * 3.67))) / m_lat
+        hacc = 1.4 if k == 15 else 1.8  # First point has slightly smaller hAcc (the exact old bug trigger!)
+        trkpts.append(
+            f'<trkpt lat="{lat:.7f}" lon="{lon0:.7f}"><time>{t_iso}</time>'
+            f'<extensions><hAcc>{hacc}</hAcc></extensions></trkpt>'
+        )
+    gpx_nodop = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<gpx version="1.1" xmlns="http://www.topografix.com/GPX/1/1">'
+        f'<trk><name>NoDopplerCollision</name><trkseg>{"".join(trkpts)}</trkseg></trk></gpx>'
+    ).encode("utf-8")
+    rec_nd = analyze_gpx_bytes(gpx_nodop, filename="nodop.gpx", tz=tz)
+    assert rec_nd["metabolic"]["dup_ts_dropped"] == 1
+    assert rec_nd["metabolic"]["velocity_alignment"] == "midpoint"
+    assert rec_nd["max_spd_kmh"] < 15.0  # True speed is 13.2 km/h; old bug spiked to >20 km/h!
+
+    # 2) upsert_match MUST recalculate preserved cardio_load when active_min shrinks AND sync calibrated summary text
+    fb = FootballStore(tmp_path / "fb.db")
+    old_rec = dict(rec_nd)
+    old_rec["session_id"] = "gpx_recalc_test"
+    old_rec["active_min"] = 47.3
+    old_rec["avg_hr"] = 175
+    old_rec["max_hr"] = 197
+    old_rec["hr_zones"] = {"Z1 热身": 0.0, "Z2 有氧": 0.0, "Z3 节奏": 0.7, "Z4 阈值": 9.0, "Z5 极限": 37.6}
+    old_rec["cardio_load"] = round(_bannister_trimp(47.3, 175.0), 1)
+    old_rec["load_method"] = "Bannister TRIMP"
+    old_rec["total_load"] = round(0.55 * old_rec["cardio_load"] + 0.45 * old_rec["mech_load"], 1)
+    saved_old = fb.upsert_match(old_rec)
+    fb.calibrate_match_pitch(
+        saved_old["id"],
+        offset_east_m=0.0, offset_north_m=0.0, pitch_dx_m=0.0, pitch_dy_m=0.0,
+        pitch_len_m=40.0, pitch_wid_m=28.0, pitch_rot_deg=0.0, tile_source="esri", save_preset=False,
+    )
+    new_rec = dict(rec_nd)
+    new_rec["session_id"] = "gpx_recalc_test"
+    new_rec["active_min"] = 31.9
+    new_rec["avg_hr"] = None
+    saved_new = fb.upsert_match(new_rec)
+    expected_trimp = round(_bannister_trimp(31.9, 175.0), 1)
+    assert abs(saved_new["cardio_load"] - expected_trimp) <= 0.2
+    assert f"（{saved_new['covered_area_m2']}m²）" in saved_new["summary"]
+
+    # 3) 84d zero-init EWMA ACWR eliminates Day-28->29 rest-day cliff AND separates Internal vs Mechanical
+    t_base_ms = int(datetime(2026, 11, 21, 15, 0, tzinfo=tz).timestamp() * 1000)
+    matches_cliff = [
+        {
+            "date": "2026-11-21",
+            "title": "OldMatch",
+            "start_ts_ms": t_base_ms,
+            "end_ts_ms": t_base_ms + 3600_000,
+            "cardio_load": 100.0,
+            "mech_load": 60.0,
+            "total_load": 82.0,
+            "burnout": 72,
+        }
+    ]
+    extras_cliff = [
+        {
+            "date": d_str,
+            "title": "Walk",
+            "sport": "walking",
+            "start_ts_ms": int(datetime.strptime(d_str, "%Y-%m-%d").replace(tzinfo=tz).timestamp() * 1000),
+            "end_ts_ms": int(datetime.strptime(d_str, "%Y-%m-%d").replace(tzinfo=tz).timestamp() * 1000) + 1800_000,
+            "cardio_load": 10.0,
+            "mech_load": 0.0,
+            "total_load": 10.0,
+            "burnout": 50,
+        }
+        for d_str in ("2026-12-17", "2026-12-18", "2026-12-19")
+    ]
+    lt_19 = compute_28d_load_trend(matches_cliff, tz=tz, extra_sessions=extras_cliff, as_of_date="2026-12-19")
+    lt_20_rest = compute_28d_load_trend(matches_cliff, tz=tz, extra_sessions=extras_cliff, as_of_date="2026-12-20")
+    # Rest day MUST monotonically decrease ACWR (no 0.58 -> 2.40 overnight explosion!)
+    assert lt_20_rest["ratio"] < lt_19["ratio"]
+    assert lt_19["warmup_days"] == 84
+    assert lt_19["basis"] == "internal_cardio_trimp"
+    assert "internal" in lt_19 and "mechanical" in lt_19 and lt_19["mechanical"]["has_data"] is True
+
+    # 4) scan_football_inbox fuses 1 Hz Mi Band HR into bare GPX instead of falling back to active_min * 1.15
+    from dataclasses import replace
+
+    cfg = replace(Config.from_env(tmp_path / "inbox_fuse"), device_id="dev_fb", timezone="Asia/Shanghai")
+    raw_st = HealthRawStore(cfg.data_dir / "health_raw.db")
+    st_s = int(t0.timestamp())
+    raw_st.upsert_sport_workout_samples(
+        [
+            SportWorkoutSampleRow(device_id="dev_fb", workout_start_ms=st_s * 1000, ts_sec=st_s + k, heart_rate=168, source="band_sport")
+            for k in range(40)
+        ]
+    )
+    inbox = cfg.data_dir / "football_inbox"
+    inbox.mkdir(parents=True)
+    (inbox / "band_soccer.gpx").write_bytes(gpx_nodop)
+    fb2 = FootballStore(cfg.data_dir / "football.db")
+    imp = scan_football_inbox(inbox, fb2, tz=tz, raw_store=raw_st, device_id="dev_fb")
+    assert len(imp) == 1
+    assert imp[0]["avg_hr"] == 168
+    assert imp[0]["load_method"] == "Bannister TRIMP"
+    assert imp[0]["source"] == "gpx_fused_miband"
+
+    # 5) Brage 3-tier context separation catches nocturnal 98 bpm fever (SLEEP_HR_ELEV) and isolates post-workout EPOC
+    base_ms = int(datetime(2026, 12, 18, 0, 0, tzinfo=tz).timestamp() * 1000)
+    sleep_win = (base_ms, base_ms + 360 * 60_000)
+    wk_win = (base_ms + 600 * 60_000, base_ms + 630 * 60_000)
+    rows_3t: list[dict[str, object]] = []
+    for m in range(720):
+        ts_m = base_ms + m * 60_000
+        if m < 360:
+            # Sleep baseline ~63 bpm, except nocturnal 10-min fever spike at 98 bpm (m=200..209)
+            hr_v = 98 if 200 <= m <= 209 else (62 + (m % 3))
+        elif 600 <= m <= 630:
+            hr_v = 145
+        elif 631 <= m <= 650:
+            # Post-workout EPOC recovery (20 min @ 112 bpm) -> MUST be classified POST_WORKOUT_RECOVERY, not NON_MECH_HR_ELEV
+            hr_v = 112
+        else:
+            # Awake sedentary baseline ~80 bpm
+            hr_v = 78 + (m % 5)
+        inten = 4 if 600 <= m <= 630 else 0
+        steps = 120 if 600 <= m <= 630 else 0
+        rows_3t.append({"ts_ms": ts_m, "local_date": "2026-12-18", "heart_rate": hr_v, "raw_intensity": inten, "steps": steps, "is_worn": 1})
+    res_3t = compute_hr_motion_residuals(rows_3t, tz=tz, sleep_windows=[sleep_win], workout_windows=[wk_win])
+    assert res_3t["contextBaselines"]["sleep"]["medianHr"] <= 65.0
+    assert res_3t["contextBaselines"]["awake_sedentary"]["medianHr"] >= 78.0
+    sleep_eps = [e for e in res_3t["elevatedEpisodes"] if e["label"] == "SLEEP_HR_ELEV"]
+    awake_eps = [e for e in res_3t["elevatedEpisodes"] if e["label"] == "NON_MECH_HR_ELEV"]
+    assert len(sleep_eps) == 1 and sleep_eps[0]["peakHr"] == 98
+    assert awake_eps == []  # Post-workout recovery was NOT misclassified as unexplained stress!
+    assert len(res_3t["postWorkoutRecoveryEpisodes"]) == 1
+
+    # 6) Mature ACWR >= 1.50 deducts score in compute_ewma_readiness
+    cfg_r = replace(Config.from_env(tmp_path / "acwr_rd"), device_id="dev_r", timezone="Asia/Shanghai")
+    st_r = HealthRawStore(cfg_r.data_dir / "health_raw.db")
+    d_base = datetime(2026, 12, 19, tzinfo=tz)
+    for back in range(10):
+        dt_d = d_base - timedelta(days=back)
+        ds = dt_d.strftime("%Y-%m-%d")
+        st_r.upsert_daily_summaries(
+            [
+                DailySummaryRow(
+                    device_id="dev_r", day_date=ds, ts_ms=int(dt_d.timestamp() * 1000),
+                    steps=6000, hr_resting=60, hr_avg=72, hr_min=55, hr_max=110,
+                    spo2_avg=98, spo2_min=96, spo2_max=99, stress_avg=35, stress_min=20, stress_max=55,
+                    calories=300, active_calories=300, standing=10, recovery_hours=12, vitality_current=60, source="t",
+                )
+            ]
+        )
+    # Add 3 recent workouts in last 3 days (zero prior history -> mature high ACWR >= 1.50!)
+    for back in (2, 1, 0):
+        dt_w = d_base - timedelta(days=back) + timedelta(hours=10)
+        st_ms_w = int(dt_w.timestamp() * 1000)
+        st_r.upsert_sport_workouts(
+            [
+                SportWorkoutRow(
+                    device_id="dev_r", start_ts_ms=st_ms_w, end_ts_ms=st_ms_w + 3600_000,
+                    duration_sec=3600, file_subtype=0x16, exercise_type="running", title="跑步",
+                    hr_avg=162, has_gps=0, source="band_sport",
+                )
+            ]
+        )
+    rd_acwr = compute_ewma_readiness(st_r, cfg_r, as_of_date="2026-12-19")
+    assert rd_acwr["ewmaBaseline"]["acwrRatio"] is not None and rd_acwr["ewmaBaseline"]["acwrRatio"] >= 1.5
+    assert any(b["factor"] == "acwr" and b["delta"] <= -6 for b in rd_acwr["scoreBreakdown"])
+
+    # 7) Cycle-1 Batch B regression guards:
+    # 7a) HR-less GPX stub MUST NOT mask overlapping extra_sessions real 1 Hz TRIMP in compute_28d_load_trend
+    t_stub_ms = int(datetime(2026, 12, 19, 16, 0, tzinfo=tz).timestamp() * 1000)
+    stub_matches = [
+        {
+            "date": "2026-12-19",
+            "title": "BareGPX",
+            "start_ts_ms": t_stub_ms,
+            "end_ts_ms": t_stub_ms + 3600_000,
+            "avg_hr": None,
+            "load_method": "GPS 时长估算 (无心率)",
+            "cardio_load": 40.0,
+            "mech_load": 50.0,
+            "total_load": 44.5,
+            "burnout": 60,
+        }
+    ]
+    real_band_ex = [
+        {
+            "date": "2026-12-19",
+            "title": "手环足球",
+            "sport": "soccer",
+            "start_ts_ms": t_stub_ms + 30_000,
+            "end_ts_ms": t_stub_ms + 3600_000,
+            "cardio_load": 140.0,
+            "mech_load": 0.0,
+            "total_load": 140.0,
+            "burnout": 85,
+        }
+    ]
+    lt_stub = compute_28d_load_trend(stub_matches, tz=tz, extra_sessions=real_band_ex, as_of_date="2026-12-19")
+    assert lt_stub["sessions_28d"] == 1  # No double-count!
+    assert lt_stub["history"][0]["cardio"] == 140.0  # Real TRIMP replaced 40.0 fake GPS estimate!
+
+    # 7b) Custom (hr_rest, hr_max) TRIMP preserved linearly on upsert_match + zero active_min zeros cardio_load
+    custom_rec = dict(rec_nd)
+    custom_rec["session_id"] = "gpx_custom_trimp"
+    custom_rec["active_min"] = 40.0
+    custom_rec["avg_hr"] = 160
+    custom_rec["max_hr"] = 185
+    custom_rec["hr_zones"] = {"Z1 热身": 5.0, "Z2 有氧": 10.0, "Z3 节奏": 15.0, "Z4 阈值": 10.0, "Z5 极限": 0.0}
+    custom_trimp_40 = round(_bannister_trimp(40.0, 160.0, hr_rest=48.0, hr_max=198.0), 1)
+    custom_rec["cardio_load"] = custom_trimp_40
+    custom_rec["load_method"] = "Bannister TRIMP"
+    fb.upsert_match(custom_rec)
+    re_same = dict(rec_nd, session_id="gpx_custom_trimp", active_min=40.0, avg_hr=None)
+    assert fb.upsert_match(re_same)["cardio_load"] == custom_trimp_40  # Unchanged custom TRIMP preserved!
+    re_zero = dict(rec_nd, session_id="gpx_custom_trimp", active_min=0.0, avg_hr=None)
+    res_zero = fb.upsert_match(re_zero)
+    assert res_zero["cardio_load"] == 0.0 and sum(res_zero["hr_zones"].values()) == 0.0
+
+    # 7c) Legacy single-series Brage mode preserves distinct b=0 vs b=1 baselines; 3-tier mode NEVER cross-fallbacks
+    legacy_rows = (
+        [{"ts_ms": base_ms + i * 60_000, "local_date": "2026-12-18", "heart_rate": 62, "raw_intensity": 0, "steps": 0, "is_worn": 1} for i in range(25)]
+        + [{"ts_ms": base_ms + (25 + i) * 60_000, "local_date": "2026-12-18", "heart_rate": 86, "raw_intensity": 1, "steps": 5, "is_worn": 1} for i in range(25)]
+    )
+    res_leg = compute_hr_motion_residuals(legacy_rows, tz=tz)
+    assert res_leg["baselineByIntensity"]["0"]["medianHr"] == 62.0
+    assert res_leg["baselineByIntensity"]["1"]["medianHr"] == 86.0
+    assert res_leg["elevatedEpisodes"] == []  # b=1 @ 86 bpm MUST NOT trigger against b=0 @ 62 bpm!
+
+    # Sparse sleep (<15 min) in 3-tier mode MUST NOT cross-fallback onto awake baseline (and vice versa)
+    sparse_sleep_win = (base_ms, base_ms + 8 * 60_000, "2026-12-19")
+    res_sp = compute_hr_motion_residuals(
+        [{"ts_ms": base_ms + i * 60_000, "local_date": "2026-12-18", "heart_rate": 115 if i < 6 else 70, "raw_intensity": 0, "steps": 0, "is_worn": 1} for i in range(30)],
+        tz=tz,
+        sleep_windows=[sparse_sleep_win],
+    )
+    assert "sleep" not in res_sp["contextBaselines"]
+    assert res_sp["elevatedEpisodes"] == []  # No false cross-context scoring!
+
+    # 7d) Pre-midnight sleep fever (localDate=12-18, wakeDate=12-19) sets wakeDate="2026-12-19"
+    pm_base_ms = int(datetime(2026, 12, 18, 23, 0, tzinfo=tz).timestamp() * 1000)
+    pm_sleep_win = (pm_base_ms, pm_base_ms + 420 * 60_000, "2026-12-19")
+    pm_rows = [
+        {
+            "ts_ms": pm_base_ms + m * 60_000,
+            "local_date": "2026-12-18" if m < 60 else "2026-12-19",
+            "heart_rate": 100 if 15 <= m <= 24 else 62,
+            "raw_intensity": 0,
+            "steps": 0,
+            "is_worn": 1,
+        }
+        for m in range(420)
+    ]
+    res_pm = compute_hr_motion_residuals(pm_rows, tz=tz, sleep_windows=[pm_sleep_win])
+    pm_eps = [e for e in res_pm["elevatedEpisodes"] if e["label"] == "SLEEP_HR_ELEV"]
+    assert len(pm_eps) == 1
+    assert pm_eps[0]["localDate"] == "2026-12-18"
+    assert pm_eps[0]["wakeDate"] == "2026-12-19"
+
+    # 7e) _fuse_band_hr_into_points refuses partial leak (<10% match) and handles unsorted GPX
+    from miband_sync.football_store import _fuse_band_hr_into_points
+
+    raw_unsorted = [
+        (t0 + timedelta(seconds=k), 30.397, 120.263, None, None, 2.0)
+        for k in list(range(20, 40)) + list(range(0, 20))
+    ]
+    fused_u, ok_u = _fuse_band_hr_into_points(raw_unsorted, raw_st, "dev_fb")
+    assert ok_u is True and all(p[3] == 168.0 for p in fused_u)
+    raw_far = [(t0 + timedelta(seconds=k if k < 2 else 5000 + k), 30.397, 120.263, None, None, 2.0) for k in range(30)]
+    fused_p, ok_p = _fuse_band_hr_into_points(raw_far, raw_st, "dev_fb")
+    assert ok_p is False and all(p[3] is None for p in fused_p)  # Zero partial HR leak!
+
+    # 8) Cycle-2 guard: valid match with 85% PPG HR validity (old_zones_sum=51 < old_active=60) MUST NOT inflate cardio_load,
+    #    while corrupted pre-v2 row (old_zones_sum=47.3 > old_active=31.9 * 1.10) IS healed cleanly!
+    valid_ppg = dict(rec_nd)
+    valid_ppg["session_id"] = "gpx_partial_ppg_ok"
+    valid_ppg["active_min"] = 60.0
+    valid_ppg["avg_hr"] = 165
+    valid_ppg["max_hr"] = 188
+    valid_ppg["hr_zones"] = {"Z1 热身": 1.0, "Z2 有氧": 5.0, "Z3 节奏": 15.0, "Z4 阈值": 20.0, "Z5 极限": 10.0}  # sum=51.0 (85%)
+    valid_ppg["cardio_load"] = 140.0
+    valid_ppg["load_method"] = "Bannister TRIMP"
+    fb.upsert_match(valid_ppg)
+    re_ppg = fb.upsert_match(dict(rec_nd, session_id="gpx_partial_ppg_ok", active_min=60.0, avg_hr=None))
+    assert re_ppg["cardio_load"] == 140.0  # ZERO +17.6% inflation!
+    assert sum(re_ppg["hr_zones"].values()) == 51.0
+
+    corrupt_v1 = dict(rec_nd)
+    corrupt_v1["session_id"] = "gpx_corrupt_v1_heal"
+    corrupt_v1["active_min"] = 31.9  # Already shrunk by v1 without rescaling cardio_load!
+    corrupt_v1["avg_hr"] = 175
+    corrupt_v1["max_hr"] = 197
+    corrupt_v1["hr_zones"] = {"Z1 热身": 0.0, "Z2 有氧": 0.0, "Z3 节奏": 0.7, "Z4 阈值": 9.0, "Z5 极限": 37.6}  # sum=47.3
+    corrupt_v1["cardio_load"] = 153.7
+    corrupt_v1["load_method"] = "Bannister TRIMP"
+    fb.upsert_match(corrupt_v1)
+    healed_v1 = fb.upsert_match(dict(rec_nd, session_id="gpx_corrupt_v1_heal", active_min=31.9, avg_hr=None))
+    assert abs(healed_v1["cardio_load"] - 103.7) <= 0.2  # Healed from 153.7 -> 103.7!
+
+
+

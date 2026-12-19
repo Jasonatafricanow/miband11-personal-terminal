@@ -203,9 +203,10 @@ def make_console_handler(config: Config, store: HealthRawStore):
             if path == "/api/data":
                 dash = build_football_dashboard_data(store, config)
                 try:
-                    det = detect_physiological_anomalies(store, config)
+                    det = detect_physiological_anomalies(store, config, football_dash_override=dash)
                     dash["illnessRecovery"] = det.get("illnessRecovery")
                     dash["circadianRisk"] = det.get("circadianRisk")
+                    dash["hrMotionResiduals"] = det.get("hrMotionResiduals")
                 except Exception as exc:
                     logger.debug("Skipping illness/circadian enrichment on /api/data: %s", exc)
                 self._send_json(200, dash)
@@ -351,7 +352,14 @@ def make_console_handler(config: Config, store: HealthRawStore):
                         )
                         self._send_json(200, {"ok": True, "match": res_fit.get("footballMatch"), "fit": res_fit})
                     else:
-                        rec = analyze_gpx_bytes(raw, filename=fname, title=title, tz=config.tzinfo)
+                        rec = analyze_gpx_bytes(
+                            raw,
+                            filename=fname,
+                            title=title,
+                            tz=config.tzinfo,
+                            raw_store=store,
+                            device_id=config.device_id,
+                        )
                         saved = fb.upsert_match(rec)
                         self._send_json(200, {"ok": True, "match": saved})
                     return
@@ -382,7 +390,14 @@ def make_console_handler(config: Config, store: HealthRawStore):
                         )
                         self._send_json(200, res_fit)
                     else:
-                        rec = analyze_gpx_bytes(file_bytes, filename=fname, title=title, tz=config.tzinfo)
+                        rec = analyze_gpx_bytes(
+                            file_bytes,
+                            filename=fname,
+                            title=title,
+                            tz=config.tzinfo,
+                            raw_store=store,
+                            device_id=config.device_id,
+                        )
                         saved = fb.upsert_match(rec)
                         self._send_json(200, {"ok": True, "match": saved})
                     return
