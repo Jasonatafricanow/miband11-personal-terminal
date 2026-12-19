@@ -289,7 +289,7 @@ implementation("androidx.health.connect:connect-client:1.1.0-alpha11")
 
 ---
 
-## 五、近期演进补充（`中枢 v1.5.11 → v1.5.16`）
+## 六、近期演进补充（`中枢 v1.5.11 → v1.5.16`）
 
 1. **Android Doze 夜间假外出防护（`v1.5.11`）**：`HomeContextMonitor` 新增 `LanProbeOutcome.INCONCLUSIVE_DOZE`，当手机息屏进入 Doze 且仍连 Wi-Fi 未切蜂窝网时保持原在家状态，杜绝夜间睡梦中被误判外出。
 2. **健走模式慢跑 GPS 保真、Scoped WakeLock 与增量跳过（`v1.5.14`）**：

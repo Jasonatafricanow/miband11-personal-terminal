@@ -18,14 +18,14 @@ Every module in this repository works **standalone without any external private 
 ## Quickstart & Reproducibility
 
 - Run full offline MCP closed-loop demo (zero API keys, zero hardware): `python scripts/demo_agent_closed_loop.py`
-- Run full offline Python test suite (`185 passed`): `cd miband-sync && pip install -e ".[dev]" && pytest -q`
+- Run full offline Python test suite (`187 passed`): `cd miband-sync && pip install -e ".[dev]" && pytest -q`
 - Reproduce clinical PSG benchmarks: `python scripts/eval_walch_psg.py` and `python scripts/eval_slpdb_psg.py`
 - Start local NAS web console (`:8788`): `miband-sync web-console --host 127.0.0.1 --port 8788`
 
 ## Honest Scope & Audit Boundary
 
 - **100% non-destructive & reversible**: Runs on stock Mi Band 11 firmware (`4.100.161`, N=1 longitudinal tuning); future firmware OTAs could change undocumented binary layouts.
-- **Internal engineering verification**: All unit tests (`185 passed`), internal fresh-context AI review cycles, and PhysioNet offline benchmarks are author-run and reproducible from source — **not an external third-party clinical or institutional audit**.
+- **Internal engineering verification**: All unit tests (`187 passed`), internal fresh-context AI review cycles, and PhysioNet offline benchmarks are author-run and reproducible from source — **not an external third-party clinical or institutional audit**.
 
 ## Documentation
 
