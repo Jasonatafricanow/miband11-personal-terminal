@@ -10,6 +10,7 @@ import math
 import re
 import sqlite3
 import statistics
+import threading
 import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -279,6 +280,27 @@ def _rewrite_summary_pitch_mode(summary: str, is_small_sided: bool) -> str:
     return re.sub(r"(小场模式|标准场)", mode_tag, summary)
 
 
+def _rewrite_summary_metrics(
+    summary: str,
+    *,
+    peak_accel_mps2: float | None = None,
+    hmpd_m: int | None = None,
+    peak_power_wkg: float | None = None,
+) -> str:
+    if not summary:
+        return summary
+    out = summary
+    if peak_accel_mps2 is not None and re.search(r"启动峰值\s*[\d.]+m/s²", out):
+        out = re.sub(r"启动峰值\s*[\d.]+m/s²", f"启动峰值 {float(peak_accel_mps2):.2f}m/s²", out)
+    if hmpd_m is not None and peak_power_wkg is not None and re.search(r"高代谢跑\s*\d+m（峰值\s*[\d.]+W/kg）", out):
+        out = re.sub(
+            r"高代谢跑\s*\d+m（峰值\s*[\d.]+W/kg）",
+            f"高代谢跑 {int(hmpd_m)}m（峰值 {float(peak_power_wkg):.1f}W/kg）",
+            out,
+        )
+    return out
+
+
 def _apply_pitch_calibration_metadata(
     metabolic: dict[str, Any],
     summary: str,
@@ -286,20 +308,364 @@ def _apply_pitch_calibration_metadata(
     cov_pct: float,
     cov_area: int,
     pitch_len_m: float,
+    recomputed: bool = False,
+    prev_pitch_len_m: float | None = None,
 ) -> tuple[dict[str, Any], str]:
-    """Synchronize metabolic pitch_mode/thresholds and summary text after pitch calibration or preset apply."""
+    """Synchronize metabolic pitch_mode/thresholds and summary text after pitch calibration or preset apply.
+
+    When `pitch_len_m` crosses the 52m small-sided / full-pitch boundary and mechanical metrics were NOT
+    recomputed (`recomputed=False`), keep the computed `pitch_mode` & thresholds honest (recording
+    `metrics_computed_under_pitch_mode` and `calibrated_pitch_mode` separately) so `max_spd_kmh < sprint_thresh_kmh`
+    can never contradict a stale non-zero `sprints` count.
+    """
     met = dict(metabolic or {})
     new_summary = _rewrite_summary_coverage(str(summary or ""), cov_pct, cov_area)
     if pitch_len_m > 0.0:
         is_small_cal = pitch_len_m < SMALL_SIDED_PITCH_MAX_LEN_M
-        if met:
-            met["pitch_mode"] = "small_sided" if is_small_cal else "full_pitch"
-            met["hsr_thresh_kmh"] = round((SMALL_SIDED_HSR_SPEED_MPS if is_small_cal else HSR_SPEED_MPS) * 3.6, 1)
-            met["sprint_thresh_kmh"] = round((SMALL_SIDED_SPRINT_SPEED_MPS if is_small_cal else SPRINT_SPEED_MPS) * 3.6, 1)
-            met["accel_thresh_mps2"] = SMALL_SIDED_ACCEL_MPS2 if is_small_cal else 2.0
+        target_mode = "small_sided" if is_small_cal else "full_pitch"
+        computed_mode = str(met.get("metrics_computed_under_pitch_mode") or met.get("pitch_mode") or "")
+        if not computed_mode and new_summary:
+            if "小场模式" in new_summary:
+                computed_mode = "small_sided"
+            elif "标准场" in new_summary:
+                computed_mode = "full_pitch"
+        if not computed_mode and prev_pitch_len_m is not None and float(prev_pitch_len_m) > 0.0:
+            computed_mode = "small_sided" if float(prev_pitch_len_m) < SMALL_SIDED_PITCH_MAX_LEN_M else "full_pitch"
+        crossed_boundary = bool(computed_mode) and computed_mode != target_mode
+        if met or crossed_boundary:
             met["calibrated_pitch_len_m"] = round(float(pitch_len_m), 1)
-        new_summary = _rewrite_summary_pitch_mode(new_summary, is_small_cal)
+            met["calibrated_pitch_mode"] = target_mode
+            if recomputed or not crossed_boundary:
+                met["pitch_mode"] = target_mode
+                met["hsr_thresh_kmh"] = round((SMALL_SIDED_HSR_SPEED_MPS if is_small_cal else HSR_SPEED_MPS) * 3.6, 1)
+                met["sprint_thresh_kmh"] = round((SMALL_SIDED_SPRINT_SPEED_MPS if is_small_cal else SPRINT_SPEED_MPS) * 3.6, 1)
+                met["accel_thresh_mps2"] = SMALL_SIDED_ACCEL_MPS2 if is_small_cal else 2.0
+                met["metrics_computed_under_pitch_mode"] = target_mode
+                met["metrics_recomputed"] = bool(recomputed or not crossed_boundary)
+            else:
+                # Boundary crossed without raw track bytes: do NOT overwrite computed thresholds to lie!
+                met["pitch_mode"] = computed_mode
+                met["metrics_computed_under_pitch_mode"] = computed_mode
+                met["metrics_recomputed"] = False
+        if recomputed or not crossed_boundary:
+            new_summary = _rewrite_summary_pitch_mode(new_summary, is_small_cal)
     return met, new_summary
+
+
+def _match_source_priority(session_id: str, source: str) -> int:
+    """Source hierarchy for multi-device same-match canonicalization: FIT (4) > GPX (3) > BandHR/Quick (2) > Monitor (1)."""
+    sid = str(session_id or "")
+    src = str(source or "")
+    if sid.startswith("fit_") or src.startswith("garmin_fit_"):
+        return 4
+    if sid.startswith("gpx_") or src.startswith("gpx_"):
+        return 3
+    if sid.startswith("garmin_mon_") or src.startswith("garmin_monitor"):
+        return 1
+    if sid.startswith(("bandhr_", "quick_")) or src in ("miband11_hr", "manual_rpe"):
+        return 2
+    return 2
+
+
+def _match_hr_rank(m: dict[str, Any]) -> int:
+    """Heart-rate precision rank: 1 Hz (`1hz_track` / `1hz_band` = 3) > 1-min/legacy (2) > none (0).
+
+    `1hz_track` and `1hz_band` share rank 3 so an auto-copied Mi Band GPX (`<gpxtpx:hr>`) can never clobber
+    a higher-priority Garmin FIT's directly fused 1 Hz Mi Band HR or mislabel it as native FIT HR.
+    """
+    if m.get("avg_hr") is None:
+        return 0
+    met = m.get("metabolic") or {}
+    res = str(met.get("hr_resolution") or "")
+    if res in ("1hz_track", "1hz_band"):
+        return 3
+    if res == "1min_band":
+        return 2
+    return 2
+
+
+def _match_canonical_rank(m: dict[str, Any]) -> tuple[int, int, int, float, str]:
+    """Total deterministic precedence key for canonicalizing overlapping same-match records (zero ping-pong)."""
+    sid = str(m.get("session_id") or "")
+    return (
+        _match_source_priority(sid, str(m.get("source") or "")),
+        _match_hr_rank(m),
+        int(m.get("conf_score") or 0),
+        round(float(m.get("active_min") or 0.0), 1),
+        sid,
+    )
+
+
+_DB_LOCKS_GUARD = threading.Lock()
+_DB_LOCKS: dict[str, threading.RLock] = {}
+
+
+def _get_db_lock(db_path: Path) -> threading.RLock:
+    key = str(db_path.resolve()).lower()
+    with _DB_LOCKS_GUARD:
+        lk = _DB_LOCKS.get(key)
+        if lk is None:
+            lk = threading.RLock()
+            _DB_LOCKS[key] = lk
+        return lk
+
+
+def _matches_overlap_same_session(a_st: int, a_en: int, b_st: int, b_en: int) -> bool:
+    """True iff two match windows genuinely represent the same match (>=50% intersection of shorter duration).
+
+    Prevents merging consecutive back-to-back matches separated by a short break (0% intersection)
+    while reliably merging dual-watch recordings (FR935 + Mi Band 11) or re-synced batches (85-100% overlap).
+    """
+    if a_st <= 0 or a_en <= a_st or b_st <= 0 or b_en <= b_st:
+        return False
+    inter = min(a_en, b_en) - max(a_st, b_st)
+    if inter <= 0:
+        return False
+    min_dur = min(a_en - a_st, b_en - b_st)
+    return (inter / float(max(1, min_dur))) >= 0.50
+
+
+def _resolve_match_source_path(data_dir: Path | None, source_path: str | None) -> Path | None:
+    """Safely resolve a relative `geo.source_path` strictly inside `data_dir` (blocks path traversal)."""
+    if not data_dir or not source_path:
+        return None
+    sp = str(source_path).strip().replace("\\", "/")
+    if not sp or sp.startswith("/") or ".." in sp.split("/"):
+        return None
+    try:
+        base = data_dir.resolve()
+        cand = (base / sp).resolve()
+        cand.relative_to(base)
+        return cand if cand.is_file() else None
+    except Exception:
+        return None
+
+
+def archive_raw_track_file(data_dir: Path, raw_bytes: bytes, *, start_ts_ms: int, ext: str = ".gpx") -> str:
+    """Immutably archive raw GPX/FIT bytes under `<data_dir>/raw_sports/` and return its relative POSIX path."""
+    raw_dir = data_dir / "raw_sports"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    sha12 = hashlib.sha256(raw_bytes).hexdigest()[:12]
+    st_sec = max(0.0, float(start_ts_ms) / 1000.0)
+    stamp = datetime.fromtimestamp(st_sec, tz=timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    clean_ext = ext.lower() if ext.startswith(".") else f".{ext.lower()}"
+    arch_path = raw_dir / f"{stamp}_{sha12}{clean_ext}"
+    if not arch_path.is_file():
+        arch_path.write_bytes(raw_bytes)
+    return f"raw_sports/{arch_path.name}"
+
+
+def _transfer_hr_rescaled(
+    target: dict[str, Any],
+    donor: dict[str, Any],
+    *,
+    merged_from_sid: str | None = None,
+) -> None:
+    """Transfer HR zones & cardio_load from `donor` onto `target`, proportionally rescaled to `target['active_min']`."""
+    if donor.get("avg_hr") is None:
+        return
+    old_avg_hr = float(donor["avg_hr"])
+    old_active = float(donor.get("active_min") or 0.0)
+    new_active = float(target.get("active_min") or 0.0)
+    old_zones = dict(donor.get("hr_zones") or {})
+    old_zones_sum = sum(float(v) for v in old_zones.values() if isinstance(v, (int, float)))
+    old_method = str(donor.get("load_method") or "")
+    old_cardio = float(donor.get("cardio_load") or 0.0)
+
+    target["avg_hr"] = donor["avg_hr"]
+    target["max_hr"] = donor.get("max_hr")
+    # 1) Custom (hr_rest, hr_max) TRIMP is preserved linearly without default-parameter drift.
+    # 2) Valid matches with partial PPG HR validity (old_zones_sum < old_active) are NEVER inflated.
+    # 3) Corrupted rows whose old_zones_sum > old_active * 1.10 (e.g. 47.3 vs 31.9) or TRIMP > 4.37 * active_min are healed.
+    # 4) Zero active_min zeros out both HR zones and cardio_load.
+    eff_old_dur = (
+        old_zones_sum
+        if (old_zones_sum > 0.5 and (old_active <= 0.5 or old_zones_sum > old_active * 1.10))
+        else old_active
+    )
+    if new_active <= 0.0:
+        target["hr_zones"] = {k: 0.0 for k in old_zones}
+        new_cardio = 0.0
+    else:
+        if eff_old_dur > 0.5 and abs(new_active - eff_old_dur) > 0.5:
+            z_scale = new_active / eff_old_dur
+            target["hr_zones"] = {k: round(float(v) * z_scale, 1) for k, v in old_zones.items()}
+        else:
+            target["hr_zones"] = old_zones
+        if eff_old_dur > 0.5:
+            scaled_cardio = old_cardio * (new_active / eff_old_dur)
+            if "TRIMP" in old_method and scaled_cardio > new_active * 4.37:
+                new_cardio = round(_bannister_trimp(new_active, old_avg_hr), 1)
+            else:
+                new_cardio = round(scaled_cardio, 1)
+        elif "TRIMP" in old_method:
+            new_cardio = round(_bannister_trimp(new_active, old_avg_hr), 1)
+        else:
+            new_cardio = round(old_cardio, 1)
+
+    target["cardio_load"] = new_cardio
+    target["load_method"] = old_method
+    donor_met = donor.get("metabolic") or {}
+    t_met = dict(target.get("metabolic") or {})
+    if donor_met.get("hr_resolution") and donor_met.get("hr_resolution") != "none":
+        t_met["hr_resolution"] = donor_met["hr_resolution"]
+    elif _match_hr_rank(donor) >= 2 and t_met.get("hr_resolution") in (None, "", "none"):
+        t_met["hr_resolution"] = "1min_band" if str(donor.get("source") or "") == "miband11_hr" else "legacy"
+    if merged_from_sid:
+        t_met["hr_merged_from"] = merged_from_sid
+    if target.get("metabolic") is not None or t_met:
+        target["metabolic"] = t_met
+
+    hz = target["hr_zones"]
+    high_hr_min = float(hz.get("Z4 阈值", 0.0)) + float(hz.get("Z5 极限", 0.0))
+    if target.get("dist_km") is None and float(target.get("mech_load") or 0.0) == 0.0:
+        target["total_load"] = round(float(target["cardio_load"]), 1)
+        rpe_v = int(target.get("rpe") or 7)
+        target["burnout"] = int(max(45, min(98, round(46 + min(26, float(target["cardio_load"]) * 0.16) + rpe_v * 2.5 + min(10, high_hr_min * 0.3)))))
+    else:
+        target["total_load"] = round(0.55 * float(target["cardio_load"]) + 0.45 * float(target.get("mech_load") or 0.0), 1)
+        dist_v = float(target.get("dist_km") or 0.0)
+        hsr_v = int(target.get("hsr_m") or 0)
+        hmpd_v = int((target.get("metabolic") or {}).get("hmpd_m") or 0)
+        target["burnout"] = int(max(42, min(99, round(54 + 18 * (dist_v / 6.5) + 12 * (max(hsr_v, hmpd_v) / 700.0) + min(12, high_hr_min * 0.35)))))
+
+
+def _recompute_pitch_mode_for_match(
+    m: dict[str, Any],
+    *,
+    cov_pct: float,
+    cov_area: int,
+    pitch_len_m: float,
+    data_dir: Path | None = None,
+    raw_bytes: bytes | None = None,
+    filename: str = "",
+    raw_store: HealthRawStore | None = None,
+    device_id: str = "",
+    prev_pitch_len_m: float | None = None,
+) -> dict[str, Any]:
+    """Apply pitch calibration metadata and recompute mechanical metrics if crossing the 52m boundary with raw bytes.
+
+    Preserves all existing HR / cardio_load / RPE / title / source fields untouched so re-running on an
+    HR-less Apple Watch GPX never wipes externally fused heart-rate load. Passes `raw_store`/`device_id`
+    when available so externally fused Mi Band HR stays consistent inside `active_mask`.
+    """
+    out = dict(m)
+    met = dict(out.get("metabolic") or {})
+    geo = dict(out.get("geo") or {})
+    summary = str(out.get("summary") or "")
+    computed_mode = str(met.get("metrics_computed_under_pitch_mode") or met.get("pitch_mode") or "")
+    if not computed_mode and summary:
+        if "小场模式" in summary:
+            computed_mode = "small_sided"
+        elif "标准场" in summary:
+            computed_mode = "full_pitch"
+    if not computed_mode and prev_pitch_len_m is not None and float(prev_pitch_len_m) > 0.0:
+        computed_mode = "small_sided" if float(prev_pitch_len_m) < SMALL_SIDED_PITCH_MAX_LEN_M else "full_pitch"
+    target_mode = "small_sided" if (pitch_len_m > 0.0 and pitch_len_m < SMALL_SIDED_PITCH_MAX_LEN_M) else "full_pitch"
+    crossed = pitch_len_m > 0.0 and bool(computed_mode) and computed_mode != target_mode
+
+    src_bytes = raw_bytes
+    src_name = filename
+    if crossed and src_bytes is None:
+        sp = _resolve_match_source_path(data_dir, geo.get("source_path"))
+        if sp is not None:
+            try:
+                src_bytes = sp.read_bytes()
+                src_name = sp.name
+            except Exception as exc:
+                logger.warning("Could not read archived track %s for cross-52m recalibration: %s", sp, exc)
+                src_bytes = None
+
+    if crossed and src_bytes is not None:
+        try:
+            is_fit = src_name.lower().endswith(".fit") or (len(src_bytes) >= 12 and src_bytes[8:12] == b".FIT")
+            if is_fit:
+                recalc = analyze_fit_bytes(
+                    src_bytes,
+                    filename=src_name or "match.fit",
+                    pitch_len_override_m=pitch_len_m,
+                    raw_store=raw_store,
+                    device_id=device_id,
+                )
+            else:
+                recalc = analyze_gpx_bytes(
+                    src_bytes,
+                    filename=src_name or "match.gpx",
+                    pitch_len_override_m=pitch_len_m,
+                    raw_store=raw_store,
+                    device_id=device_id,
+                )
+            for mk in (
+                "hsr_m",
+                "sprints",
+                "accels",
+                "decels",
+                "drop_pct",
+                "half",
+                "mech_load",
+                "burst",
+                "stamina",
+                "peak_accel_mps2",
+                "launch_accel_mps2",
+            ):
+                out[mk] = recalc[mk]
+            re_met = dict(recalc.get("metabolic") or {})
+            for rk in (
+                "pitch_mode",
+                "hsr_thresh_kmh",
+                "sprint_thresh_kmh",
+                "accel_thresh_mps2",
+                "hmpd_m",
+                "vhmpd_m",
+                "avg_power_wkg",
+                "peak_power_wkg",
+                "total_energy_kj_kg",
+                "metabolic_kcal",
+            ):
+                if rk in re_met:
+                    met[rk] = re_met[rk]
+            cardio_v = float(out.get("cardio_load") or 0.0)
+            mech_v = float(out.get("mech_load") or 0.0)
+            out["total_load"] = round(0.55 * cardio_v + 0.45 * mech_v, 1)
+            hz = dict(out.get("hr_zones") or {})
+            high_hr_min = float(hz.get("Z4 阈值", 0.0)) + float(hz.get("Z5 极限", 0.0))
+            dist_v = float(out.get("dist_km") or 0.0)
+            hsr_v = int(out.get("hsr_m") or 0)
+            hmpd_v = int(met.get("hmpd_m") or 0)
+            out["burnout"] = int(max(42, min(99, round(54 + 18 * (dist_v / 6.5) + 12 * (max(hsr_v, hmpd_v) / 700.0) + min(12, high_hr_min * 0.35)))))
+            met, new_summary = _apply_pitch_calibration_metadata(
+                met,
+                summary,
+                cov_pct=cov_pct,
+                cov_area=cov_area,
+                pitch_len_m=pitch_len_m,
+                recomputed=True,
+            )
+            new_summary = _rewrite_summary_metrics(
+                new_summary,
+                peak_accel_mps2=out.get("peak_accel_mps2"),
+                hmpd_m=met.get("hmpd_m"),
+                peak_power_wkg=met.get("peak_power_wkg"),
+            )
+            out["metabolic"] = met
+            out["summary"] = new_summary
+            return out
+        except Exception as exc:
+            logger.warning("Cross-52m mechanical recomputation failed, keeping computed thresholds intact: %s", exc)
+
+    met, new_summary = _apply_pitch_calibration_metadata(
+        met,
+        summary,
+        cov_pct=cov_pct,
+        cov_area=cov_area,
+        pitch_len_m=pitch_len_m,
+        recomputed=False,
+        prev_pitch_len_m=prev_pitch_len_m,
+    )
+    if out.get("metabolic") is not None or met:
+        out["metabolic"] = met
+    out["summary"] = new_summary
+    return out
 
 
 def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -317,6 +683,7 @@ class FootballStore:
     def __init__(self, db_path: Path | str) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = _get_db_lock(self.db_path)
         with self._connect() as conn:
             conn.executescript(SCHEMA_SQL)
             # Non-breaking migrations for existing football.db files
@@ -436,56 +803,57 @@ class FootballStore:
         tile_source: str = "gaode",
         name: str = "",
     ) -> dict[str, Any]:
-        existing = self.find_nearby_pitch_preset(anchor_lat, anchor_lon, max_dist_m=220.0)
-        now = _utc_now()
-        with self._connect() as conn:
-            if existing:
-                conn.execute(
-                    """UPDATE pitch_presets SET
-                           name=?, anchor_lat=?, anchor_lon=?,
-                           offset_east_m=?, offset_north_m=?,
-                           pitch_len_m=?, pitch_wid_m=?, pitch_rot_deg=?,
-                           tile_source=?, updated_at=?
-                       WHERE id=?""",
-                    (
-                        name or existing.get("name") or "",
-                        float(anchor_lat),
-                        float(anchor_lon),
-                        float(offset_east_m),
-                        float(offset_north_m),
-                        float(pitch_len_m),
-                        float(pitch_wid_m),
-                        float(pitch_rot_deg),
-                        tile_source,
-                        now,
-                        int(existing["id"]),
-                    ),
-                )
-                pid = int(existing["id"])
-            else:
-                cur = conn.execute(
-                    """INSERT INTO pitch_presets (
-                           name, anchor_lat, anchor_lon,
-                           offset_east_m, offset_north_m,
-                           pitch_len_m, pitch_wid_m, pitch_rot_deg,
-                           tile_source, updated_at
-                       ) VALUES (?,?,?,?,?,?,?,?,?,?)""",
-                    (
-                        name,
-                        float(anchor_lat),
-                        float(anchor_lon),
-                        float(offset_east_m),
-                        float(offset_north_m),
-                        float(pitch_len_m),
-                        float(pitch_wid_m),
-                        float(pitch_rot_deg),
-                        tile_source,
-                        now,
-                    ),
-                )
-                pid = int(cur.lastrowid)
-            row = conn.execute("SELECT * FROM pitch_presets WHERE id = ?", (pid,)).fetchone()
-        return dict(row)
+        with self._lock:
+            existing = self.find_nearby_pitch_preset(anchor_lat, anchor_lon, max_dist_m=220.0)
+            now = _utc_now()
+            with self._connect() as conn:
+                if existing:
+                    conn.execute(
+                        """UPDATE pitch_presets SET
+                               name=?, anchor_lat=?, anchor_lon=?,
+                               offset_east_m=?, offset_north_m=?,
+                               pitch_len_m=?, pitch_wid_m=?, pitch_rot_deg=?,
+                               tile_source=?, updated_at=?
+                           WHERE id=?""",
+                        (
+                            name or existing.get("name") or "",
+                            float(anchor_lat),
+                            float(anchor_lon),
+                            float(offset_east_m),
+                            float(offset_north_m),
+                            float(pitch_len_m),
+                            float(pitch_wid_m),
+                            float(pitch_rot_deg),
+                            tile_source,
+                            now,
+                            int(existing["id"]),
+                        ),
+                    )
+                    pid = int(existing["id"])
+                else:
+                    cur = conn.execute(
+                        """INSERT INTO pitch_presets (
+                               name, anchor_lat, anchor_lon,
+                               offset_east_m, offset_north_m,
+                               pitch_len_m, pitch_wid_m, pitch_rot_deg,
+                               tile_source, updated_at
+                           ) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                        (
+                            name,
+                            float(anchor_lat),
+                            float(anchor_lon),
+                            float(offset_east_m),
+                            float(offset_north_m),
+                            float(pitch_len_m),
+                            float(pitch_wid_m),
+                            float(pitch_rot_deg),
+                            tile_source,
+                            now,
+                        ),
+                    )
+                    pid = int(cur.lastrowid)
+                row = conn.execute("SELECT * FROM pitch_presets WHERE id = ?", (pid,)).fetchone()
+            return dict(row)
 
     def calibrate_match_pitch(
         self,
@@ -501,91 +869,115 @@ class FootballStore:
         tile_source: str = "gaode",
         pitch_name: str = "",
         save_preset: bool = True,
+        raw_store: HealthRawStore | None = None,
+        device_id: str = "",
     ) -> dict[str, Any]:
         """Apply parallel satellite drift offset & pitch box calibration to a match and recompute coverage/heatmap."""
-        with self._connect() as conn:
-            row = conn.execute("SELECT * FROM matches WHERE id = ?", (int(match_id),)).fetchone()
-            if not row:
-                raise ValueError(f"match id={match_id} not found")
-            geo = json.loads(row["geo_json"] or "{}")
-            if not geo or "center_lat" not in geo:
-                raise ValueError("该场比赛不含 GPS 坐标，无法进行卫星球场校准")
+        with self._lock:
+            with self._connect() as conn:
+                row = conn.execute("SELECT * FROM matches WHERE id = ?", (int(match_id),)).fetchone()
+                if not row:
+                    raise ValueError(f"match id={match_id} not found")
+                geo = json.loads(row["geo_json"] or "{}")
+                if not geo or "center_lat" not in geo:
+                    raise ValueError("该场比赛不含 GPS 坐标，无法进行卫星球场校准")
 
-            p_len = round(max(25.0, min(125.0, float(pitch_len_m))), 1)
-            p_wid = round(max(15.0, min(90.0, float(pitch_wid_m))), 1)
-            p_rot = round(float(pitch_rot_deg), 1)
-            off_e = round(float(offset_east_m), 2)
-            off_n = round(float(offset_north_m), 2)
-            pdx = round(float(pitch_dx_m), 2)
-            pdy = round(float(pitch_dy_m), 2)
-            tsrc = tile_source if tile_source in ("gaode", "esri", "plain") else "gaode"
+                p_len = round(max(25.0, min(125.0, float(pitch_len_m))), 1)
+                p_wid = round(max(15.0, min(90.0, float(pitch_wid_m))), 1)
+                p_rot = round(float(pitch_rot_deg), 1)
+                off_e = round(float(offset_east_m), 2)
+                off_n = round(float(offset_north_m), 2)
+                pdx = round(float(pitch_dx_m), 2)
+                pdy = round(float(pitch_dy_m), 2)
+                tsrc = tile_source if tile_source in ("gaode", "esri", "plain") else "gaode"
 
-            track_xy = geo.get("track_xy") or []
-            heatmap, cov_pct, cov_area = project_pitch_heatmap_and_coverage(
-                track_xy,
-                pitch_dx_m=pdx,
-                pitch_dy_m=pdy,
-                pitch_len_m=p_len,
-                pitch_wid_m=p_wid,
-                pitch_rot_deg=p_rot,
-            )
-            geo["offset_east_m"] = off_e
-            geo["offset_north_m"] = off_n
-            geo["pitch_dx_m"] = pdx
-            geo["pitch_dy_m"] = pdy
-            geo["pitch_len_m"] = p_len
-            geo["pitch_wid_m"] = p_wid
-            geo["pitch_rot_deg"] = p_rot
-            geo["tile_source"] = tsrc
-            geo["calibrated"] = True
-            if pitch_name:
-                geo["pitch_name"] = pitch_name
+                track_xy = geo.get("track_xy") or []
+                heatmap, cov_pct, cov_area = project_pitch_heatmap_and_coverage(
+                    track_xy,
+                    pitch_dx_m=pdx,
+                    pitch_dy_m=pdy,
+                    pitch_len_m=p_len,
+                    pitch_wid_m=p_wid,
+                    pitch_rot_deg=p_rot,
+                )
+                prev_p_len = float(geo.get("pitch_len_m") or 0.0) or None
+                geo["offset_east_m"] = off_e
+                geo["offset_north_m"] = off_n
+                geo["pitch_dx_m"] = pdx
+                geo["pitch_dy_m"] = pdy
+                geo["pitch_len_m"] = p_len
+                geo["pitch_wid_m"] = p_wid
+                geo["pitch_rot_deg"] = p_rot
+                geo["tile_source"] = tsrc
+                geo["calibrated"] = True
+                if pitch_name:
+                    geo["pitch_name"] = pitch_name
 
-            metabolic = json.loads(row["metabolic_json"] or "{}") if "metabolic_json" in row.keys() else {}
-            metabolic, new_summary = _apply_pitch_calibration_metadata(
-                metabolic,
-                str(row["summary"] or ""),
-                cov_pct=cov_pct,
-                cov_area=cov_area,
-                pitch_len_m=p_len,
-            )
+                cur_dict = self._match_row_to_dict(row)
+                cur_dict["geo"] = geo
+                recalced = _recompute_pitch_mode_for_match(
+                    cur_dict,
+                    cov_pct=cov_pct,
+                    cov_area=cov_area,
+                    pitch_len_m=p_len,
+                    data_dir=self.db_path.parent,
+                    raw_store=raw_store,
+                    device_id=device_id,
+                    prev_pitch_len_m=prev_p_len,
+                )
 
-            conn.execute(
-                """UPDATE matches SET
-                       heatmap_json = ?, coverage_pct = ?, covered_area_m2 = ?, geo_json = ?,
-                       metabolic_json = ?, summary = ?
-                   WHERE id = ?""",
-                (
-                    json.dumps(heatmap),
-                    cov_pct,
-                    cov_area,
-                    json.dumps(geo, ensure_ascii=False),
-                    json.dumps(metabolic, ensure_ascii=False),
-                    new_summary,
-                    int(match_id),
-                ),
-            )
-            updated = conn.execute("SELECT * FROM matches WHERE id = ?", (int(match_id),)).fetchone()
+                conn.execute(
+                    """UPDATE matches SET
+                           heatmap_json = ?, coverage_pct = ?, covered_area_m2 = ?, geo_json = ?,
+                           hsr_m = ?, sprints = ?, accels = ?, decels = ?, drop_pct = ?,
+                           half_json = ?, mech_load = ?, total_load = ?, burst = ?, stamina = ?,
+                           burnout = ?, peak_accel_mps2 = ?, launch_accel_mps2 = ?,
+                           metabolic_json = ?, summary = ?
+                       WHERE id = ?""",
+                    (
+                        json.dumps(heatmap),
+                        cov_pct,
+                        cov_area,
+                        json.dumps(geo, ensure_ascii=False),
+                        recalced.get("hsr_m"),
+                        recalced.get("sprints"),
+                        recalced.get("accels"),
+                        recalced.get("decels"),
+                        recalced.get("drop_pct"),
+                        json.dumps(recalced.get("half") or {}, ensure_ascii=False),
+                        float(recalced.get("mech_load") or 0.0),
+                        float(recalced.get("total_load") or 0.0),
+                        recalced.get("burst"),
+                        recalced.get("stamina"),
+                        int(recalced.get("burnout") or row["burnout"]),
+                        recalced.get("peak_accel_mps2"),
+                        recalced.get("launch_accel_mps2"),
+                        json.dumps(recalced.get("metabolic") or {}, ensure_ascii=False),
+                        str(recalced.get("summary") or ""),
+                        int(match_id),
+                    ),
+                )
+                updated = conn.execute("SELECT * FROM matches WHERE id = ?", (int(match_id),)).fetchone()
 
-        if save_preset:
-            c_lat = float(geo["center_lat"])
-            c_lon = float(geo["center_lon"])
-            m_lat = 111132.0
-            m_lon = 111320.0 * math.cos(math.radians(c_lat))
-            anchor_lat = c_lat + pdy / m_lat
-            anchor_lon = c_lon + pdx / m_lon
-            self.save_pitch_preset(
-                anchor_lat=anchor_lat,
-                anchor_lon=anchor_lon,
-                offset_east_m=off_e,
-                offset_north_m=off_n,
-                pitch_len_m=p_len,
-                pitch_wid_m=p_wid,
-                pitch_rot_deg=p_rot,
-                tile_source=tsrc,
-                name=pitch_name,
-            )
-        return self._match_row_to_dict(updated)
+            if save_preset:
+                c_lat = float(geo["center_lat"])
+                c_lon = float(geo["center_lon"])
+                m_lat = 111132.0
+                m_lon = 111320.0 * math.cos(math.radians(c_lat))
+                anchor_lat = c_lat + pdy / m_lat
+                anchor_lon = c_lon + pdx / m_lon
+                self.save_pitch_preset(
+                    anchor_lat=anchor_lat,
+                    anchor_lon=anchor_lon,
+                    offset_east_m=off_e,
+                    offset_north_m=off_n,
+                    pitch_len_m=p_len,
+                    pitch_wid_m=p_wid,
+                    pitch_rot_deg=p_rot,
+                    tile_source=tsrc,
+                    name=pitch_name,
+                )
+            return self._match_row_to_dict(updated)
 
     # ---------------- Matches ----------------
     def has_session_id(self, session_id: str) -> bool:
@@ -598,118 +990,227 @@ class FootballStore:
             row = conn.execute("SELECT * FROM matches WHERE session_id = ? LIMIT 1", (str(session_id),)).fetchone()
             return self._match_row_to_dict(row) if row is not None else None
 
-    def upsert_match(self, m: dict[str, Any]) -> dict[str, Any]:
-        # Preserve existing manual pitch calibration / HR / RPE on re-ingest unless incoming explicitly supplies them
+    def upsert_match(
+        self,
+        m: dict[str, Any],
+        *,
+        raw_bytes: bytes | None = None,
+        filename: str = "",
+        raw_store: HealthRawStore | None = None,
+        device_id: str = "",
+    ) -> dict[str, Any]:
+        # Serialize read-modify-write per football.db under ThreadingHTTPServer (zero TOCTOU race).
+        with self._lock:
+            return self._upsert_match_locked(
+                m,
+                raw_bytes=raw_bytes,
+                filename=filename,
+                raw_store=raw_store,
+                device_id=device_id,
+            )
+
+    def _upsert_match_locked(
+        self,
+        m: dict[str, Any],
+        *,
+        raw_bytes: bytes | None = None,
+        filename: str = "",
+        raw_store: HealthRawStore | None = None,
+        device_id: str = "",
+    ) -> dict[str, Any]:
+        # Preserve existing manual pitch calibration / HR / RPE on re-ingest unless incoming explicitly supplies them,
+        # AND canonicalize overlapping multi-source recordings (>=50% overlap, e.g. FR935 FIT + Mi Band 11 GPX)
+        # at ingest time using a total deterministic ordering so football.db never splits or ping-pongs rows.
         m = dict(m)
         geo = dict(m.get("geo") or {})
-        with self._connect() as conn:
-            existing_row = conn.execute("SELECT * FROM matches WHERE session_id = ?", (m["session_id"],)).fetchone()
-        if existing_row is not None:
-            ex_geo = json.loads(existing_row["geo_json"] or "{}") if "geo_json" in existing_row.keys() else {}
-            if ex_geo.get("calibrated") and not geo.get("calibrated") and "center_lat" in geo:
-                for gk in (
-                    "offset_east_m",
-                    "offset_north_m",
-                    "pitch_dx_m",
-                    "pitch_dy_m",
-                    "pitch_len_m",
-                    "pitch_wid_m",
-                    "pitch_rot_deg",
-                    "tile_source",
-                    "pitch_name",
-                ):
-                    if gk in ex_geo:
-                        geo[gk] = ex_geo[gk]
-                # Rebase pitch_dx_m / pitch_dy_m if re-analysis shifted center_lat/center_lon
-                if "center_lat" in ex_geo and "center_lon" in ex_geo:
-                    new_c_lat = float(geo["center_lat"])
-                    new_c_lon = float(geo["center_lon"])
-                    old_c_lat = float(ex_geo["center_lat"])
-                    old_c_lon = float(ex_geo["center_lon"])
-                    m_lat_r = 111132.0
-                    m_lon_r = 111320.0 * math.cos(math.radians(new_c_lat))
-                    geo["pitch_dx_m"] = round(float(geo.get("pitch_dx_m") or 0.0) + (old_c_lon - new_c_lon) * m_lon_r, 2)
-                    geo["pitch_dy_m"] = round(float(geo.get("pitch_dy_m") or 0.0) + (old_c_lat - new_c_lat) * m_lat_r, 2)
-                geo["calibrated"] = True
-                hm, cov_pct, cov_area = project_pitch_heatmap_and_coverage(
-                    geo.get("track_xy") or [],
-                    pitch_dx_m=float(geo.get("pitch_dx_m") or 0.0),
-                    pitch_dy_m=float(geo.get("pitch_dy_m") or 0.0),
-                    pitch_len_m=float(geo.get("pitch_len_m") or 62.0),
-                    pitch_wid_m=float(geo.get("pitch_wid_m") or 42.0),
-                    pitch_rot_deg=float(geo.get("pitch_rot_deg") or 0.0),
-                )
-                m["heatmap"] = hm
-                m["coverage_pct"] = cov_pct
-                m["covered_area_m2"] = cov_area
-                m["geo"] = geo
-                met_c, sum_c = _apply_pitch_calibration_metadata(
-                    dict(m.get("metabolic") or {}),
-                    str(m.get("summary") or ""),
-                    cov_pct=cov_pct,
-                    cov_area=cov_area,
-                    pitch_len_m=float(geo.get("pitch_len_m") or 0.0),
-                )
-                if m.get("metabolic") is not None or met_c:
-                    m["metabolic"] = met_c
-                m["summary"] = sum_c
-            if m.get("rpe") is None and existing_row["rpe"] is not None:
-                m["rpe"] = existing_row["rpe"]
-            if m.get("avg_hr") is None and existing_row["avg_hr"] is not None:
-                old_avg_hr = float(existing_row["avg_hr"])
-                old_active = float(existing_row["active_min"] or 0.0)
-                new_active = float(m.get("active_min") or 0.0)
-                old_zones = json.loads(existing_row["hr_zones_json"] or "{}")
-                old_zones_sum = sum(float(v) for v in old_zones.values() if isinstance(v, (int, float)))
-                old_method = str(existing_row["load_method"] or "")
-                old_cardio = float(existing_row["cardio_load"] or 0.0)
-                m["avg_hr"] = existing_row["avg_hr"]
-                m["max_hr"] = existing_row["max_hr"]
-                # Rescale HR zones & cardio_load proportionally to NEW active_min so:
-                # 1) Custom (hr_rest, hr_max) TRIMP is preserved linearly without default-parameter drift.
-                # 2) Valid matches with partial PPG HR validity (old_zones_sum < old_active) are NEVER inflated.
-                # 3) Already-migrated rows whose old_zones_sum > old_active * 1.10 (e.g. 47.3 vs 31.9)
-                #    or whose TRIMP exceeds physical max (4.37 * active_min) are cleanly healed.
-                # 4) Zero active_min zeros out both HR zones and cardio_load.
-                eff_old_dur = (
-                    old_zones_sum
-                    if (old_zones_sum > 0.5 and (old_active <= 0.5 or old_zones_sum > old_active * 1.10))
-                    else old_active
-                )
-                if new_active <= 0.0:
-                    m["hr_zones"] = {k: 0.0 for k in old_zones}
-                    new_cardio = 0.0
-                else:
-                    if eff_old_dur > 0.5 and abs(new_active - eff_old_dur) > 0.5:
-                        z_scale = new_active / eff_old_dur
-                        m["hr_zones"] = {k: round(float(v) * z_scale, 1) for k, v in old_zones.items()}
-                    else:
-                        m["hr_zones"] = old_zones
-                    if eff_old_dur > 0.5:
-                        scaled_cardio = old_cardio * (new_active / eff_old_dur)
-                        if "TRIMP" in old_method and scaled_cardio > new_active * 4.37:
-                            new_cardio = round(_bannister_trimp(new_active, old_avg_hr), 1)
-                        else:
-                            new_cardio = round(scaled_cardio, 1)
-                    elif "TRIMP" in old_method:
-                        new_cardio = round(_bannister_trimp(new_active, old_avg_hr), 1)
-                    else:
-                        new_cardio = round(old_cardio, 1)
-                m["cardio_load"] = new_cardio
-                m["load_method"] = old_method
-                if m.get("dist_km") is None and float(m.get("mech_load") or 0.0) == 0.0:
-                    m["total_load"] = round(float(m["cardio_load"]), 1)
-                else:
-                    m["total_load"] = round(0.55 * float(m["cardio_load"]) + 0.45 * float(m.get("mech_load") or 0.0), 1)
-                    # Keep burnout consistent with rescaled Z4+Z5 high-HR minutes
-                    hz = m["hr_zones"]
-                    high_hr_min = float(hz.get("Z4 阈值", 0.0)) + float(hz.get("Z5 极限", 0.0))
-                    dist_v = float(m.get("dist_km") or 0.0)
-                    hsr_v = int(m.get("hsr_m") or 0)
-                    hmpd_v = int((m.get("metabolic") or {}).get("hmpd_m") or 0)
-                    m["burnout"] = int(max(42, min(99, round(54 + 18 * (dist_v / 6.5) + 12 * (max(hsr_v, hmpd_v) / 700.0) + min(12, high_hr_min * 0.35)))))
+        m["geo"] = geo
+        m_sid = str(m["session_id"])
+        m_st = int(m["start_ts_ms"])
+        m_en = int(m["end_ts_ms"])
 
-        # If GPX match has geo & is not yet manually calibrated, auto-apply saved nearby pitch preset (within 300m)
+        with self._connect() as conn:
+            existing_row = conn.execute("SELECT * FROM matches WHERE session_id = ?", (m_sid,)).fetchone()
+            cand_rows = conn.execute(
+                """SELECT * FROM matches
+                   WHERE session_id != ? AND start_ts_ms <= ? AND end_ts_ms >= ?""",
+                (m_sid, m_en, m_st),
+            ).fetchall()
+
+        def _migrate_calibration(
+            dst: dict[str, Any],
+            src_geo: dict[str, Any],
+            *,
+            dst_raw_bytes: bytes | None = raw_bytes,
+            dst_filename: str = filename,
+        ) -> bool:
+            dst_geo = dict(dst.get("geo") or {})
+            if not (src_geo.get("calibrated") and not dst_geo.get("calibrated") and "center_lat" in dst_geo):
+                return False
+            prev_p_len = float(dst_geo.get("pitch_len_m") or 0.0) or None
+            for gk in (
+                "offset_east_m",
+                "offset_north_m",
+                "pitch_dx_m",
+                "pitch_dy_m",
+                "pitch_len_m",
+                "pitch_wid_m",
+                "pitch_rot_deg",
+                "tile_source",
+                "pitch_name",
+            ):
+                if gk in src_geo:
+                    dst_geo[gk] = src_geo[gk]
+            if "center_lat" in src_geo and "center_lon" in src_geo:
+                new_c_lat = float(dst_geo["center_lat"])
+                new_c_lon = float(dst_geo["center_lon"])
+                old_c_lat = float(src_geo["center_lat"])
+                old_c_lon = float(src_geo["center_lon"])
+                m_lat_r = 111132.0
+                m_lon_r = 111320.0 * math.cos(math.radians(new_c_lat))
+                dst_geo["pitch_dx_m"] = round(float(dst_geo.get("pitch_dx_m") or 0.0) + (old_c_lon - new_c_lon) * m_lon_r, 2)
+                dst_geo["pitch_dy_m"] = round(float(dst_geo.get("pitch_dy_m") or 0.0) + (old_c_lat - new_c_lat) * m_lat_r, 2)
+            dst_geo["calibrated"] = True
+            hm, cov_pct, cov_area = project_pitch_heatmap_and_coverage(
+                dst_geo.get("track_xy") or [],
+                pitch_dx_m=float(dst_geo.get("pitch_dx_m") or 0.0),
+                pitch_dy_m=float(dst_geo.get("pitch_dy_m") or 0.0),
+                pitch_len_m=float(dst_geo.get("pitch_len_m") or 62.0),
+                pitch_wid_m=float(dst_geo.get("pitch_wid_m") or 42.0),
+                pitch_rot_deg=float(dst_geo.get("pitch_rot_deg") or 0.0),
+            )
+            dst["heatmap"] = hm
+            dst["coverage_pct"] = cov_pct
+            dst["covered_area_m2"] = cov_area
+            dst["geo"] = dst_geo
+            recalced = _recompute_pitch_mode_for_match(
+                dst,
+                cov_pct=cov_pct,
+                cov_area=cov_area,
+                pitch_len_m=float(dst_geo.get("pitch_len_m") or 0.0),
+                data_dir=self.db_path.parent,
+                raw_bytes=dst_raw_bytes,
+                filename=dst_filename,
+                raw_store=raw_store,
+                device_id=device_id,
+                prev_pitch_len_m=prev_p_len,
+            )
+            dst.update(recalced)
+            return True
+
+        if existing_row is not None:
+            ex_dict = self._match_row_to_dict(existing_row)
+            ex_geo = dict(ex_dict.get("geo") or {})
+            if ex_geo.get("source_path") and not geo.get("source_path"):
+                geo["source_path"] = ex_geo["source_path"]
+                m["geo"] = geo
+            _migrate_calibration(m, ex_geo)
+            geo = dict(m.get("geo") or {})
+            if m.get("rpe") is None and ex_dict.get("rpe") is not None:
+                m["rpe"] = ex_dict["rpe"]
+            if _match_hr_rank(m) < _match_hr_rank(ex_dict):
+                _transfer_hr_rescaled(m, ex_dict)
+
+        # Canonicalize overlapping matches from different sources/hashes (e.g. FIT vs GPX, Batch1 vs Batch2 GPX)
+        overlaps = [
+            self._match_row_to_dict(r)
+            for r in cand_rows
+            if _matches_overlap_same_session(m_st, m_en, int(r["start_ts_ms"]), int(r["end_ts_ms"]))
+        ]
+        delete_ids: list[int] = []
+        if overlaps:
+            m_hr = _match_hr_rank(m)
+            m_rank = _match_canonical_rank(m)
+            m_sp = str((m.get("geo") or {}).get("source_path") or "").strip()
+
+            def _ov_beats_incoming(ov: dict[str, Any]) -> bool:
+                ov_sp = str((ov.get("geo") or {}).get("source_path") or "").strip()
+                # If the SAME file on disk was overwritten in place (same source_path, new hash) with equal-or-better
+                # source/HR rank, incoming represents the live file on disk and replaces the obsolete hash.
+                if m_sp and ov_sp and m_sp == ov_sp:
+                    ov_p = _match_source_priority(ov["session_id"], str(ov.get("source") or ""))
+                    m_p = _match_source_priority(m_sid, str(m.get("source") or ""))
+                    if ov_p > m_p:
+                        return True
+                    if ov_p == m_p and _match_hr_rank(ov) > m_hr:
+                        return True
+                    return False
+                # Otherwise use total deterministic ordering to prevent equal-rank inbox ping-pong!
+                return _match_canonical_rank(ov) >= m_rank
+
+            dominant = [ov for ov in overlaps if _ov_beats_incoming(ov)]
+            if dominant:
+                winner = max(dominant, key=_match_canonical_rank)
+                changed = False
+                if winner.get("rpe") is None and m.get("rpe") is not None:
+                    winner["rpe"] = m["rpe"]
+                    changed = True
+                if _migrate_calibration(winner, dict(m.get("geo") or {}), dst_raw_bytes=None, dst_filename=""):
+                    changed = True
+                if m_hr > _match_hr_rank(winner):
+                    _transfer_hr_rescaled(winner, m, merged_from_sid=m_sid)
+                    changed = True
+                prune_existing_id = int(existing_row["id"]) if existing_row is not None else None
+                if changed or prune_existing_id is not None:
+                    with self._connect() as conn:
+                        if prune_existing_id is not None and prune_existing_id != int(winner["id"]):
+                            conn.execute("DELETE FROM matches WHERE id = ?", (prune_existing_id,))
+                        if changed:
+                            conn.execute(
+                                """UPDATE matches SET
+                                       heatmap_json = ?, coverage_pct = ?, covered_area_m2 = ?, geo_json = ?,
+                                       hsr_m = ?, sprints = ?, accels = ?, decels = ?, drop_pct = ?,
+                                       half_json = ?, mech_load = ?, burst = ?, stamina = ?,
+                                       peak_accel_mps2 = ?, launch_accel_mps2 = ?,
+                                       avg_hr = ?, max_hr = ?, hr_zones_json = ?,
+                                       cardio_load = ?, total_load = ?, load_method = ?,
+                                       burnout = ?, rpe = ?, metabolic_json = ?, summary = ?
+                                   WHERE id = ?""",
+                                (
+                                    json.dumps(winner.get("heatmap") or []),
+                                    winner.get("coverage_pct"),
+                                    winner.get("covered_area_m2"),
+                                    json.dumps(winner.get("geo") or {}, ensure_ascii=False),
+                                    winner.get("hsr_m"),
+                                    winner.get("sprints"),
+                                    winner.get("accels"),
+                                    winner.get("decels"),
+                                    winner.get("drop_pct"),
+                                    json.dumps(winner.get("half") or {}, ensure_ascii=False),
+                                    float(winner.get("mech_load") or 0.0),
+                                    winner.get("burst"),
+                                    winner.get("stamina"),
+                                    winner.get("peak_accel_mps2"),
+                                    winner.get("launch_accel_mps2"),
+                                    winner.get("avg_hr"),
+                                    winner.get("max_hr"),
+                                    json.dumps(winner.get("hr_zones") or {}, ensure_ascii=False),
+                                    float(winner.get("cardio_load") or 0.0),
+                                    float(winner.get("total_load") or 0.0),
+                                    str(winner.get("load_method") or ""),
+                                    int(winner.get("burnout") or 60),
+                                    winner.get("rpe"),
+                                    json.dumps(winner.get("metabolic") or {}, ensure_ascii=False),
+                                    str(winner.get("summary") or ""),
+                                    int(winner["id"]),
+                                ),
+                            )
+                        up_row = conn.execute("SELECT * FROM matches WHERE id = ?", (int(winner["id"]),)).fetchone()
+                    return self._match_row_to_dict(up_row)
+                return winner
+
+            # Incoming `m` beats or replaces all overlapping older rows: migrate RPE, calibration & superior HR
+            overlaps.sort(key=_match_canonical_rank, reverse=True)
+            for ov in overlaps:
+                if m.get("rpe") is None and ov.get("rpe") is not None:
+                    m["rpe"] = ov["rpe"]
+                _migrate_calibration(m, dict(ov.get("geo") or {}))
+                geo = dict(m.get("geo") or {})
+                if _match_hr_rank(ov) > _match_hr_rank(m):
+                    _transfer_hr_rescaled(m, ov, merged_from_sid=ov["session_id"])
+                delete_ids.append(int(ov["id"]))
+
+        # If GPX/FIT match has geo & is not yet manually calibrated, auto-apply saved nearby pitch preset (within 300m)
+        geo = dict(m.get("geo") or {})
         if geo and "center_lat" in geo and not geo.get("calibrated"):
             preset = self.find_nearby_pitch_preset(float(geo["center_lat"]), float(geo["center_lon"]), max_dist_m=300.0)
             if preset:
@@ -719,6 +1220,7 @@ class FootballStore:
                 m_lon = 111320.0 * math.cos(math.radians(c_lat))
                 pdx = round((float(preset["anchor_lon"]) - c_lon) * m_lon, 2)
                 pdy = round((float(preset["anchor_lat"]) - c_lat) * m_lat, 2)
+                prev_p_len_auto = float(geo.get("pitch_len_m") or 0.0) or None
                 geo["offset_east_m"] = float(preset["offset_east_m"])
                 geo["offset_north_m"] = float(preset["offset_north_m"])
                 geo["pitch_dx_m"] = pdx
@@ -744,18 +1246,22 @@ class FootballStore:
                 m["coverage_pct"] = cov_pct
                 m["covered_area_m2"] = cov_area
                 m["geo"] = geo
-                met_p, sum_p = _apply_pitch_calibration_metadata(
-                    dict(m.get("metabolic") or {}),
-                    str(m.get("summary") or ""),
+                m = _recompute_pitch_mode_for_match(
+                    m,
                     cov_pct=cov_pct,
                     cov_area=cov_area,
                     pitch_len_m=float(geo.get("pitch_len_m") or 0.0),
+                    data_dir=self.db_path.parent,
+                    raw_bytes=raw_bytes,
+                    filename=filename,
+                    raw_store=raw_store,
+                    device_id=device_id,
+                    prev_pitch_len_m=prev_p_len_auto,
                 )
-                if m.get("metabolic") is not None or met_p:
-                    m["metabolic"] = met_p
-                m["summary"] = sum_p
 
         with self._connect() as conn:
+            for did in delete_ids:
+                conn.execute("DELETE FROM matches WHERE id = ?", (did,))
             conn.execute(
                 """INSERT INTO matches (
                        session_id, date_str, start_ts_ms, end_ts_ms, title, source,
@@ -838,10 +1344,220 @@ class FootballStore:
             ).fetchall()
         return [self._match_row_to_dict(r) for r in rows]
 
+    def backfill_pending_match_hr(
+        self,
+        raw_store: HealthRawStore,
+        *,
+        device_id: str,
+        tz: ZoneInfo,
+        min_ts_ms: int = 0,
+        max_ts_ms: int = 0,
+        hr_rest: float = 57.0,
+        hr_max: float = 188.0,
+    ) -> list[dict[str, Any]]:
+        """Upgrade HR-less or 1-min-fallback matches (especially archived `raw_sports/*.fit`) once band HR arrives."""
+        if not device_id:
+            return []
+        if min_ts_ms <= 0:
+            min_ts_ms = max(0, int((datetime.now(timezone.utc) - timedelta(hours=48)).timestamp() * 1000))
+        with self._lock:
+            with self._connect() as conn:
+                # Filter pending HR rows directly in SQL so >50 already-filled newer matches can never push out older pending matches
+                hr_pending_clause = (
+                    "(avg_hr IS NULL OR (COALESCE(metabolic_json, '') NOT LIKE '%\"1hz_track\"%' "
+                    "AND COALESCE(metabolic_json, '') NOT LIKE '%\"1hz_band\"%'))"
+                )
+                if max_ts_ms > 0:
+                    rows = conn.execute(
+                        f"""SELECT * FROM matches
+                            WHERE end_ts_ms >= ? AND start_ts_ms <= ? AND {hr_pending_clause}
+                            ORDER BY start_ts_ms DESC LIMIT 200""",
+                        (int(min_ts_ms), int(max_ts_ms)),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        f"""SELECT * FROM matches
+                            WHERE end_ts_ms >= ? AND {hr_pending_clause}
+                            ORDER BY start_ts_ms DESC LIMIT 200""",
+                        (int(min_ts_ms),),
+                    ).fetchall()
+
+            upgraded: list[dict[str, Any]] = []
+            for row in rows:
+                cur_sid = str(row["session_id"])
+                # Re-verify row still exists (guards against earlier loop iteration consolidating legacy overlapping rows)
+                cur = self.get_match_by_session_id(cur_sid)
+                if cur is None:
+                    continue
+                cur_rank = _match_hr_rank(cur)
+                if cur_rank >= 3:
+                    continue
+                geo = dict(cur.get("geo") or {})
+                sp_rel = str(geo.get("source_path") or "").strip().replace("\\", "/")
+                sp = _resolve_match_source_path(self.db_path.parent, sp_rel)
+                if sp is not None:
+                    try:
+                        raw = sp.read_bytes()
+                        is_fit = sp.suffix.lower() == ".fit" or (len(raw) >= 12 and raw[8:12] == b".FIT")
+                        pitch_ov = float(geo["pitch_len_m"]) if geo.get("calibrated") and geo.get("pitch_len_m") else None
+                        if is_fit:
+                            re_rec = analyze_fit_bytes(
+                                raw,
+                                filename=sp.name,
+                                title=str(cur.get("title") or ""),
+                                tz=tz,
+                                hr_rest=hr_rest,
+                                hr_max=hr_max,
+                                pitch_len_override_m=pitch_ov,
+                                raw_store=raw_store,
+                                device_id=device_id,
+                            )
+                        else:
+                            re_rec = analyze_gpx_bytes(
+                                raw,
+                                filename=sp.name,
+                                title=str(cur.get("title") or ""),
+                                tz=tz,
+                                hr_rest=hr_rest,
+                                hr_max=hr_max,
+                                pitch_len_override_m=pitch_ov,
+                                raw_store=raw_store,
+                                device_id=device_id,
+                            )
+                        if _match_hr_rank(re_rec) > cur_rank:
+                            # For in-place overwritten `football_inbox/` files, keep the new content hash `session_id`
+                            # so subsequent `scan_football_inbox` hits the exact hash instead of desyncing;
+                            # for immutable `raw_sports/` archives, preserve the original `session_id`.
+                            if not sp_rel.startswith("football_inbox/"):
+                                re_rec["session_id"] = cur["session_id"]
+                            re_geo = dict(re_rec.get("geo") or {})
+                            re_geo["source_path"] = sp_rel
+                            re_rec["geo"] = re_geo
+                            upgraded.append(
+                                self.upsert_match(
+                                    re_rec,
+                                    raw_bytes=raw,
+                                    filename=sp.name,
+                                    raw_store=raw_store,
+                                    device_id=device_id,
+                                )
+                            )
+                    except Exception as exc:
+                        logger.warning("Pending HR re-analysis skipped for %s (%s): %s", cur["session_id"], sp.name, exc)
+                    # Never fall through into raw unfiltered fallback when an archived track file exists
+                    continue
+
+                # Direct fallback ONLY when no archived raw track file exists on disk
+                st_ms = int(cur["start_ts_ms"])
+                en_ms = int(cur["end_ts_ms"])
+                if st_ms <= 0 or en_ms <= st_ms:
+                    continue
+                try:
+                    hr_pairs: list[tuple[float, float]] = []
+                    new_res = ""
+                    with raw_store._connect() as rconn:
+                        s_rows = rconn.execute(
+                            """SELECT ts_sec, CAST(ROUND(AVG(heart_rate)) AS INTEGER) AS heart_rate
+                               FROM sport_workout_samples
+                               WHERE device_id = ? AND ts_sec >= ? AND ts_sec <= ?
+                                 AND heart_rate BETWEEN 40 AND 220
+                                 AND source != 'garmin_935_fit'
+                               GROUP BY ts_sec
+                               ORDER BY ts_sec ASC""",
+                            (device_id, st_ms // 1000 - 60, en_ms // 1000 + 60),
+                        ).fetchall()
+                        dur_for_gate = max(1.0, float(cur.get("active_min") or ((en_ms - st_ms) / 60000.0)))
+                        if len(s_rows) >= max(10, int(dur_for_gate * 15)):
+                            for idx_s, sr in enumerate(s_rows):
+                                dt_s = 1.0
+                                if idx_s > 0:
+                                    gap = int(sr["ts_sec"]) - int(s_rows[idx_s - 1]["ts_sec"])
+                                    dt_s = float(min(5, max(1, gap)))
+                                hr_pairs.append((float(sr["heart_rate"]), dt_s))
+                            new_res = "1hz_band"
+                        elif cur_rank == 0:
+                            m_rows = rconn.execute(
+                                """SELECT ts_ms, heart_rate FROM activity_minutes
+                                   WHERE device_id = ? AND ts_ms >= ? AND ts_ms <= ?
+                                     AND heart_rate BETWEEN 40 AND 220
+                                   ORDER BY ts_ms ASC""",
+                                (device_id, st_ms - 60_000, en_ms + 60_000),
+                            ).fetchall()
+                            if len(m_rows) >= max(3, int(dur_for_gate * 0.35)):
+                                hr_pairs = [(float(mr["heart_rate"]), 60.0) for mr in m_rows]
+                                new_res = "1min_band"
+                    if hr_pairs and new_res:
+                        hr_zones = _calc_hr_zones(hr_pairs, hr_max=hr_max)
+                        tot_dt = sum(dt for _, dt in hr_pairs)
+                        avg_hr = int(round(sum(h * dt for h, dt in hr_pairs) / max(1.0, tot_dt)))
+                        max_hr = int(round(max(h for h, _ in hr_pairs)))
+                        active_min = float(cur.get("active_min") or 0.0)
+                        if active_min <= 0.0:
+                            hr_zones = {k: 0.0 for k in hr_zones}
+                            cardio = 0.0
+                        else:
+                            zones_sum = sum(float(v) for v in hr_zones.values())
+                            cap_min = math.floor(active_min * 10.0 + 1e-9) / 10.0
+                            if zones_sum > cap_min:
+                                z_sc = cap_min / zones_sum if zones_sum > 0.0 else 0.0
+                                hr_zones = {k: round(float(v) * z_sc, 1) for k, v in hr_zones.items()}
+                                # Iteratively trim 0.1 rounding overshoot so sum(hr_zones) <= active_min strictly
+                                for _ in range(len(hr_zones) + 2):
+                                    overshoot = round(sum(hr_zones.values()) - cap_min, 1)
+                                    if overshoot <= 0.0 or not hr_zones:
+                                        break
+                                    max_zk = max(hr_zones, key=lambda k: hr_zones[k])
+                                    if hr_zones[max_zk] <= 0.0:
+                                        break
+                                    dec = min(hr_zones[max_zk], overshoot)
+                                    hr_zones[max_zk] = round(max(0.0, hr_zones[max_zk] - dec), 1)
+                            cardio = round(_bannister_trimp(active_min, float(avg_hr), hr_rest=hr_rest, hr_max=hr_max), 1)
+                        mech_v = float(cur.get("mech_load") or 0.0)
+                        is_gpsless = cur.get("dist_km") is None and mech_v == 0.0
+                        tot_v = round(cardio, 1) if is_gpsless else round(0.55 * cardio + 0.45 * mech_v, 1)
+                        met = dict(cur.get("metabolic") or {})
+                        met["hr_resolution"] = new_res
+                        met["hr_fused_from"] = "miband11"
+                        high_hr_min = float(hr_zones.get("Z4 阈值", 0.0)) + float(hr_zones.get("Z5 极限", 0.0))
+                        if is_gpsless:
+                            rpe_v = int(cur.get("rpe") or 7)
+                            burnout = int(max(45, min(98, round(46 + min(26, cardio * 0.16) + rpe_v * 2.5 + min(10, high_hr_min * 0.3)))))
+                        else:
+                            dist_v = float(cur.get("dist_km") or 0.0)
+                            hsr_v = int(cur.get("hsr_m") or 0)
+                            hmpd_v = int(met.get("hmpd_m") or 0)
+                            burnout = int(max(42, min(99, round(54 + 18 * (dist_v / 6.5) + 12 * (max(hsr_v, hmpd_v) / 700.0) + min(12, high_hr_min * 0.35)))))
+                        with self._connect() as conn:
+                            conn.execute(
+                                """UPDATE matches SET
+                                       avg_hr = ?, max_hr = ?, hr_zones_json = ?,
+                                       cardio_load = ?, total_load = ?, load_method = ?,
+                                       burnout = ?, metabolic_json = ?
+                                   WHERE id = ?""",
+                                (
+                                    avg_hr,
+                                    max_hr,
+                                    json.dumps(hr_zones, ensure_ascii=False),
+                                    cardio,
+                                    tot_v,
+                                    "Bannister TRIMP",
+                                    burnout,
+                                    json.dumps(met, ensure_ascii=False),
+                                    int(cur["id"]),
+                                ),
+                            )
+                            up_r = conn.execute("SELECT * FROM matches WHERE id = ?", (int(cur["id"]),)).fetchone()
+                        if up_r is not None:
+                            upgraded.append(self._match_row_to_dict(up_r))
+                except Exception as exc:
+                    logger.warning("Direct band HR backfill skipped for %s: %s", cur["session_id"], exc)
+            return upgraded
+
     def delete_match(self, match_id: int) -> bool:
-        with self._connect() as conn:
-            cur = conn.execute("DELETE FROM matches WHERE id = ?", (int(match_id),))
-            return cur.rowcount > 0
+        with self._lock:
+            with self._connect() as conn:
+                cur = conn.execute("DELETE FROM matches WHERE id = ?", (int(match_id),))
+                return cur.rowcount > 0
 
     def _match_row_to_dict(self, r: sqlite3.Row) -> dict[str, Any]:
         return {
@@ -946,6 +1662,7 @@ def _fuse_band_hr_into_points(
     device_id: str,
     *,
     max_gap_sec: float = 45.0,
+    hr_resolution_out: dict[str, str] | None = None,
 ) -> tuple[list[tuple[datetime, float, float, float | None, float | None, float | None]], bool]:
     """Fuse Mi Band 11 1 Hz workout HR (or 1-min activity HR) into GPX/FIT points lacking heart rate."""
     if not raw_pts or raw_store is None or not device_id:
@@ -956,21 +1673,29 @@ def _fuse_band_hr_into_points(
     ts_vals = [p[0].timestamp() for p in raw_pts]
     st_ms = int(min(ts_vals) * 1000) - 60_000
     en_ms = int(max(ts_vals) * 1000) + 60_000
+    span_sec = max(1.0, max(ts_vals) - min(ts_vals))
     band_hr_pts: list[tuple[float, float]] = []
-    min_dense = max(5, len(raw_pts) // 10)
+    # Scale 1 Hz density threshold by track duration (seconds), NOT trackpoint count, so both
+    # 5-10 Hz pods (36k pts/hr) and sparse 0.2 Hz tracks (720 pts/hr) classify 1 Hz band HR accurately!
+    min_dense = max(5, int(span_sec * 0.25))
+    res_tag = ""
     try:
         with raw_store._connect() as conn:
             s_rows = conn.execute(
                 """
-                SELECT ts_sec, heart_rate FROM sport_workout_samples
+                SELECT ts_sec, CAST(ROUND(AVG(heart_rate)) AS INTEGER) AS heart_rate
+                FROM sport_workout_samples
                 WHERE device_id = ? AND ts_sec >= ? AND ts_sec <= ?
                   AND heart_rate BETWEEN 40 AND 220
+                  AND source != 'garmin_935_fit'
+                GROUP BY ts_sec
                 ORDER BY ts_sec ASC
                 """,
                 (device_id, st_ms // 1000, en_ms // 1000),
             ).fetchall()
             if len(s_rows) >= min_dense:
                 band_hr_pts = [(float(r["ts_sec"]), float(r["heart_rate"])) for r in s_rows]
+                res_tag = "1hz_band"
             else:
                 m_rows = conn.execute(
                     """
@@ -985,6 +1710,8 @@ def _fuse_band_hr_into_points(
                 for r in s_rows:
                     merged_hr[float(r["ts_sec"])] = float(r["heart_rate"])
                 band_hr_pts = sorted(merged_hr.items())
+                if band_hr_pts:
+                    res_tag = "1min_band"
     except Exception as exc:
         logger.warning("Failed to query Mi Band HR for GPX/FIT fusion: %s", exc)
         band_hr_pts = []
@@ -1015,6 +1742,8 @@ def _fuse_band_hr_into_points(
             fused_pts.append(p)
     if matched < max(3, len(raw_pts) // 10):
         return raw_pts, False
+    if hr_resolution_out is not None and res_tag:
+        hr_resolution_out["hr_resolution"] = res_tag
     return fused_pts, True
 
 
@@ -1072,8 +1801,13 @@ def analyze_gpx_bytes(
     if len(raw_pts) < 10:
         raise ValueError("GPX 轨迹点太少（少于 10 个有效点）")
 
-    raw_pts, fused_band_hr = _fuse_band_hr_into_points(raw_pts, raw_store, device_id)
-    extra_meta = {"hr_fused_from": "miband11"} if fused_band_hr else None
+    hr_res_box: dict[str, str] = {}
+    raw_pts, fused_band_hr = _fuse_band_hr_into_points(raw_pts, raw_store, device_id, hr_resolution_out=hr_res_box)
+    extra_meta = (
+        {"hr_fused_from": "miband11", "hr_resolution": hr_res_box.get("hr_resolution") or "1min_band"}
+        if fused_band_hr
+        else None
+    )
 
     return analyze_track_points(
         raw_pts,
@@ -1114,13 +1848,18 @@ def analyze_fit_bytes(
         raise ValueError("FIT 轨迹点太少（少于 10 个有效 GPS 点）")
 
     # If Garmin FIT lacks HR (e.g. optical sensor disabled or off-wrist), fill from Mi Band 11 health_raw.db
-    raw_pts, fused_band_hr = _fuse_band_hr_into_points(raw_pts, raw_store, device_id, max_gap_sec=90.0)
+    hr_res_box: dict[str, str] = {}
+    raw_pts, fused_band_hr = _fuse_band_hr_into_points(
+        raw_pts, raw_store, device_id, max_gap_sec=90.0, hr_resolution_out=hr_res_box
+    )
 
     extra_meta: dict[str, Any] = {
         "fitSport": parsed.sport,
         "fitCrcValid": parsed.crc_valid,
         "hrFusedFromMiBand11": fused_band_hr,
     }
+    if fused_band_hr:
+        extra_meta["hr_resolution"] = hr_res_box.get("hr_resolution") or "1min_band"
     if len(parsed.accel_samples) >= 50:
         ax = [s.ax_mps2 for s in parsed.accel_samples]
         ay = [s.ay_mps2 for s in parsed.accel_samples]
@@ -1656,6 +2395,9 @@ def analyze_track_points(
     clean_title = title.strip() or f"{date_str[5:]} 球赛 ({Path(filename).stem[:14]})"
     if extra_metabolic:
         metabolic_obj = {**metabolic_obj, **extra_metabolic}
+    if not metabolic_obj.get("hr_resolution"):
+        metabolic_obj["hr_resolution"] = "1hz_track" if avg_hr is not None else "none"
+    metabolic_obj["metrics_computed_under_pitch_mode"] = metabolic_obj.get("pitch_mode")
 
     mode_tag = "小场模式" if is_small_sided else "标准场"
     summary = (
@@ -1815,6 +2557,7 @@ def build_quick_match_from_band_hr(
         "hr_zones": hr_zones,
         "half": {},
         "degradations": degs,
+        "metabolic": {"hr_resolution": "1min_band" if avg_hr is not None else "none"},
         "rpe": int(rpe),
     }
 
@@ -1874,7 +2617,57 @@ def compute_28d_load_trend(
     recent_list: list[dict[str, Any]] = []
     match_ranges: list[dict[str, Any]] = []
 
-    for m in reversed(matches):
+    # Defense-in-depth multi-source dedup across `matches` BEFORE accumulating daily EWMA series
+    # (prevents double-counting even if legacy/external DB rows contain dual-watch FR935 + Mi Band overlaps).
+    deduped_matches: list[dict[str, Any]] = []
+    ordered_candidates = sorted(
+        list(matches),
+        key=_match_canonical_rank,
+        reverse=True,
+    )
+    for m in ordered_candidates:
+        st_m = int(m.get("start_ts_ms") or 0)
+        en_m = int(m.get("end_ts_ms") or 0)
+        ov_win = next(
+            (
+                kept
+                for kept in deduped_matches
+                if _matches_overlap_same_session(
+                    st_m, en_m, int(kept.get("start_ts_ms") or 0), int(kept.get("end_ts_ms") or 0)
+                )
+            ),
+            None,
+        )
+        if ov_win is not None:
+            # If the lower-priority duplicate has higher HR rank (e.g. Band HR on an HR-less FIT), borrow its cardio
+            # proportionally rescaled to ov_win's active_min (zeroing when ov_win.active_min <= 0.5).
+            if _match_hr_rank(m) > _match_hr_rank(ov_win) and float(m.get("cardio_load") or 0.0) > 0.0:
+                m_cardio = float(m["cardio_load"])
+                m_act = float(m.get("active_min") or 0.0)
+                ov_act = float(ov_win.get("active_min") or 0.0)
+                if ov_act <= 0.5:
+                    borrowed_c = 0.0
+                elif m_act > 0.5 and abs(ov_act - m_act) > 0.5:
+                    scaled_c = m_cardio * (ov_act / m_act)
+                    if "TRIMP" in str(m.get("load_method") or "") and scaled_c > ov_act * 4.37 and m.get("avg_hr") is not None:
+                        borrowed_c = round(_bannister_trimp(ov_act, float(m["avg_hr"])), 1)
+                    else:
+                        borrowed_c = round(scaled_c, 1)
+                else:
+                    borrowed_c = round(m_cardio, 1)
+                ov_win["cardio_load"] = borrowed_c
+                ov_win["avg_hr"] = m.get("avg_hr")
+                ov_win["metabolic"] = {**(ov_win.get("metabolic") or {}), "hr_resolution": (m.get("metabolic") or {}).get("hr_resolution")}
+                mech_w = float(ov_win.get("mech_load") or 0.0)
+                if ov_win.get("dist_km") is None and mech_w == 0.0:
+                    ov_win["total_load"] = round(borrowed_c, 1)
+                else:
+                    ov_win["total_load"] = round(0.55 * borrowed_c + 0.45 * mech_w, 1)
+            continue
+        deduped_matches.append(dict(m))
+    deduped_matches.sort(key=lambda x: (str(x.get("date") or ""), int(x.get("start_ts_ms") or 0)))
+
+    for m in deduped_matches:
         st_m = int(m.get("start_ts_ms") or 0)
         en_m = int(m.get("end_ts_ms") or 0)
         try:
@@ -2033,6 +2826,8 @@ def scan_football_inbox(
     tz: ZoneInfo,
     raw_store: HealthRawStore | None = None,
     device_id: str = "",
+    hr_rest: float = 57.0,
+    hr_max: float = 188.0,
 ) -> list[dict[str, Any]]:
     """Auto-ingest any new .gpx or .fit files dropped into <data_dir>/football_inbox/ without overwriting."""
     if not inbox_dir.is_dir():
@@ -2053,78 +2848,48 @@ def scan_football_inbox(
             sid = prefix + hashlib.sha256(raw).hexdigest()[:12]
             existing = fb_store.get_match_by_session_id(sid)
             if existing is not None:
-                # Re-check HR-less existing stubs once band HR arrives in health_raw.db
-                if existing.get("avg_hr") is not None or raw_store is None or not device_id:
+                # Re-check HR-less OR 1-min-fallback existing matches once 1 Hz band HR arrives in health_raw.db
+                if _match_hr_rank(existing) >= 3 or raw_store is None or not device_id:
                     continue
+            ex_title = str(existing["title"]) if existing is not None and existing.get("title") else ""
+            ex_geo = (existing.get("geo") or {}) if existing is not None else {}
+            pitch_ov = float(ex_geo["pitch_len_m"]) if ex_geo.get("calibrated") and ex_geo.get("pitch_len_m") else None
             if is_fit:
-                rec = analyze_fit_bytes(raw, filename=p.name, tz=tz, raw_store=raw_store, device_id=device_id)
+                rec = analyze_fit_bytes(
+                    raw,
+                    filename=p.name,
+                    title=ex_title,
+                    tz=tz,
+                    hr_rest=hr_rest,
+                    hr_max=hr_max,
+                    pitch_len_override_m=pitch_ov,
+                    raw_store=raw_store,
+                    device_id=device_id,
+                )
             else:
-                rec = analyze_gpx_bytes(raw, filename=p.name, tz=tz, raw_store=raw_store, device_id=device_id)
-            if existing is not None and rec.get("avg_hr") is None:
+                rec = analyze_gpx_bytes(
+                    raw,
+                    filename=p.name,
+                    title=ex_title,
+                    tz=tz,
+                    hr_rest=hr_rest,
+                    hr_max=hr_max,
+                    pitch_len_override_m=pitch_ov,
+                    raw_store=raw_store,
+                    device_id=device_id,
+                )
+            if existing is not None and _match_hr_rank(rec) <= _match_hr_rank(existing):
                 continue
-            # If an upgraded HR-enriched GPX replaced an earlier HR-less stub for the same match (±5 min),
-            # preserve user RPE & manual pitch calibration onto `rec` before pruning the old stub.
-            if rec.get("avg_hr") is not None:
-                st_ms = int(rec["start_ts_ms"])
-                for old in fb_store.list_matches(limit=200):
-                    if (
-                        old["session_id"] != rec["session_id"]
-                        and old["session_id"].startswith("gpx_")
-                        and old.get("avg_hr") is None
-                        and abs(int(old["start_ts_ms"]) - st_ms) <= 300_000
-                    ):
-                        if rec.get("rpe") is None and old.get("rpe") is not None:
-                            rec["rpe"] = old["rpe"]
-                        old_geo = old.get("geo") or {}
-                        rec_geo = dict(rec.get("geo") or {})
-                        if old_geo.get("calibrated") and not rec_geo.get("calibrated") and "center_lat" in rec_geo:
-                            for gk in (
-                                "offset_east_m",
-                                "offset_north_m",
-                                "pitch_dx_m",
-                                "pitch_dy_m",
-                                "pitch_len_m",
-                                "pitch_wid_m",
-                                "pitch_rot_deg",
-                                "tile_source",
-                                "pitch_name",
-                            ):
-                                if gk in old_geo:
-                                    rec_geo[gk] = old_geo[gk]
-                            if "center_lat" in old_geo and "center_lon" in old_geo:
-                                new_c_lat = float(rec_geo["center_lat"])
-                                new_c_lon = float(rec_geo["center_lon"])
-                                old_c_lat = float(old_geo["center_lat"])
-                                old_c_lon = float(old_geo["center_lon"])
-                                m_lat_r = 111132.0
-                                m_lon_r = 111320.0 * math.cos(math.radians(new_c_lat))
-                                rec_geo["pitch_dx_m"] = round(float(rec_geo.get("pitch_dx_m") or 0.0) + (old_c_lon - new_c_lon) * m_lon_r, 2)
-                                rec_geo["pitch_dy_m"] = round(float(rec_geo.get("pitch_dy_m") or 0.0) + (old_c_lat - new_c_lat) * m_lat_r, 2)
-                            rec_geo["calibrated"] = True
-                            hm, cov_pct, cov_area = project_pitch_heatmap_and_coverage(
-                                rec_geo.get("track_xy") or [],
-                                pitch_dx_m=float(rec_geo.get("pitch_dx_m") or 0.0),
-                                pitch_dy_m=float(rec_geo.get("pitch_dy_m") or 0.0),
-                                pitch_len_m=float(rec_geo.get("pitch_len_m") or 62.0),
-                                pitch_wid_m=float(rec_geo.get("pitch_wid_m") or 42.0),
-                                pitch_rot_deg=float(rec_geo.get("pitch_rot_deg") or 0.0),
-                            )
-                            rec["heatmap"] = hm
-                            rec["coverage_pct"] = cov_pct
-                            rec["covered_area_m2"] = cov_area
-                            rec["geo"] = rec_geo
-                            met_o, sum_o = _apply_pitch_calibration_metadata(
-                                dict(rec.get("metabolic") or {}),
-                                str(rec.get("summary") or ""),
-                                cov_pct=cov_pct,
-                                cov_area=cov_area,
-                                pitch_len_m=float(rec_geo.get("pitch_len_m") or 0.0),
-                            )
-                            if rec.get("metabolic") is not None or met_o:
-                                rec["metabolic"] = met_o
-                            rec["summary"] = sum_o
-                        fb_store.delete_match(int(old["id"]))
-            imported.append(fb_store.upsert_match(rec))
+            try:
+                rel_sp = p.resolve().relative_to(fb_store.db_path.parent.resolve()).as_posix()
+                rec_geo = dict(rec.get("geo") or {})
+                rec_geo["source_path"] = rel_sp
+                rec["geo"] = rec_geo
+            except Exception:
+                pass
+            saved = fb_store.upsert_match(rec, raw_bytes=raw, filename=p.name, raw_store=raw_store, device_id=device_id)
+            if saved.get("session_id") == rec["session_id"]:
+                imported.append(saved)
         except Exception as exc:
             logger.warning("Failed to ingest football inbox file %s: %s", p.name, exc)
             continue

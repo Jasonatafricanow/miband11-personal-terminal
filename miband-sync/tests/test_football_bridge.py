@@ -39,9 +39,9 @@ class _FakeClient:
         self.replies.append((ref.app_id, payload))
 
 
-def _make_sample_gpx(*, minutes: int = 35, include_spike: bool = True) -> bytes:
+def _make_sample_gpx(*, minutes: int = 35, include_spike: bool = True, day_offset: int = 0) -> bytes:
     """Generate a compact 1Hz synthetic 8v8 football GPX with HR and optional GPS/HR artifacts."""
-    t0 = datetime(2026, 12, 12, 6, 0, 0, tzinfo=timezone.utc)
+    t0 = datetime(2026, 12, 12, 6, 0, 0, tzinfo=timezone.utc) + timedelta(days=day_offset)
     lat0, lon0 = 31.230000, 121.470000
     pts: list[str] = []
     total_sec = minutes * 60
@@ -194,8 +194,8 @@ def test_gpx_analysis_and_inbox_ingestion(tmp_path: Path) -> None:
     assert cal["geo"]["calibrated"] is True
     assert cal["coverage_pct"] > 0
 
-    # New GPX at the same stadium automatically inherits the saved parallel shift & pitch geometry
-    gpx2 = _make_sample_gpx(minutes=22, include_spike=False)
+    # New GPX at the same stadium next week automatically inherits the saved parallel shift & pitch geometry
+    gpx2 = _make_sample_gpx(minutes=22, include_spike=False, day_offset=7)
     rec2 = analyze_gpx_bytes(gpx2, filename="next_week.gpx", tz=cfg.tzinfo)
     saved2 = fb.upsert_match(rec2)
     assert saved2["geo"].get("preset_applied") is True
@@ -269,10 +269,10 @@ def test_football_web_http_endpoints(tmp_path: Path) -> None:
         h = json.loads(urllib.request.urlopen(f"{base}/health").read())
         assert h["ok"] is True
 
-        # POST /api/quick-match
+        # POST /api/quick-match (distinct match date 2026-12-11 so it doesn't overlap 2026-12-12 GPX upload)
         req = urllib.request.Request(
             f"{base}/api/quick-match",
-            data=json.dumps({"date": "2026-12-12", "start": "14:00", "durationMin": 80, "rpe": 7, "title": "测试局"}).encode(),
+            data=json.dumps({"date": "2026-12-11", "start": "14:00", "durationMin": 80, "rpe": 7, "title": "测试局"}).encode(),
             headers={"Content-Type": "application/json"},
             method="POST",
         )
@@ -983,6 +983,7 @@ def test_audit_v2_football_acwr_and_brage_fixes(tmp_path: Path) -> None:
     assert re_ppg["cardio_load"] == 140.0  # ZERO +17.6% inflation!
     assert sum(re_ppg["hr_zones"].values()) == 51.0
 
+    fb_corrupt = FootballStore(tmp_path / "fb_corrupt.db")
     corrupt_v1 = dict(rec_nd)
     corrupt_v1["session_id"] = "gpx_corrupt_v1_heal"
     corrupt_v1["active_min"] = 31.9  # Already shrunk by v1 without rescaling cardio_load!
@@ -991,9 +992,445 @@ def test_audit_v2_football_acwr_and_brage_fixes(tmp_path: Path) -> None:
     corrupt_v1["hr_zones"] = {"Z1 热身": 0.0, "Z2 有氧": 0.0, "Z3 节奏": 0.7, "Z4 阈值": 9.0, "Z5 极限": 37.6}  # sum=47.3
     corrupt_v1["cardio_load"] = 153.7
     corrupt_v1["load_method"] = "Bannister TRIMP"
-    fb.upsert_match(corrupt_v1)
-    healed_v1 = fb.upsert_match(dict(rec_nd, session_id="gpx_corrupt_v1_heal", active_min=31.9, avg_hr=None))
+    fb_corrupt.upsert_match(corrupt_v1)
+    healed_v1 = fb_corrupt.upsert_match(dict(rec_nd, session_id="gpx_corrupt_v1_heal", active_min=31.9, avg_hr=None))
     assert abs(healed_v1["cardio_load"] - 103.7) <= 0.2  # Healed from 153.7 -> 103.7!
+
+
+def test_v3_dual_watch_merge_backfill_cross52m_and_brage_windows(tmp_path: Path) -> None:
+    """v3 regressions: Major-1 (Path A/B + out-of-order FIT HR backfill + back-to-back guard), Major-3 (all 4 sites),
+    Minor-1 (Brage football/KB windows), Minor-3 (sleep_hr_elevation deterministic policy)."""
+    from zoneinfo import ZoneInfo
+    from miband_sync.football_store import FootballStore, compute_28d_load_trend, scan_football_inbox
+    from miband_sync.intervention_agent import _deterministic_policy_decision, evaluate_hr_motion_residuals
+    from miband_sync.raw_store import ActivityMinuteRow, SportWorkoutSampleRow
+
+    tz = ZoneInfo("Asia/Shanghai")
+    cfg = Config.from_env(tmp_path)
+    raw_st = HealthRawStore(cfg.raw_db_path)
+    fb = FootballStore(cfg.data_dir / "football.db")
+    inbox = cfg.data_dir / "football_inbox"
+    inbox.mkdir(parents=True, exist_ok=True)
+
+    def _gpx_track(t0_sec: int, dur_sec: int, *, hr: int | None = None, small_sided_sprint: bool = False) -> bytes:
+        lat0, lon0 = -25.97780, 32.57740
+        m_lat = 111132.0
+        m_lon = 111320.0 * math.cos(math.radians(lat0))
+        pts = []
+        x, y = 0.0, 0.0
+        for s in range(dur_sec):
+            t_str = datetime.fromtimestamp(t0_sec + s, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if small_sided_sprint:
+                # 36m small-sided pitch with a 5.1 m/s (18.4 km/h) burst (sprint under 16.5, NOT under 19.8!)
+                spd = 5.1 if 40 <= s <= 45 else 1.5
+                x = (x + spd * 0.7) % 34.0
+                y = (y + spd * 0.5) % 24.0
+                ext_spd = f"<speed>{spd:.2f}</speed>"
+            else:
+                x = 18.0 * math.sin(s / 15.0)
+                y = 12.0 * math.cos(s / 19.0)
+                ext_spd = ""
+            lat = lat0 + y / m_lat
+            lon = lon0 + x / m_lon
+            ext_hr = f"<gpxtpx:TrackPointExtension><gpxtpx:hr>{hr}</gpxtpx:hr></gpxtpx:TrackPointExtension>" if hr else ""
+            ext = f"<extensions>{ext_spd}{ext_hr}</extensions>" if (ext_spd or ext_hr) else ""
+            pts.append(f'<trkpt lat="{lat:.7f}" lon="{lon:.7f}"><time>{t_str}</time>{ext}</trkpt>')
+        return (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<gpx version="1.1" xmlns="http://www.topografix.com/GPX/1/1" '
+            'xmlns:gpxtpx="http://www.garmin.com/xmlschemas/TrackPointExtension/v1">'
+            "<trk><trkseg>" + "".join(pts) + "</trkseg></trk></gpx>"
+        ).encode("utf-8")
+
+    # 1) Major-1 Path A: Batch 1 bare GPX + passive activity_minutes (145 bpm, 1min_band)
+    #    -> Batch 2 overwrites SAME filename with 1 Hz <gpxtpx:hr> (172 bpm, 1hz_track)
+    t_a = int(datetime(2026, 12, 18, 19, 0, tzinfo=tz).timestamp())
+    raw_st.upsert_activity_minutes(
+        [
+            ActivityMinuteRow(
+                device_id=cfg.device_id, ts_ms=(t_a + m * 60) * 1000, local_date="2026-12-18",
+                steps=95, heart_rate=145, spo2=None, stress=None,
+                distance_cm=7000, active_calories=8, energy=80, raw_kind=1, raw_intensity=80, is_worn=1, source="band",
+            )
+            for m in range(22)
+        ]
+    )
+    gpx_file = inbox / "20261218T110000Z_soccer.gpx"
+    gpx_file.write_bytes(_gpx_track(t_a, 1200, hr=None))
+    scan_football_inbox(inbox, fb, tz=tz, raw_store=raw_st, device_id=cfg.device_id)
+    m_b1 = fb.list_matches(limit=20)
+    assert len(m_b1) == 1
+    assert m_b1[0]["avg_hr"] == 145
+    assert m_b1[0]["metabolic"]["hr_resolution"] == "1min_band"
+    # User calibrates pitch to 68m (crossing 52m!) before Batch 2 arrives
+    fb.calibrate_match_pitch(
+        m_b1[0]["id"],
+        offset_east_m=2.0, offset_north_m=-1.0, pitch_dx_m=0.0, pitch_dy_m=0.0,
+        pitch_len_m=68.0, pitch_wid_m=45.0, pitch_rot_deg=0.0, tile_source="esri", save_preset=False,
+    )
+    # Batch 2 overwrites same filename with 1 Hz HR=172 (Site 4 migration + Path A zero duplication!)
+    gpx_file.write_bytes(_gpx_track(t_a, 1200, hr=172))
+    scan_football_inbox(inbox, fb, tz=tz, raw_store=raw_st, device_id=cfg.device_id)
+    m_b2 = fb.list_matches(limit=20)
+    assert len(m_b2) == 1  # ZERO duplicate row!
+    assert m_b2[0]["avg_hr"] == 172
+    assert m_b2[0]["metabolic"]["hr_resolution"] == "1hz_track"
+    assert m_b2[0]["geo"]["calibrated"] is True and m_b2[0]["geo"]["pitch_len_m"] == 68.0
+    assert m_b2[0]["metabolic"]["pitch_mode"] == "full_pitch"
+    assert m_b2[0]["metabolic"]["metrics_recomputed"] is True
+
+    # 2) Major-1 Path B: Dual-watch FR935 fit_ (priority 4) vs Mi Band gpx_ (priority 3) in BOTH orders + back-to-back guard
+    # 2a) fit_ arrives AFTER gpx_ (without HR) -> fit_ replaces gpx_, inherits 172 bpm HR, 1 row in DB!
+    fit_rec = dict(m_b2[0])
+    fit_rec["session_id"] = "fit_dualwatch01"
+    fit_rec["source"] = "garmin_fit_upload"
+    fit_rec["date_str"] = fit_rec["date"]
+    fit_rec["avg_hr"] = None
+    fit_rec["max_hr"] = None
+    fit_rec["cardio_load"] = round(fit_rec["active_min"] * 1.15, 1)
+    fit_rec["load_method"] = "GPS 时长估算 (无心率)"
+    fit_rec["metabolic"] = {**(fit_rec["metabolic"] or {}), "hr_resolution": "none"}
+    saved_fit = fb.upsert_match(fit_rec)
+    assert len(fb.list_matches(limit=20)) == 1
+    assert saved_fit["session_id"] == "fit_dualwatch01"
+    assert saved_fit["avg_hr"] == 172  # Inherited from Mi Band 1 Hz GPX!
+    assert saved_fit["metabolic"]["hr_merged_from"] == m_b2[0]["session_id"]
+
+    # 2b) Mi Band gpx_ arrives AFTER fit_ already exists -> MUST NOT create duplicate 2nd row!
+    scan_football_inbox(inbox, fb, tz=tz, raw_store=raw_st, device_id=cfg.device_id)
+    assert len(fb.list_matches(limit=20)) == 1
+
+    # 2c) Back-to-back consecutive matches separated by 5-min break (19:00-19:20 vs 19:25-19:45) MUST stay 2 rows!
+    t_b2b = t_a + 1500  # starts 5 min AFTER 1200s match ends
+    rec_b2b = analyze_gpx_bytes(_gpx_track(t_b2b, 1200, hr=162), filename="game2.gpx", tz=tz)
+    fb.upsert_match(rec_b2b)
+    assert len(fb.list_matches(limit=20)) == 2
+
+    # 2d) Out-of-order FIT-before-Band-HR backfill (`backfill_pending_match_hr` upgrades HR-less fit_ once 00_v9 arrives!)
+    t_oo = int(datetime(2026, 12, 19, 15, 0, tzinfo=tz).timestamp())
+    oo_gpx = _gpx_track(t_oo, 900, hr=None)
+    raw_sports_dir = cfg.data_dir / "raw_sports"
+    raw_sports_dir.mkdir(parents=True, exist_ok=True)
+    (raw_sports_dir / "20261219T070000Z_oo123456.gpx").write_bytes(oo_gpx)
+    rec_oo = analyze_gpx_bytes(oo_gpx, filename="20261219T070000Z_oo123456.gpx", tz=tz)
+    rec_oo["session_id"] = "fit_outoforder1"
+    rec_oo["source"] = "garmin_fit_upload"
+    rec_oo["geo"]["source_path"] = "raw_sports/20261219T070000Z_oo123456.gpx"
+    saved_oo = fb.upsert_match(rec_oo)
+    assert saved_oo["avg_hr"] is None
+    # Later Mi Band 00_v9 1 Hz samples arrive
+    raw_st.upsert_sport_workout_samples(
+        [
+            SportWorkoutSampleRow(
+                device_id=cfg.device_id, workout_start_ms=t_oo * 1000, ts_sec=t_oo + s,
+                steps=2, heart_rate=170, dist_dm=15, cadence_spm=150, source="band_sport",
+            )
+            for s in range(900)
+        ]
+    )
+    upgraded = fb.backfill_pending_match_hr(
+        raw_st, device_id=cfg.device_id, tz=tz, min_ts_ms=(t_oo - 600) * 1000, max_ts_ms=(t_oo + 3600) * 1000
+    )
+    assert len(upgraded) == 1
+    assert upgraded[0]["session_id"] == "fit_outoforder1"
+    assert upgraded[0]["avg_hr"] == 170
+    assert upgraded[0]["metabolic"]["hr_resolution"] == "1hz_band"
+
+    # 2e) Defense-in-depth dedup inside compute_28d_load_trend even if caller passes two overlapping match dicts
+    dup_a = {
+        "session_id": "fit_dup1", "source": "garmin_fit_upload", "date": "2026-12-18",
+        "start_ts_ms": t_a * 1000, "end_ts_ms": (t_a + 1800) * 1000, "title": "FIT",
+        "active_min": 30.0, "avg_hr": None, "cardio_load": 34.5, "mech_load": 20.0, "total_load": 28.0,
+        "conf_score": 90, "metabolic": {"hr_resolution": "none"},
+    }
+    dup_b = {
+        "session_id": "gpx_dup1", "source": "gpx_upload", "date": "2026-12-18",
+        "start_ts_ms": (t_a + 60) * 1000, "end_ts_ms": (t_a + 1740) * 1000, "title": "GPX",
+        "active_min": 28.0, "avg_hr": 170, "cardio_load": 92.0, "mech_load": 15.0, "total_load": 57.4,
+        "conf_score": 88, "metabolic": {"hr_resolution": "1hz_track"},
+    }
+    lt_dd = compute_28d_load_trend([dup_a, dup_b], tz=tz, as_of_date="2026-12-18")
+    assert lt_dd["sessions_28d"] == 1
+    # FIT (30 min) borrowed GPX's (28 min, 92.0) superior 1 Hz HR load proportionally rescaled (~98.6)!
+    assert abs(lt_dd["history"][0]["cardio"] - round(92.0 * 30.0 / 28.0, 1)) <= 0.2
+
+    # 2f) Equal-priority equal-HR-rank overlapping files in football_inbox/ MUST NOT ping-pong or churn matches.id!
+    fb_pp = FootballStore(tmp_path / "fb_pingpong.db")
+    inbox_pp = tmp_path / "inbox_pp"
+    inbox_pp.mkdir()
+    (inbox_pp / "a.gpx").write_bytes(_gpx_track(t_a, 600, hr=166))
+    (inbox_pp / "b.gpx").write_bytes(_gpx_track(t_a + 10, 600, hr=168))
+    scan_football_inbox(inbox_pp, fb_pp, tz=tz)
+    first_m = fb_pp.list_matches(limit=10)
+    assert len(first_m) == 1
+    first_id, first_sid = first_m[0]["id"], first_m[0]["session_id"]
+    imp_again = scan_football_inbox(inbox_pp, fb_pp, tz=tz)
+    second_m = fb_pp.list_matches(limit=10)
+    assert len(second_m) == 1
+    assert second_m[0]["id"] == first_id and second_m[0]["session_id"] == first_sid  # ZERO ping-pong / id churn!
+    assert imp_again == []  # Defeated file not re-reported as newly imported!
+
+    # 2g) 00_v9-only batch in ingest_mobile_raw_bins MUST trigger backfill_pending_match_hr (even >48h old!)
+    import base64 as _b64
+    import struct as _st
+    import zlib as _zl
+    from miband_sync.mobile_bridge import ingest_mobile_raw_bins
+
+    cfg_v9 = Config.from_env(tmp_path / "v9_only_bf")
+    raw_v9 = HealthRawStore(cfg_v9.raw_db_path)
+    fb_v9 = FootballStore(cfg_v9.data_dir / "football.db")
+    t_old = int(datetime(2026, 12, 10, 18, 0, tzinfo=tz).timestamp())  # >48h old!
+    old_gpx = _gpx_track(t_old, 600, hr=None)
+    rs_v9 = cfg_v9.data_dir / "raw_sports"
+    rs_v9.mkdir(parents=True, exist_ok=True)
+    (rs_v9 / "20261210T100000Z_oldfit.gpx").write_bytes(old_gpx)
+    rec_old = analyze_gpx_bytes(old_gpx, filename="20261210T100000Z_oldfit.gpx", tz=tz)
+    rec_old["session_id"] = "fit_oldmatch01"
+    rec_old["source"] = "garmin_fit_upload"
+    rec_old["geo"]["source_path"] = "raw_sports/20261210T100000Z_oldfit.gpx"
+    fb_v9.upsert_match(rec_old)
+    assert fb_v9.get_match_by_session_id("fit_oldmatch01")["avg_hr"] is None
+    # Build a standalone 01_16_00_v9.bin details-only batch (no Summary, no GPS, no DailyDetails)
+    fid_det = _st.pack("<IbBB", t_old, 32, 9, (1 << 7) | (0x16 << 2) | 0)
+    det_body = bytearray(fid_det + b"\x00" * 12)  # 7B fileId + 12B header = pos 19
+    det_body += _st.pack("<IIBIIIH", 600, t_old, 0x7F, 900, 600, 1200, 420)  # 23B segment header
+    for _ in range(600):
+        rec25 = bytearray(25)
+        rec25[0] = 0x12  # active + 2 steps
+        rec25[1] = 171   # 1 Hz HR = 171 bpm
+        _st.pack_into("<HH", rec25, 6, 15, 75)
+        rec25[14] = 150
+        _st.pack_into("<H", rec25, 15, 420)
+        det_body += rec25
+    det_blob = bytes(det_body) + _st.pack("<I", _zl.crc32(det_body) & 0xFFFFFFFF)
+    ingest_mobile_raw_bins(
+        raw_v9,
+        cfg_v9,
+        [{"fileIdB64": _b64.b64encode(fid_det).decode(), "dataB64": _b64.b64encode(det_blob).decode()}],
+    )
+    upgraded_old = fb_v9.get_match_by_session_id("fit_oldmatch01")
+    assert upgraded_old["avg_hr"] == 171
+    assert upgraded_old["metabolic"]["hr_resolution"] == "1hz_band"
+
+    # 2h) _fuse_band_hr_into_points duration-based min_dense works on BOTH 10 Hz pod AND 0.2 Hz sparse GPX,
+    #     AND ignores `source='garmin_935_fit'` rows in sport_workout_samples!
+    from miband_sync.football_store import _fuse_band_hr_into_points
+
+    raw_f9 = HealthRawStore(tmp_path / "f9_hr.db")
+    t_f9 = int(datetime(2026, 12, 18, 10, 0, tzinfo=tz).timestamp())
+    # Poison sport_workout_samples with garmin_935_fit upsampled HR + passive activity_minutes (140 bpm)
+    raw_f9.upsert_sport_workout_samples(
+        [
+            SportWorkoutSampleRow(
+                device_id="dev9", workout_start_ms=t_f9 * 1000, ts_sec=t_f9 + s,
+                heart_rate=140, source="garmin_935_fit",
+            )
+            for s in range(120)
+        ]
+    )
+    raw_f9.upsert_activity_minutes(
+        [
+            ActivityMinuteRow(
+                device_id="dev9", ts_ms=(t_f9 + m * 60) * 1000, local_date="2026-12-18",
+                steps=80, heart_rate=140, spo2=None, stress=None,
+                distance_cm=6000, active_calories=6, energy=60, raw_kind=1, raw_intensity=60, is_worn=1, source="band",
+            )
+            for m in range(3)
+        ]
+    )
+    pts_10hz = [
+        (datetime.fromtimestamp(t_f9 + i * 0.1, tz=timezone.utc), 31.23, 121.47, None, None, 2.0)
+        for i in range(1200)  # 120s at 10 Hz = 1200 pts
+    ]
+    res_box_poison: dict[str, str] = {}
+    _, ok_p9 = _fuse_band_hr_into_points(pts_10hz, raw_f9, "dev9", hr_resolution_out=res_box_poison)
+    assert ok_p9 is True and res_box_poison["hr_resolution"] == "1min_band"  # Ignored garmin_935_fit poison!
+    # Now add 115s of real Mi Band 1 Hz samples (115 < 1200//10=120 old bug, but 115 >= 120*0.25=30!)
+    raw_f9.upsert_sport_workout_samples(
+        [
+            SportWorkoutSampleRow(
+                device_id="dev9", workout_start_ms=(t_f9 + 1) * 1000, ts_sec=t_f9 + s,
+                heart_rate=173, source="band_sport",
+            )
+            for s in range(115)
+        ]
+    )
+    res_box_10hz: dict[str, str] = {}
+    fused_10hz, ok_10hz = _fuse_band_hr_into_points(pts_10hz, raw_f9, "dev9", hr_resolution_out=res_box_10hz)
+    assert ok_10hz is True and res_box_10hz["hr_resolution"] == "1hz_band"
+    assert fused_10hz[10][3] == 173.0
+
+    # 2i) Cycle-2/3 Critical #1: Garmin FIT sample merge onto ANY Mi Band 00_v9 source (incl. nas_ble / raw_bin_reparse)
+    #     preserves merged source so Mi Band 1 Hz HR is NEVER blinded to _fuse_band_hr_into_points!
+    raw_f9.upsert_sport_workout_samples(
+        [
+            SportWorkoutSampleRow(
+                device_id="dev9", workout_start_ms=(t_f9 + 1) * 1000, ts_sec=t_f9 + s,
+                heart_rate=173, source="nas_ble",
+            )
+            for s in range(115)
+        ]
+    )
+    raw_f9.upsert_sport_workout_samples(
+        [
+            SportWorkoutSampleRow(
+                device_id="dev9", workout_start_ms=(t_f9 + 1) * 1000, ts_sec=t_f9 + s,
+                heart_rate=173, lat=31.23, lon=121.47, source="garmin_935_fit",
+            )
+            for s in range(115)
+        ]
+    )
+    res_box_merged: dict[str, str] = {}
+    fused_mg, ok_mg = _fuse_band_hr_into_points(pts_10hz, raw_f9, "dev9", hr_resolution_out=res_box_merged)
+    assert ok_mg is True and res_box_merged["hr_resolution"] == "1hz_band"
+    assert fused_mg[10][3] == 173.0
+
+    # 2j) Cycle-2 Major #2: Mi Band GPX (`1hz_track`, rank 3) MUST NOT clobber FIT's directly fused `1hz_band` (rank 3)!
+    fb_c2 = FootballStore(tmp_path / "fb_c2_hr.db")
+    fit_1hz = dict(m_b2[0])
+    fit_1hz["session_id"] = "fit_c2_winner"
+    fit_1hz["source"] = "garmin_fit_fused_miband"
+    fit_1hz["date_str"] = fit_1hz["date"]
+    fit_1hz["avg_hr"] = 169
+    fit_1hz["cardio_load"] = 88.5
+    fit_1hz["metabolic"] = {**(fit_1hz["metabolic"] or {}), "hr_resolution": "1hz_band"}
+    fb_c2.upsert_match(fit_1hz)
+    gpx_1hz = dict(m_b2[0])
+    gpx_1hz["session_id"] = "gpx_c2_miband"
+    gpx_1hz["source"] = "gpx_upload"
+    gpx_1hz["date_str"] = gpx_1hz["date"]
+    gpx_1hz["avg_hr"] = 175
+    gpx_1hz["cardio_load"] = 99.0
+    gpx_1hz["metabolic"] = {**(gpx_1hz["metabolic"] or {}), "hr_resolution": "1hz_track"}
+    kept_fit = fb_c2.upsert_match(gpx_1hz)
+    assert kept_fit["session_id"] == "fit_c2_winner"
+    assert kept_fit["avg_hr"] == 169 and kept_fit["metabolic"]["hr_resolution"] == "1hz_band"  # Untouched!
+
+    # 3) Major-3: Cross-52m calibration WITH source_path recomputes sprints/hsr_m; WITHOUT source_path refuses to lie!
+    t_c3 = int(datetime(2026, 12, 16, 19, 0, tzinfo=tz).timestamp())
+    gpx_ss = _gpx_track(t_c3, 180, hr=175, small_sided_sprint=True)
+    (raw_sports_dir / "20261216T110000Z_ss123456.gpx").write_bytes(gpx_ss)
+    rec_ss = analyze_gpx_bytes(gpx_ss, filename="20261216T110000Z_ss123456.gpx", tz=tz)
+    assert rec_ss["metabolic"]["pitch_mode"] == "small_sided"
+    assert rec_ss["sprints"] >= 1 and rec_ss["max_spd_kmh"] < 19.8
+
+    # 3a) WITH archived source_path -> calibrating to 68m ACTUALLY recomputes sprints -> 0 while preserving HR & cardio_load!
+    rec_ss_with_src = dict(rec_ss)
+    rec_ss_with_src["geo"] = {**rec_ss["geo"], "source_path": "raw_sports/20261216T110000Z_ss123456.gpx"}
+    saved_ss = fb.upsert_match(rec_ss_with_src)
+    orig_cardio = saved_ss["cardio_load"]
+    cal_68 = fb.calibrate_match_pitch(
+        saved_ss["id"],
+        offset_east_m=0.0, offset_north_m=0.0, pitch_dx_m=0.0, pitch_dy_m=0.0,
+        pitch_len_m=68.0, pitch_wid_m=45.0, pitch_rot_deg=0.0, tile_source="esri", save_preset=False,
+    )
+    assert cal_68["metabolic"]["pitch_mode"] == "full_pitch"
+    assert cal_68["metabolic"]["sprint_thresh_kmh"] == 19.8
+    assert cal_68["metabolic"]["metrics_recomputed"] is True
+    assert cal_68["sprints"] == 0  # Recomputed! No longer contradicts max_spd_kmh < 19.8!
+    assert cal_68["avg_hr"] == 175 and cal_68["cardio_load"] == orig_cardio  # HR preserved!
+
+    # 3b) WITHOUT archived source_path -> calibrating to 68m keeps computed thresholds honest (no contradiction!)
+    fb_nosrc = FootballStore(tmp_path / "fb_nosrc.db")
+    saved_nosrc = fb_nosrc.upsert_match(rec_ss)
+    cal_nosrc = fb_nosrc.calibrate_match_pitch(
+        saved_nosrc["id"],
+        offset_east_m=0.0, offset_north_m=0.0, pitch_dx_m=0.0, pitch_dy_m=0.0,
+        pitch_len_m=68.0, pitch_wid_m=45.0, pitch_rot_deg=0.0, tile_source="esri", save_preset=False,
+    )
+    assert cal_nosrc["metabolic"]["metrics_recomputed"] is False
+    assert cal_nosrc["metabolic"]["pitch_mode"] == "small_sided"
+    assert cal_nosrc["metabolic"]["metrics_computed_under_pitch_mode"] == "small_sided"
+    assert cal_nosrc["metabolic"]["calibrated_pitch_mode"] == "full_pitch"
+    assert cal_nosrc["metabolic"]["sprint_thresh_kmh"] == 16.5  # Honest: matches sprints >= 1!
+
+    # 4) Minor-1: Brage 45-min recovery window excludes BOTH football.db matches AND focus_state.json kbHistory
+    cfg_br = Config.from_env(tmp_path / "brage_test")
+    raw_br = HealthRawStore(cfg_br.raw_db_path)
+    fb_br = FootballStore(cfg_br.data_dir / "football.db")
+    base_day = datetime(2026, 12, 18, 9, 0, tzinfo=tz)
+    am_rows = []
+    # 120 resting sedentary baseline minutes @ 74 bpm
+    for m in range(120):
+        ts_m = int((base_day + timedelta(minutes=m)).timestamp() * 1000)
+        am_rows.append(
+            ActivityMinuteRow(
+                device_id=cfg_br.device_id, ts_ms=ts_m, local_date="2026-12-18",
+                steps=0, heart_rate=74 + (m % 3), spo2=None, stress=None,
+                distance_cm=0, active_calories=0, energy=0, raw_kind=0, raw_intensity=0, is_worn=1, source="band",
+            )
+        )
+    # External football match 14:00-14:40 (only in football.db, NOT in sport_workouts!) -> elevated HR 118 bpm at 14:50-14:58
+    fb_st_ms = int(datetime(2026, 12, 18, 14, 0, tzinfo=tz).timestamp() * 1000)
+    fb_en_ms = int(datetime(2026, 12, 18, 14, 40, tzinfo=tz).timestamp() * 1000)
+    m_ext = dict(rec_ss)
+    m_ext["session_id"] = "fit_external_brage"
+    m_ext["date_str"] = "2026-12-18"
+    m_ext["start_ts_ms"] = fb_st_ms
+    m_ext["end_ts_ms"] = fb_en_ms
+    fb_br.upsert_match(m_ext)
+    for m in range(10, 18):
+        ts_m = fb_en_ms + m * 60_000
+        am_rows.append(
+            ActivityMinuteRow(
+                device_id=cfg_br.device_id, ts_ms=ts_m, local_date="2026-12-18",
+                steps=0, heart_rate=118, spo2=None, stress=None,
+                distance_cm=0, active_calories=0, energy=0, raw_kind=0, raw_intensity=0, is_worn=1, source="band",
+            )
+        )
+    # Kettlebell session ending at 18:00 (only in focus_state.json) -> elevated HR 116 bpm at 18:10-18:16
+    kb_en_ts = datetime(2026, 12, 18, 18, 0, tzinfo=tz).timestamp()
+    (cfg_br.data_dir / "focus_state.json").write_text(
+        json.dumps(
+            {
+                "kbHistory": [
+                    {"ts": "corrupt_non_numeric", "durationSec": 60},  # Malformed item must NOT abort loop!
+                    {"ts": kb_en_ts, "durationSec": 120, "reps": 60, "weightKg": 16},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    for m in range(10, 16):
+        ts_m = int(kb_en_ts * 1000) + m * 60_000
+        am_rows.append(
+            ActivityMinuteRow(
+                device_id=cfg_br.device_id, ts_ms=ts_m, local_date="2026-12-18",
+                steps=0, heart_rate=116, spo2=None, stress=None,
+                distance_cm=0, active_calories=0, energy=0, raw_kind=0, raw_intensity=0, is_worn=1, source="band",
+            )
+        )
+    raw_br.upsert_activity_minutes(am_rows)
+    hmr_br = evaluate_hr_motion_residuals(raw_br, cfg_br, as_of_date="2026-12-18", lookback_days=3)
+    awake_eps = [ep for ep in hmr_br["elevatedEpisodes"] if ep.get("context") == "awake_sedentary"]
+    post_eps = hmr_br.get("postWorkoutRecoveryEpisodes") or []
+    assert len(awake_eps) == 0  # ZERO false awake resting alarms after football.db match or KB session!
+    assert len(post_eps) == 2
+
+    # 5) Minor-3: _deterministic_policy_decision MUST have dedicated branch for sleep_hr_elevation (NOT hydrate_and_stretch!)
+    det_sleep = {
+        "readinessScore": 62,
+        "current": {"sleepHrvMs": 55},
+        "anomalies": [
+            {
+                "code": "sleep_hr_elevation",
+                "severity": "high",
+                "observed": 98.0,
+                "baseline": 63.0,
+                "evidence": "2026-12-19 夜间睡眠心率异常抬高 25 分钟（均 98 / 峰 105 bpm，高于睡眠基线 +35 bpm / 5.9σ）",
+            }
+        ],
+    }
+    dec_sleep = _deterministic_policy_decision(
+        det_sleep,
+        {"mrmem": {"hits": [], "standing": []}},
+        {"effectiveMaxChannel": "memory_only", "allowWrist": False},
+    )
+    assert dec_sleep["recommended_action"] == "rest_and_monitor"
+    assert dec_sleep["wrist_title"] == "夜间心率偏高"
+    assert dec_sleep["recommended_action"] != "hydrate_and_stretch"
+    assert dec_sleep["wrist_body"].count("（") == dec_sleep["wrist_body"].count("）")  # Clean, no mid-paren truncation!
+
 
 
 

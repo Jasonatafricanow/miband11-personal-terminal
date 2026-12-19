@@ -178,6 +178,7 @@ CREATE TABLE IF NOT EXISTS sport_workouts (
     vo2max                    INTEGER,
     hr_zones_json             TEXT,
     has_gps                   INTEGER NOT NULL DEFAULT 0,
+    gps_valid_sec             INTEGER NOT NULL DEFAULT 0,
     gpx_path                  TEXT,
     source                    TEXT NOT NULL DEFAULT 'band_sport',
     updated_at                TEXT NOT NULL,
@@ -411,6 +412,7 @@ class SportWorkoutRow:
     has_gps: int = 0
     gpx_path: str | None = None
     source: str = "band_sport"
+    gps_valid_sec: int | None = None
 
 
 @dataclass(frozen=True)
@@ -462,6 +464,40 @@ class HealthRawStore:
             ):
                 if cname not in sws_cols:
                     conn.execute(f"ALTER TABLE sport_workout_samples ADD COLUMN {cname} {ctype}")
+            sw_cols = {r[1] for r in conn.execute("PRAGMA table_info(sport_workouts)").fetchall()}
+            if "gps_valid_sec" not in sw_cols:
+                conn.execute("ALTER TABLE sport_workouts ADD COLUMN gps_valid_sec INTEGER NOT NULL DEFAULT 0")
+                # One-time migration backfill for pre-existing has_gps=1 rows so revised Summaries never clobber them:
+                # compute bounded 0 < dt <= 15s coverage from sport_workout_samples if present, else fallback to duration_sec.
+                gps_rows = conn.execute(
+                    "SELECT device_id, start_ts_ms, duration_sec FROM sport_workouts WHERE has_gps = 1"
+                ).fetchall()
+                for gr in gps_rows:
+                    dev_g, st_g, dur_g = gr["device_id"], int(gr["start_ts_ms"]), max(0, int(gr["duration_sec"] or 0))
+                    s_ts = [
+                        int(sr["ts_sec"])
+                        for sr in conn.execute(
+                            """SELECT DISTINCT ts_sec FROM sport_workout_samples
+                               WHERE device_id = ? AND workout_start_ms BETWEEN ? AND ?
+                                 AND lat IS NOT NULL AND (acc_m IS NULL OR acc_m <= 25.0)
+                               ORDER BY ts_sec ASC""",
+                            (dev_g, st_g - 10_000, st_g + 10_000),
+                        ).fetchall()
+                    ]
+                    if len(s_ts) >= 2:
+                        cov_g = sum(b - a for a, b in zip(s_ts, s_ts[1:]) if 0 < (b - a) <= 15)
+                        cov_g = min(dur_g, cov_g) if dur_g > 0 else cov_g
+                    else:
+                        any_s = conn.execute(
+                            """SELECT 1 FROM sport_workout_samples
+                               WHERE device_id = ? AND workout_start_ms BETWEEN ? AND ? AND lat IS NOT NULL LIMIT 1""",
+                            (dev_g, st_g - 10_000, st_g + 10_000),
+                        ).fetchone()
+                        cov_g = 0 if any_s is not None else dur_g
+                    conn.execute(
+                        "UPDATE sport_workouts SET gps_valid_sec = ? WHERE device_id = ? AND start_ts_ms = ?",
+                        (cov_g, dev_g, st_g),
+                    )
 
     def upsert_sleep_sessions(self, rows: Iterable[SleepSessionRow]) -> int:
         now = utc_now_iso()
@@ -1290,7 +1326,7 @@ class HealthRawStore:
                 r.device_id,
                 int(r.start_ts_ms),
                 max(int(r.end_ts_ms), int(r.start_ts_ms) + 1000),
-                max(1, int(r.duration_sec)),
+                max(0, int(r.duration_sec)),
                 int(r.file_subtype),
                 int(r.xiaomi_type) if r.xiaomi_type is not None else None,
                 str(r.exercise_type or "exercise_other"),
@@ -1314,6 +1350,7 @@ class HealthRawStore:
                 int(r.vo2max) if r.vo2max is not None and 10 <= r.vo2max <= 100 else None,
                 r.hr_zones_json,
                 1 if r.has_gps else 0,
+                (max(0, int(r.gps_valid_sec)) if r.gps_valid_sec is not None else (max(0, int(r.duration_sec)) if r.has_gps else 0)),
                 r.gpx_path,
                 str(r.source or "band_sport"),
                 now,
@@ -1328,22 +1365,66 @@ class HealthRawStore:
             device_id, start_ts_ms, end_ts_ms, duration_sec, file_subtype, xiaomi_type,
             exercise_type, title, calories, distance_m, steps, hr_avg, hr_min, hr_max,
             pace_avg_sec_km, speed_max_kmh, training_effect_aerobic, training_effect_anaerobic,
-            workout_load, recovery_hours, vo2max, hr_zones_json, has_gps, gpx_path, source, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            workout_load, recovery_hours, vo2max, hr_zones_json, has_gps, gps_valid_sec, gpx_path, source, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(device_id, start_ts_ms) DO UPDATE SET
             end_ts_ms                 = MAX(sport_workouts.end_ts_ms, excluded.end_ts_ms),
-            duration_sec              = MAX(sport_workouts.duration_sec, excluded.duration_sec),
+            duration_sec              = CASE
+                WHEN excluded.has_gps = 0 THEN excluded.duration_sec
+                WHEN sport_workouts.has_gps = 0
+                     OR sport_workouts.xiaomi_type IS NOT NULL
+                     OR sport_workouts.calories IS NOT NULL
+                     OR sport_workouts.hr_avg IS NOT NULL
+                    THEN sport_workouts.duration_sec
+                ELSE MAX(sport_workouts.duration_sec, excluded.duration_sec)
+            END,
             file_subtype              = CASE WHEN excluded.file_subtype > 0 THEN excluded.file_subtype ELSE sport_workouts.file_subtype END,
             xiaomi_type               = COALESCE(excluded.xiaomi_type, sport_workouts.xiaomi_type),
-            exercise_type             = CASE WHEN excluded.xiaomi_type IS NOT NULL OR (sport_workouts.xiaomi_type IS NULL AND excluded.exercise_type != 'exercise_other') THEN excluded.exercise_type ELSE sport_workouts.exercise_type END,
-            title                     = CASE WHEN excluded.xiaomi_type IS NOT NULL OR (sport_workouts.xiaomi_type IS NULL AND excluded.exercise_type != 'exercise_other') THEN excluded.title ELSE sport_workouts.title END,
+            exercise_type             = CASE
+                WHEN excluded.xiaomi_type IS NOT NULL THEN excluded.exercise_type
+                WHEN sport_workouts.xiaomi_type IS NULL
+                     AND sport_workouts.exercise_type IN ('exercise_other', 'walking')
+                     AND excluded.exercise_type != 'exercise_other'
+                    THEN excluded.exercise_type
+                ELSE sport_workouts.exercise_type
+            END,
+            title                     = CASE
+                WHEN excluded.xiaomi_type IS NOT NULL THEN excluded.title
+                WHEN sport_workouts.xiaomi_type IS NULL
+                     AND sport_workouts.exercise_type IN ('exercise_other', 'walking')
+                     AND excluded.exercise_type != 'exercise_other'
+                    THEN excluded.title
+                ELSE sport_workouts.title
+            END,
             calories                  = COALESCE(excluded.calories, sport_workouts.calories),
             distance_m                = CASE
-                WHEN excluded.has_gps = 1 AND excluded.duration_sec * 100 >= sport_workouts.duration_sec * 85
+                WHEN excluded.has_gps = 1 AND excluded.gps_valid_sec > 0
+                     AND excluded.gps_valid_sec * 100 >= (
+                         CASE
+                             WHEN excluded.has_gps = 0 THEN excluded.duration_sec
+                             WHEN sport_workouts.has_gps = 0
+                                  OR sport_workouts.xiaomi_type IS NOT NULL
+                                  OR sport_workouts.calories IS NOT NULL
+                                  OR sport_workouts.hr_avg IS NOT NULL
+                                 THEN sport_workouts.duration_sec
+                             ELSE MAX(sport_workouts.duration_sec, excluded.duration_sec)
+                         END
+                     ) * 85
                     THEN COALESCE(excluded.distance_m, sport_workouts.distance_m)
                 WHEN excluded.has_gps = 1
                     THEN COALESCE(sport_workouts.distance_m, excluded.distance_m)
-                WHEN sport_workouts.has_gps = 1 AND sport_workouts.duration_sec * 100 >= excluded.duration_sec * 85
+                WHEN sport_workouts.has_gps = 1 AND COALESCE(sport_workouts.gps_valid_sec, 0) > 0
+                     AND COALESCE(sport_workouts.gps_valid_sec, 0) * 100 >= (
+                         CASE
+                             WHEN excluded.has_gps = 0 THEN excluded.duration_sec
+                             WHEN sport_workouts.has_gps = 0
+                                  OR sport_workouts.xiaomi_type IS NOT NULL
+                                  OR sport_workouts.calories IS NOT NULL
+                                  OR sport_workouts.hr_avg IS NOT NULL
+                                 THEN sport_workouts.duration_sec
+                             ELSE MAX(sport_workouts.duration_sec, excluded.duration_sec)
+                         END
+                     ) * 85
                     THEN COALESCE(sport_workouts.distance_m, excluded.distance_m)
                 ELSE COALESCE(excluded.distance_m, sport_workouts.distance_m)
             END,
@@ -1353,11 +1434,33 @@ class HealthRawStore:
             hr_max                    = COALESCE(excluded.hr_max, sport_workouts.hr_max),
             pace_avg_sec_km           = COALESCE(excluded.pace_avg_sec_km, sport_workouts.pace_avg_sec_km),
             speed_max_kmh             = CASE
-                WHEN excluded.has_gps = 1 AND excluded.duration_sec * 100 >= sport_workouts.duration_sec * 85
+                WHEN excluded.has_gps = 1 AND excluded.gps_valid_sec > 0
+                     AND excluded.gps_valid_sec * 100 >= (
+                         CASE
+                             WHEN excluded.has_gps = 0 THEN excluded.duration_sec
+                             WHEN sport_workouts.has_gps = 0
+                                  OR sport_workouts.xiaomi_type IS NOT NULL
+                                  OR sport_workouts.calories IS NOT NULL
+                                  OR sport_workouts.hr_avg IS NOT NULL
+                                 THEN sport_workouts.duration_sec
+                             ELSE MAX(sport_workouts.duration_sec, excluded.duration_sec)
+                         END
+                     ) * 85
                     THEN COALESCE(excluded.speed_max_kmh, sport_workouts.speed_max_kmh)
                 WHEN excluded.has_gps = 1
                     THEN COALESCE(sport_workouts.speed_max_kmh, excluded.speed_max_kmh)
-                WHEN sport_workouts.has_gps = 1 AND sport_workouts.duration_sec * 100 >= excluded.duration_sec * 85
+                WHEN sport_workouts.has_gps = 1 AND COALESCE(sport_workouts.gps_valid_sec, 0) > 0
+                     AND COALESCE(sport_workouts.gps_valid_sec, 0) * 100 >= (
+                         CASE
+                             WHEN excluded.has_gps = 0 THEN excluded.duration_sec
+                             WHEN sport_workouts.has_gps = 0
+                                  OR sport_workouts.xiaomi_type IS NOT NULL
+                                  OR sport_workouts.calories IS NOT NULL
+                                  OR sport_workouts.hr_avg IS NOT NULL
+                                 THEN sport_workouts.duration_sec
+                             ELSE MAX(sport_workouts.duration_sec, excluded.duration_sec)
+                         END
+                     ) * 85
                     THEN COALESCE(sport_workouts.speed_max_kmh, excluded.speed_max_kmh)
                 ELSE COALESCE(excluded.speed_max_kmh, sport_workouts.speed_max_kmh)
             END,
@@ -1368,6 +1471,13 @@ class HealthRawStore:
             vo2max                    = COALESCE(excluded.vo2max, sport_workouts.vo2max),
             hr_zones_json             = COALESCE(excluded.hr_zones_json, sport_workouts.hr_zones_json),
             has_gps                   = MAX(sport_workouts.has_gps, excluded.has_gps),
+            gps_valid_sec             = CASE
+                WHEN excluded.has_gps = 1 AND excluded.gps_valid_sec >= COALESCE(sport_workouts.gps_valid_sec, 0)
+                    THEN excluded.gps_valid_sec
+                WHEN excluded.has_gps = 1 AND sport_workouts.source = excluded.source
+                    THEN excluded.gps_valid_sec
+                ELSE COALESCE(sport_workouts.gps_valid_sec, 0)
+            END,
             gpx_path                  = COALESCE(excluded.gpx_path, sport_workouts.gpx_path),
             source                    = excluded.source,
             updated_at                = excluded.updated_at
@@ -1437,7 +1547,7 @@ class HealthRawStore:
                 SELECT exercise_type FROM sport_workouts
                 WHERE device_id = ? AND start_ts_ms BETWEEN ? AND ?
                   AND xiaomi_type IS NOT NULL
-                  AND exercise_type IS NOT NULL AND exercise_type != 'exercise_other'
+                  AND exercise_type IS NOT NULL
                 ORDER BY ABS(start_ts_ms - ?) ASC
                 LIMIT 1
                 """,
@@ -1493,7 +1603,13 @@ class HealthRawStore:
             acc_m         = COALESCE(excluded.acc_m, sport_workout_samples.acc_m),
             speed_mps     = COALESCE(excluded.speed_mps, sport_workout_samples.speed_mps),
             is_stationary = CASE WHEN excluded.lat IS NOT NULL THEN excluded.is_stationary ELSE sport_workout_samples.is_stationary END,
-            source        = excluded.source,
+            source        = CASE
+                WHEN excluded.source = 'garmin_935_fit'
+                     AND sport_workout_samples.source IS NOT NULL
+                     AND sport_workout_samples.source != 'garmin_935_fit'
+                    THEN 'merged_garmin935_miband11'
+                ELSE excluded.source
+            END,
             updated_at    = excluded.updated_at
         """
         with self._connect() as conn:
