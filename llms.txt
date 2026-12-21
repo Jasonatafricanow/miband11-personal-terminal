@@ -1,10 +1,10 @@
-# miband11-personal-terminal (`v2.5.0`)
+# miband11-personal-terminal (`v2.5.1`)
 
 > Cloud-free Xiaomi Smart Band 11 (`miwear.watch.q66cn`, stock firmware `4.100.161`) modular personal terminal, physiological telemetry pipeline, and governed 3-tool MCP server — zero vendor cloud, zero firmware flashing, 100% reversible, with all raw data stored in local SQLite on your own NAS.
 
 Every module in this repository works **standalone without any external private app**: external users can run the complete cloud-free loop directly between Mi Band 11 and a Linux/NAS host (`miband-ble-daemon` + `web-console` + `miband-mcp` + built-in Lua watchface & 4 Vela wrist apps), or reuse the pure-Kotlin `android-bridge/` protocol library, Sleep v2.1 calibrator, adaptive SpO2 scheduler, 8-year vault merger, or sports science engine independently. The companion Android HCI host app (`HomeHub-Android`) is currently in a private repo while iterating toward a release-ready state and is planned to be open-sourced once stabilized.
 
-## Key Capabilities (`v2.5.0`)
+## Key Capabilities (`v2.5.1`)
 
 - **Direct Cloud-Free Bluetooth (`SPPv2`) & Auto-Failover**: Zero-dependency Python daemon (`miband-sync/`, standalone NAS Bluetooth direct-connect + automatic 20-min Phone ⇄ NAS standby failover) and pure-Kotlin protocol library (`android-bridge/`) speaking BT Classic SPP Channel 5 (`SPPv2 0xA5A5 + CRC-16`, `HKDF-SHA256 + AES-128-CCM/CTR`) with your locally extracted 16-byte AuthKey.
 - **Hidden High-Frequency Sleep Extraction & Sleep Staging v2.1 (`v6_highfreq.py`, `sleep_calibrator.py`)**: Decodes `SleepDetails v6` (`type=0x01` 40ms-quantized beat-to-beat IBI with 3-stage leave-one-out optical slippage filtering + per-minute `sqi` + cross-file clock alignment, and `type=0x00` 1 Hz 2-bit wrist motion). Eliminates stock `<3h` blank naps and `113m → 6m` fake wakefulness lag with 1-command lossless `--revert`.
@@ -37,4 +37,4 @@ Every module in this repository works **standalone without any external private 
 - [Pro Sports Science Algorithms Reference](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/docs/PRO_SPORTS_ALGORITHMS.md)
 - [Real-World Merge & Calibration Casebook (Anonymized)](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/docs/REAL_WORLD_MERGE_AND_CALIBRATION_CASES.md)
 - [Android Bridge & Health Connect v2 Spec](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/docs/ANDROID_BRIDGE_SPEC.md)
-- [Full 22-Stage Development Log (`v1.0 → v2.5.0`)](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/DEV_LOG.md)
+- [Full 22-Stage Development Log (`v1.0 → v2.5.1`)](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/DEV_LOG.md)

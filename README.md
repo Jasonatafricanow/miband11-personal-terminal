@@ -3,7 +3,7 @@
 **English** | [简体中文完整文档](README.zh-CN.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-v2.5.0-0284c7.svg)](DEV_LOG.md)
+[![Version](https://img.shields.io/badge/version-v2.5.1-0284c7.svg)](DEV_LOG.md)
 [![Device](https://img.shields.io/badge/Mi%20Band%2011-4.100.161-334155.svg)](#verification-and-honest-boundaries)
 [![Tests](https://img.shields.io/badge/pytest-187%20passed-059669.svg)](#verification-and-honest-boundaries)
 
@@ -23,7 +23,7 @@
 
 Stock wearable apps lock raw sensor files behind vendor clouds, omit sleep stages for `<3 h` naps, drag micro-arousals into `18–33 min` blocks of fake wakefulness, leave blood oxygen stuck in high-drain mode on link drops, and offer no local API for personal AI agents.
 
-| Real-World Problem on Stock Mi Fitness | What This Pipeline Delivers (`v2.5.0`) | Reproducible Result |
+| Real-World Problem on Stock Mi Fitness | What This Pipeline Delivers (`v2.5.1`) | Reproducible Result |
 | :--- | :--- | :--- |
 | **Vendor cloud lock-in & fragmented 8-year history** | Direct local Bluetooth (`SPPv2`) → NAS raw `.bin` vault + SQLite (`health_raw.db`), plus a lossless multi-device merger (Garmin / Apple Watch / Mi Band 11) | 8 years merged losslessly (`2,108` days, `1,726` sleeps, `475` workouts, zero cloud dependency) |
 | **`<3 h` naps output zero stages; micro-arousals over-count wake** | Unlocks hidden stock `SleepDetails v6` **1 Hz 2-bit wrist motion** + **beat-to-beat IBI** at zero extra battery drain (`sleep_calibrator.py` v2.1 + 1-command `--revert`) | Recovers `<3 h` blank naps (`150m → 195m`), cuts fake wakefulness (`113m → 6m`), converges v1 over-inflated deep sleep (`40.8% → 19.2%`) |
