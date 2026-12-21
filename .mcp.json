@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "miband": {
+      "command": "docker",
+      "args": [
+        "run",
+        "--rm",
+        "-i",
+        "-v",
+        "miband-data:/data",
+        "ghcr.io/jasonatafricanow/miband-mcp:2.5.1",
+        "mcp-serve"
+      ]
+    }
+  }
+}

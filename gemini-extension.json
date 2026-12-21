@@ -1,0 +1,19 @@
+{
+  "name": "miband-mcp",
+  "version": "2.5.1",
+  "description": "Cloud-free Xiaomi Smart Band 11 personal terminal and 3-tool governed wearable telemetry MCP server.",
+  "mcpServers": {
+    "miband": {
+      "command": "docker",
+      "args": [
+        "run",
+        "--rm",
+        "-i",
+        "-v",
+        "miband-data:/data",
+        "ghcr.io/jasonatafricanow/miband-mcp:2.5.1",
+        "mcp-serve"
+      ]
+    }
+  }
+}

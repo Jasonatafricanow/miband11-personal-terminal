@@ -1,0 +1,136 @@
+name: Release & Publish MCP
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  gate:
+    name: Verify tests, demo loop, and manifest parity
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      TZ: Asia/Shanghai
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Verify version parity across manifests and tag
+        id: meta
+        run: |
+          python3 - <<'PY'
+          import json, os, tomllib
+          from pathlib import Path
+
+          pyproject_ver = tomllib.loads(Path("miband-sync/pyproject.toml").read_text("utf-8"))["project"]["version"]
+          server = json.loads(Path("server.json").read_text("utf-8"))
+          assert server["version"] == pyproject_ver, f"server.json {server['version']} != pyproject {pyproject_ver}"
+
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          if os.environ.get("GITHUB_REF_TYPE") == "tag":
+              expected = f"v{pyproject_ver}"
+              assert ref_name == expected, f"tag {ref_name} != expected {expected}"
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"version={pyproject_ver}\n")
+          print(f"Verified release version: {pyproject_ver}")
+          PY
+
+      - name: Install miband-sync and test dependencies
+        working-directory: miband-sync
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev,ble]" pillow
+
+      - name: Run offline unit & regression test suite
+        working-directory: miband-sync
+        run: python -m pytest -q
+
+      - name: Verify 1-command zero-credential closed-loop MCP demo
+        run: python scripts/demo_agent_closed_loop.py
+
+  publish-mcp:
+    name: Publish GHCR & Official MCP Registry
+    needs: gate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    env:
+      MCP_PUBLISHER_VERSION: v1.8.33
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build and push OCI image to GHCR
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          provenance: false
+          tags: |
+            ghcr.io/jasonatafricanow/miband-mcp:${{ needs.gate.outputs.version }}
+            ghcr.io/jasonatafricanow/miband-mcp:latest
+
+      - name: Download and verify mcp-publisher
+        run: |
+          set -euo pipefail
+          archive="mcp-publisher_linux_amd64.tar.gz"
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}"
+          curl -fsSL -o "${archive}" "${base_url}/${archive}"
+          curl -fsSL -o checksums.txt "${base_url}/registry_${MCP_PUBLISHER_VERSION#v}_checksums.txt"
+          grep " ${archive}$" checksums.txt | sha256sum -c -
+          tar -xzf "${archive}" mcp-publisher
+          chmod +x ./mcp-publisher
+
+      - name: Validate server.json
+        run: ./mcp-publisher validate server.json
+
+      - name: Login to Official MCP Registry via GitHub OIDC
+        run: ./mcp-publisher login github-oidc
+
+      - name: Publish to Official MCP Registry
+        run: ./mcp-publisher publish --skip-existing server.json
+
+  github-release:
+    name: Create GitHub Release
+    needs: [gate, publish-mcp]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Create GitHub Release if missing
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            echo "Release ${GITHUB_REF_NAME} already exists; skipping."
+          else
+            gh release create "${GITHUB_REF_NAME}" --title "${GITHUB_REF_NAME}" --generate-notes
+          fi

@@ -2,11 +2,13 @@
 
 **English** | [简体中文完整文档](README.zh-CN.md)
 
-[![CI](https://github.com/Jasonatafricanow/miband11-personal-terminal/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Jasonatafricanow/miband11-personal-terminal/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-v2.5.1-0284c7.svg)](DEV_LOG.md)
-[![Device](https://img.shields.io/badge/Mi%20Band%2011-4.100.161-334155.svg)](#verification-and-honest-boundaries)
-[![Tests](https://img.shields.io/badge/pytest-187%20passed-059669.svg)](#verification-and-honest-boundaries)
+[![GitHub Release](https://img.shields.io/github/v/release/Jasonatafricanow/miband11-personal-terminal?style=flat-square&color=0284C7)](https://github.com/Jasonatafricanow/miband11-personal-terminal/releases)
+[![CI](https://img.shields.io/github/actions/workflow/status/Jasonatafricanow/miband11-personal-terminal/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/Jasonatafricanow/miband11-personal-terminal/actions/workflows/ci.yml)
+[![Device](https://img.shields.io/badge/Mi%20Band%2011-Stock%20FW%204.100.161-334155?style=flat-square)](#verification-and-honest-boundaries)
+[![MCP](https://img.shields.io/badge/MCP-3%20Tools%20%C2%B7%20Zero--Dep-0A66C2?style=flat-square)](docs/AI_AGENT_CLOSED_LOOP.md)
+[![License: MIT](https://img.shields.io/badge/license-MIT-059669?style=flat-square)](LICENSE)
+
+<!-- mcp-name: io.github.Jasonatafricanow/miband-mcp -->
 
 **Turn a $30 stock Xiaomi Smart Band 11 into a cloud-free, modular local-first personal terminal — direct Bluetooth (`SPPv2`), hidden high-frequency sleep & breathing telemetry, zero-drain illness-aware blood oxygen scheduling, a custom Lua watchface + 4 wrist apps, and a 3-tool governed MCP server on your own NAS.**
 

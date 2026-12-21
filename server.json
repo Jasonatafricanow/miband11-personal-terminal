@@ -1,0 +1,52 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.Jasonatafricanow/miband-mcp",
+  "title": "Mi Band 11 Personal Terminal MCP",
+  "description": "Cloud-free Xiaomi Smart Band 11 telemetry, sleep/readiness analytics, and 3-tool governed health MCP server.",
+  "version": "2.5.1",
+  "repository": {
+    "url": "https://github.com/Jasonatafricanow/miband11-personal-terminal",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/jasonatafricanow/miband-mcp:2.5.1",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp-serve"
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "MIBAND_DATA_DIR",
+          "description": "Directory for local SQLite health_raw.db and telemetry store (default: /data)",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "TZ",
+          "description": "IANA timezone for circadian day boundaries (default: Asia/Shanghai)",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "MIBAND_MRMEM_URL",
+          "description": "Optional MR-Mem TrueSpan HTTP URL for governed long-term health memory",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "MIBAND_MRMEM_TOKEN",
+          "description": "Optional bearer token for MR-Mem integration",
+          "isRequired": false,
+          "isSecret": true
+        }
+      ]
+    }
+  ]
+}

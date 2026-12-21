@@ -2,11 +2,13 @@
 
 [English](README.md) | **简体中文**
 
-[![CI](https://github.com/Jasonatafricanow/miband11-personal-terminal/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Jasonatafricanow/miband11-personal-terminal/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-v2.5.1-0284c7.svg)](DEV_LOG.md)
-[![Device](https://img.shields.io/badge/device-Mi%20Band%2011%20(4.100.161)-334155.svg)](#验证矩阵单测覆盖-vs-实机验证边界)
-[![Tests](https://img.shields.io/badge/pytest-187%20passed-059669.svg)](#验证矩阵单测覆盖-vs-实机验证边界)
+[![GitHub Release](https://img.shields.io/github/v/release/Jasonatafricanow/miband11-personal-terminal?style=flat-square&color=0284C7)](https://github.com/Jasonatafricanow/miband11-personal-terminal/releases)
+[![CI](https://img.shields.io/github/actions/workflow/status/Jasonatafricanow/miband11-personal-terminal/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/Jasonatafricanow/miband11-personal-terminal/actions/workflows/ci.yml)
+[![Device](https://img.shields.io/badge/Mi%20Band%2011-Stock%20FW%204.100.161-334155?style=flat-square)](#验证矩阵单测覆盖-vs-实机验证边界)
+[![MCP](https://img.shields.io/badge/MCP-3%20Tools%20%C2%B7%20Zero--Dep-0A66C2?style=flat-square)](docs/AI_AGENT_CLOSED_LOOP.md)
+[![License: MIT](https://img.shields.io/badge/license-MIT-059669?style=flat-square)](LICENSE)
+
+<!-- mcp-name: io.github.Jasonatafricanow/miband-mcp -->
 
 > **为什么做这个项目？** 原厂穿戴 App 把原始数据锁死在云端、`<3 小时` 短睡直接零分期、偶发翻身拉出长达百分钟的假清醒滞回、血氧 `mode=2` 断连粘滞狂掉电、跨厂商 8 年历史记录断档锁死，且无法接入本地 AI Agent。本项目以 **零刷机、100% 可逆** 的方式，在 200 元级原厂小米手环 11（`4.100.161`）上构建了一套**去云端、高度模块化、每个组件都可单独复用的个人健康遥测与 AI 治理闭环**。
 >
