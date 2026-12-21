@@ -1,5 +1,8 @@
 FROM python:3.12-slim
 
+LABEL io.modelcontextprotocol.server.name="io.github.Jasonatafricanow/miband-mcp" \
+      org.opencontainers.image.source="https://github.com/Jasonatafricanow/miband11-personal-terminal"
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     TZ=Asia/Shanghai \
