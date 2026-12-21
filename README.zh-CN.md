@@ -2,6 +2,7 @@
 
 [English](README.md) | **简体中文**
 
+[![CI](https://github.com/Jasonatafricanow/miband11-personal-terminal/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Jasonatafricanow/miband11-personal-terminal/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
 [![Version](https://img.shields.io/badge/version-v2.5.1-0284c7.svg)](DEV_LOG.md)
 [![Device](https://img.shields.io/badge/device-Mi%20Band%2011%20(4.100.161)-334155.svg)](#验证矩阵单测覆盖-vs-实机验证边界)
@@ -31,7 +32,7 @@
 
 ---
 
-> **当前主版本 `v2.5.0`（2026-12-20）**：在去云端直连、3 工具治理型 MCP 闭环、8 年三端无损主库合拢与全场景专业运动科学算法栈之上，正式完成 **睡眠分期算法 v2.1（40ms 光学滑移 SQI / 跨文件时钟对齐 / 去趋势心率 / 迷走与静止硬门控）** 与 **双档自适应血氧调度 + 零耗电 4 信号早期生病预警（`smart_spo2.py` + POSIX 重入 `flock` 原子锁 + 手机端单调时钟/有序拆链防泄漏）**（完整演进见 [DEV_LOG.md](DEV_LOG.md)）。
+> **当前主版本 `v2.5.1`（2026-12-21）**：在去云端直连、3 工具治理型 MCP 闭环、8 年三端无损主库合拢与全场景专业运动科学算法栈之上，正式完成 **睡眠分期算法 v2.1（40ms 光学滑移 SQI / 跨文件时钟对齐 / 去趋势心率 / 迷走与静止硬门控）**、**双档自适应血氧调度 + 零耗电 4 信号早期生病预警（`smart_spo2.py` + POSIX 重入 `flock` 原子锁 + 手机端单调时钟/有序拆链防泄漏）**、**多用户 HMAC RBAC 临床账本 Web UI 与原生 `health://guide/interpretation` MCP 指南**（完整演进见 [DEV_LOG.md](DEV_LOG.md)）。
 
 ---
 

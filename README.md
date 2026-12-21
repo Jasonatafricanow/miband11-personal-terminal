@@ -2,6 +2,7 @@
 
 **English** | [简体中文完整文档](README.zh-CN.md)
 
+[![CI](https://github.com/Jasonatafricanow/miband11-personal-terminal/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Jasonatafricanow/miband11-personal-terminal/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
 [![Version](https://img.shields.io/badge/version-v2.5.1-0284c7.svg)](DEV_LOG.md)
 [![Device](https://img.shields.io/badge/Mi%20Band%2011-4.100.161-334155.svg)](#verification-and-honest-boundaries)

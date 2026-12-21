@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      TZ: Asia/Shanghai
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install miband-sync and test dependencies
+        working-directory: miband-sync
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev,ble]" pillow
+      - name: Run offline unit & regression test suite
+        working-directory: miband-sync
+        run: python -m pytest -q
+      - name: Verify 1-command zero-credential closed-loop MCP demo
+        run: python scripts/demo_agent_closed_loop.py
