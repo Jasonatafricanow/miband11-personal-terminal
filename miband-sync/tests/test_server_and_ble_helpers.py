@@ -97,6 +97,7 @@ def test_inbox_watcher_and_http_ingest(tmp_path: Path) -> None:
             data=db_bytes,
             headers={
                 "Authorization": "Bearer secret-ingest-tok",
+                "Content-Type": "application/octet-stream",
                 "X-Filename": "Gadgetbridge.db",
             },
             method="POST",

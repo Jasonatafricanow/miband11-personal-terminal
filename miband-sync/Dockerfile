@@ -11,11 +11,20 @@ COPY miband_sync ./miband_sync
 
 # Install core package (add --build-arg INSTALL_BLE=1 to include bleak + cryptography)
 ARG INSTALL_BLE=1
-RUN if [ "$INSTALL_BLE" = "1" ]; then \
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends tzdata \
+    && rm -rf /var/lib/apt/lists/* \
+    && if [ "$INSTALL_BLE" = "1" ]; then \
       pip install --no-cache-dir ".[ble]"; \
     else \
       pip install --no-cache-dir "."; \
-    fi
+    fi \
+    && useradd --create-home --uid 10001 miband \
+    && mkdir -p /data \
+    && chown -R miband:miband /data /app
+
+USER miband
+VOLUME ["/data"]
 
 EXPOSE 8778
 

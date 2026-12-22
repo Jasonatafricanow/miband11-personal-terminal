@@ -34,7 +34,7 @@ def _cfg(tmp_path: Path) -> Config:
     return replace(
         Config.from_env(tmp_path),
         device_id="miband11-test",
-        nutrition_member_id="jason",
+        nutrition_member_id="owner",
         nutrition_webhook_url="",
         workbench_url="",
         workbench_owner_token="",
@@ -297,7 +297,7 @@ def test_v6_sleep_hrv_manual_samples_and_schema_v2_alignment(tmp_path: Path, mon
                 "history": [],
             }
         if url.endswith("/api/household"):
-            return {"members": [{"memberId": "jason", "latest": {"weightTrendKg": 73.85}}]}
+            return {"members": [{"memberId": "owner", "latest": {"weightTrendKg": 73.85}}]}
         return {}
 
     monkeypatch.setattr(band_bridge, "_get_json", _fake_get)

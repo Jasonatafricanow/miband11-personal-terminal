@@ -286,7 +286,11 @@ def test_football_web_http_endpoints(tmp_path: Path) -> None:
         req_gpx = urllib.request.Request(
             f"{base}/api/upload-gpx",
             data=gpx,
-            headers={"X-Filename": "demo.gpx", "X-Title": "GPX%E5%AE%9E%E6%B5%8B"},
+            headers={
+                "Content-Type": "application/octet-stream",
+                "X-Filename": "demo.gpx",
+                "X-Title": "GPX%E5%AE%9E%E6%B5%8B",
+            },
             method="POST",
         )
         up = json.loads(urllib.request.urlopen(req_gpx).read())
@@ -352,7 +356,7 @@ def test_football_web_http_endpoints(tmp_path: Path) -> None:
 def test_gpx_duplicate_timestamp_no_fake_sprint_doppler_metabolic_and_small_sided(tmp_path: Path) -> None:
     """AWU-style 5-a-side GPX with duplicate timestamps + Doppler <speed> must never fabricate 20-36 km/h spikes."""
     t0 = datetime(2024, 4, 21, 13, 33, 44, tzinfo=timezone.utc)
-    lat0, lon0 = 37.77490, -122.41940  # Maputo 5-a-side (34x24m)
+    lat0, lon0 = 0.00000, 0.00000  # Synthetic 5-a-side (34x24m)
     m_lat = 111132.0
     m_lon = 111320.0 * math.cos(math.radians(lat0))
     pts_xml: list[str] = []
@@ -690,7 +694,7 @@ def test_audit_v2_football_acwr_and_brage_fixes(tmp_path: Path) -> None:
 
     # 1) Non-Doppler GPX with Watch6,18 0.995s integer-second collision MUST NOT fabricate 2x (~26 km/h) false sprint
     t0 = datetime(2023, 11, 26, 13, 45, 0, tzinfo=timezone.utc)
-    lat0, lon0 = -25.9778, 32.5774
+    lat0, lon0 = 0.0000, 0.0000
     m_lat = 111132.0
     trkpts: list[str] = []
     # Constant 3.67 m/s (13.2 km/h) jog sampled every 0.995s, floored to integer seconds -> collision at k=15
@@ -1014,7 +1018,7 @@ def test_v3_dual_watch_merge_backfill_cross52m_and_brage_windows(tmp_path: Path)
     inbox.mkdir(parents=True, exist_ok=True)
 
     def _gpx_track(t0_sec: int, dur_sec: int, *, hr: int | None = None, small_sided_sprint: bool = False) -> bytes:
-        lat0, lon0 = 37.77490, -122.41940
+        lat0, lon0 = 0.00000, 0.00000
         m_lat = 111132.0
         m_lon = 111320.0 * math.cos(math.radians(lat0))
         pts = []
@@ -1897,7 +1901,7 @@ def test_v3_seal_polish_dedup_shadow_cache_and_personal_hrr(tmp_path: Path, monk
         req1 = urllib.request.Request(
             f"{base_url}/api/upload-gpx",
             data=gpx_d0,
-            headers={"X-Filename": "u1.gpx"},
+            headers={"Content-Type": "application/octet-stream", "X-Filename": "u1.gpx"},
             method="POST",
         )
         res1 = json.loads(urllib.request.urlopen(req1).read())
@@ -1908,7 +1912,11 @@ def test_v3_seal_polish_dedup_shadow_cache_and_personal_hrr(tmp_path: Path, monk
         req2 = urllib.request.Request(
             f"{base_url}/api/mobile/sports/upload-track",
             data=gpx_d1,
-            headers={"X-Filename": "u2.gpx", "X-API-Token": "tok_hrr_test"},
+            headers={
+                "Content-Type": "application/octet-stream",
+                "X-Filename": "u2.gpx",
+                "X-API-Token": "tok_hrr_test",
+            },
             method="POST",
         )
         res2 = json.loads(urllib.request.urlopen(req2).read())

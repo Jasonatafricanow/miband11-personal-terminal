@@ -8,6 +8,10 @@ services:
     image: miband-sync:local
     container_name: miband-sync
     restart: unless-stopped
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     # Deployment boundary:
     # - This container runs `miband-sync serve` (loopback HTTP ingest/query API + SMB/Feiniu inbox fallback).
     # - Live BT Classic SPP RFCOMM Channel 5 sync runs on the NAS host via systemd user service

@@ -17,12 +17,12 @@ Both **fnOS `health` shim** (`fnos_health_shim.py`) and **HomeHub `zhongshu-gate
 
 ## 2. Authentication & Multi-User Isolation (Server-Enforced)
 
-- **fnOS Entry**: `trim_http_cgi` injects `X-Trim-UserId` (`1000` Jason / `1001` Frida), `X-Trim-Username`, `X-Trim-IsAdmin`; `fnos_health_shim.py` verifies & signs `X-Health-Auth-*` (HMAC-SHA256).
+- **fnOS Entry**: `trim_http_cgi` injects `X-Trim-UserId` (e.g. `2001` Member A / `2002` Member B), `X-Trim-Username`, `X-Trim-IsAdmin`; `fnos_health_shim.py` verifies & signs `X-Health-Auth-*` (HMAC-SHA256).
 - **HomeHub App Entry**: `zhongshu-gateway` verifies WorkBench Owner Token and signs `X-Health-Auth-*` (`source=homehub`, `member=owner`).
 - **Strict Adult Isolation**:
-  - `owner` (成员A): allowed views `["owner", "kid"]`. Accessing `gao` returns `403 FORBIDDEN_MEMBER`.
-  - `gao` (成员B): allowed views `["gao", "kid"]`. Accessing `owner`, `/api/data`, `/api/sports/*`, `/api/tracks/*` returns `403 FORBIDDEN_MEMBER`.
-  - Unmapped fnOS user (e.g. UID `1002`): fails closed with `403 UNMAPPED_USER`.
+  - `owner` (Member A): allowed views `["owner", "kid"]`. Accessing `partner` returns `403 FORBIDDEN_MEMBER`.
+  - `partner` (Member B): allowed views `["partner", "kid"]`. Accessing `owner`, `/api/data`, `/api/sports/*`, `/api/tracks/*` returns `403 FORBIDDEN_MEMBER`.
+  - Unmapped fnOS user (e.g. UID `2003`): fails closed with `403 UNMAPPED_USER`.
 - **Background Agent Anomalies & Canonical Interpretation Skill**: `GET /api/agent/family-anomalies` + `GET /api/agent/interpretation-guide` (`?format=markdown`, service token only; `403` for browser users; canonical skill `health-data-interpretation`) + `nutrition-tracker-mcp :3457` MCP (`MCP_HTTP_TOKEN`).
 
 ## 3. Bootstrap & Perspective Switching
@@ -33,13 +33,13 @@ Returns active authenticated identity, allowed child co-management switcher, and
 ```json
 {
   "ok": true,
-  "assistantName": "溪月",
-  "actor": { "memberId": "owner", "name": "成员A", "role": "guardian", "mode": "performance", "source": "fnos", "isAdmin": true },
+  "assistantName": "Assistant",
+  "actor": { "memberId": "owner", "name": "Member A", "role": "guardian", "mode": "performance", "source": "fnos", "isAdmin": true },
   "viewAs": "owner",
-  "viewMember": { "memberId": "owner", "name": "成员A", "role": "guardian", "mode": "performance" },
+  "viewMember": { "memberId": "owner", "name": "Member A", "role": "guardian", "mode": "performance" },
   "allowedViews": [
-    { "memberId": "owner", "name": "成员A", "role": "guardian", "mode": "performance", "relation": "self" },
-    { "memberId": "kid", "name": "娃", "role": "child", "mode": "general", "relation": "child" }
+    { "memberId": "owner", "name": "Member A", "role": "guardian", "mode": "performance", "relation": "self" },
+    { "memberId": "kid", "name": "Child", "role": "child", "mode": "general", "relation": "child" }
   ],
   "capabilities": {
     "physioLive": true,
@@ -61,7 +61,7 @@ Returns active authenticated identity, allowed child co-management switcher, and
 
 | Endpoint | Scope | Purpose |
 |---|---|---|
-| `GET /api/member/physio?as=<id>&days=45` | `allowed` | Unified member physiology: `kind="live_wearable"` (owner: `data` incl. `ewmaReadiness`/`illnessRecovery`/`circadianRisk`/`hrMotionResiduals`/`workoutTelemetry`/`loadTrend`/`recovery`/`matches`/`pre`/`tests`, `deskStatus`, `timelineDay`), `kind="apple_health_archive"` (`gao`: sanitized `wife_apple_health` life phases, sleep audit, yearly vitals, workouts, routes), `kind="child_profile"` (`kid`). |
+| `GET /api/member/physio?as=<id>&days=45` | `allowed` | Unified member physiology: `kind="live_wearable"` (owner: `data` incl. `ewmaReadiness`/`illnessRecovery`/`circadianRisk`/`hrMotionResiduals`/`workoutTelemetry`/`loadTrend`/`recovery`/`matches`/`pre`/`tests`, `deskStatus`, `timelineDay`), `kind="apple_health_archive"` (`partner`: sanitized `member_b_apple_health` life phases, sleep audit, yearly vitals, workouts, routes), `kind="child_profile"` (`kid`). |
 | `GET /api/data` | `owner` | Live wearable + football dashboard data (now includes `ewmaReadiness`). |
 | `GET /api/desk-status` | `owner` | Live band state (`bandState`) & SmartSpO2 scheduler (`spo2Scheduler`). |
 | `GET /api/mobile/timeline/day?date=YYYY-MM-DD` | `owner` | 7-source all-day physiological & behavioral timeline. |
@@ -76,31 +76,31 @@ Returns active authenticated identity, allowed child co-management switcher, and
 | Endpoint | Scope | Purpose |
 |---|---|---|
 | `GET /nutrition/api/session` | authenticated | Returns `{ csrfToken, hubTitle, navLinks, actor }`. Send `X-Nutrition-CSRF: <csrfToken>` on writes. |
-| `GET /nutrition/api/snapshot?memberId=<id>` | `allowed` | Full personal ledger snapshot for `owner`, `gao`, or `kid` (today intake/targets, macros, meals, supplements, 14-day history, profile, carb cycling). |
+| `GET /nutrition/api/snapshot?memberId=<id>` | `allowed` | Full personal ledger snapshot for `owner`, `partner`, or `kid` (today intake/targets, macros, meals, supplements, 14-day history, profile, carb cycling). |
 | `GET /nutrition/api/advisory?memberId=<id>` | `allowed` | Optional carb-cycling & training template advisory (`performance` mode only). |
 | `GET /nutrition/api/stream?memberId=<id>` | `allowed` | Per-member isolated SSE real-time stream (zero cross-member leakage). |
 | `GET /nutrition/api/household?view=pantry\|pantry_alerts\|kitchen\|cookbook\|menu` | **shared household** | Shared fridge inventory, expiry alerts, menus, cookbook. |
 | `GET /nutrition/api/household?view=meals\|meds\|timeline\|workouts&memberId=<id>` | `allowed` | Member-filtered meals, recent doses (with shared `cabinet`), symptom/dose timeline, manual workouts. |
 | `POST /nutrition/api/mcp-dispatch` (`{ memberId, tool, args }`) | `allowed` | Personal writes (`log_meal_items`, `delete_meal_item`, `update_meal_item`, `add_food_to_library`, `update_supplement_stack`, `manage_supplement_plan`, `log_morning_checkin`, `set_profile`, `set_day_context`, `update_weekly_schedule`, `calibrate_metabolic_tdee`, `mark_intake_complete`). |
-| `POST /nutrition/api/mcp-dispatch` (`{ op, args }`) | **shared** (`med` fix checked against `allowed`) | Shared kitchen/pantry writes (`pantry`, `menu`, `kitchen_pref`, `kitchen_recipe`, `food_add`) automatically stamped with authenticated actor's name (`成员A` / `成员B`); `med` dose/symptom fix/remove strictly checks target record belongs to `allowed`. |
+| `POST /nutrition/api/mcp-dispatch` (`{ op, args }`) | **shared** (`med` fix checked against `allowed`) | Shared kitchen/pantry writes (`pantry`, `menu`, `kitchen_pref`, `kitchen_recipe`, `food_add`) automatically stamped with authenticated actor's name (`Member A` / `Member B`); `med` dose/symptom fix/remove strictly checks target record belongs to `allowed`. |
 
 ## 6. UI Layout & Role-Adaptive Visibility (Clinical Ledger & Spine)
 
 1. **Left Sticky Spine (`264px`; collapses to compact top summary strip on `< 960px` mobile)**:
-   - Perspective switcher pill: shows ONLY `allowedViews` (`[成员A | 娃 · 共管]` or `[成员B | 娃 · 共管]`; never shows other adults).
-   - Current person's primary status numeral (Owner: Readiness Score + RHR/Sleep/Remaining kcal; Gao: Canonical vs Recent 30d RHR & Sleep + Remaining kcal; Kid: Recent meals + active symptom/dose status).
+   - Perspective switcher pill: shows ONLY `allowedViews` (`[Member A | Child · 共管]` or `[Member B | Child · 共管]`; never shows other adults).
+   - Current person's primary status numeral (Owner: Readiness Score + RHR/Sleep/Remaining kcal; Member B: Canonical vs Recent 30d RHR & Sleep + Remaining kcal; Child: Recent meals + active symptom/dose status).
    - Active clinical alerts + fridge expiry alert pill.
    - Quick actions: 记一餐 / 补剂打卡 / 刷新.
 2. **Right Main Content (4 Top Tabs, dynamically gated by `capabilities`)**:
    - **Tab 1 · 今日总览（生理 × 能量耦合）**:
      - Owner: 24h physiological timeline ruler + sleep/RHR/SpO2 + Brage 3-tier residuals + today's calorie/macro quota + quick meal log + supplement stack.
-     - Gao: Apple Watch life-phase baseline selector + sleep quality audit + today's daily nutrition & supplements (general view, no forced carb-cycling).
-     - Kid: Recent meals + symptom/dose timeline + daily supplements.
+     - Member B: Apple Watch life-phase baseline selector + sleep quality audit + today's daily nutrition & supplements (general view, no forced carb-cycling).
+     - Child: Recent meals + symptom/dose timeline + daily supplements.
    - **Tab 2 · 饮食与代谢**:
      - Meal table (edit grams / delete), custom food library add, 14-day ledger, morning checkin.
      - `capabilities.nutritionPerformance === true` expands carb-cycling weekly plan + TDEE damped calibration; hidden cleanly in `general` mode.
    - **Tab 3 · 运动与轨迹** (shown when `capabilities.proSports || capabilities.appleHealthArchive`; hidden for `kid`):
      - Owner: 472-session PMC/ACWR/VO2max/VDOT + **Shared Leaflet Map** supporting 3 modes: (a) 1 Hz phased workout tracks (`/api/sports/workout-track`, phase/HR/speed coloring + clickable phase rows), (b) Football specialist (dynamic `metabolic.pitch_mode` / `sprint_thresh_kmh` / `hsr_thresh_kmh`, satellite drag calibration, `metrics_recomputed=false` warning), (c) 8-year track & mine vault (`/api/tracks/overview`) + unified 3-format import (FIT/GPX, Google Timeline, KML/GeoJSON).
-     - Gao: Apple Watch workout breakdown + **Shared Leaflet Map** rendering her `archive.routes` polylines.
+     - Member B: Apple Watch workout breakdown + **Shared Leaflet Map** rendering their `archive.routes` polylines.
    - **Tab 4 · 厨房与药箱（家庭共享）**:
      - Explicit "家庭共享 · 操作自动署名" banner, fridge expiry banner + category-grouped collapsible pantry + quick add/edit/use/discard, menus & cookbook, shared medicine cabinet + current-perspective dose/symptom timeline & correction.

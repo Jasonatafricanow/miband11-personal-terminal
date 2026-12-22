@@ -40,6 +40,52 @@ _EE = 0.00669342162296594323
 DEFAULT_OSRM_BASE_URL = "https://router.project-osrm.org"
 DEFAULT_GEMINI_MAPS_MODEL = "gemini-3.5-flash-lite"
 
+_SITE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+MAX_ZIP_ENTRIES = 512
+MAX_ZIP_ENTRY_BYTES = 64 * 1024 * 1024
+MAX_ZIP_TOTAL_BYTES = 256 * 1024 * 1024
+_ZIP_READ_CHUNK_BYTES = 1024 * 1024
+
+
+def _read_zip_entries_bounded(
+    raw_bytes: bytes,
+    *,
+    suffix: str,
+    max_entries: int = MAX_ZIP_ENTRIES,
+    max_entry_bytes: int = MAX_ZIP_ENTRY_BYTES,
+    max_total_bytes: int = MAX_ZIP_TOTAL_BYTES,
+) -> list[tuple[str, bytes]]:
+    """Stream-read matching ZIP entries while enforcing strict entry-count and uncompressed-byte caps."""
+    entries: list[tuple[str, bytes]] = []
+    total_read = 0
+    with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
+        infos = zf.infolist()
+        if len(infos) > max_entries:
+            raise ValueError(f"zip_entry_count_exceeded: {len(infos)} entries > max {max_entries}")
+        for info in infos:
+            if info.is_dir() or not info.filename.lower().endswith(suffix):
+                continue
+            if info.file_size > max_entry_bytes:
+                raise ValueError(f"zip_entry_too_large: {info.filename} exceeds {max_entry_bytes} bytes")
+            if total_read + info.file_size > max_total_bytes:
+                raise ValueError(f"zip_total_size_exceeded: archive exceeds {max_total_bytes} bytes")
+            buf = bytearray()
+            entry_read = 0
+            with zf.open(info, "r") as src:
+                while True:
+                    chunk = src.read(_ZIP_READ_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    entry_read += len(chunk)
+                    total_read += len(chunk)
+                    if entry_read > max_entry_bytes:
+                        raise ValueError(f"zip_entry_too_large: {info.filename} exceeds {max_entry_bytes} bytes")
+                    if total_read > max_total_bytes:
+                        raise ValueError(f"zip_total_size_exceeded: archive exceeds {max_total_bytes} bytes")
+                    buf.extend(chunk)
+            entries.append((info.filename, bytes(buf)))
+    return entries
+
 
 # ---------------------------------------------------------------------------
 # 1. Geodesy & Coordinate Transforms (WGS-84 <-> GCJ-02)
@@ -114,7 +160,7 @@ def gcj02_to_wgs84(lat: float, lon: float) -> tuple[float, float]:
 
 
 def parse_coord_value(raw: Any) -> float | None:
-    """Parse decimal degrees (`-25.9692`) OR DMS (`25°58'09.1"S`, `S25 58.1`, `32d35'21"E`)."""
+    """Parse decimal degrees (`-15.0000`) OR DMS (`15°00'00.0"S`, `S15 00.0`, `35d00'00"E`)."""
     if raw is None:
         return None
     if isinstance(raw, (int, float)):
@@ -1041,15 +1087,26 @@ def import_mine_sites_bytes(
     *,
     status: str = "prospect",
     cross_match_radius_m: float = 1500.0,
+    max_zip_entries: int = MAX_ZIP_ENTRIES,
+    max_zip_entry_bytes: int = MAX_ZIP_ENTRY_BYTES,
+    max_zip_total_bytes: int = MAX_ZIP_TOTAL_BYTES,
 ) -> dict[str, Any]:
     """Import prospecting / mine-site points from `.kml`, `.kmz`, `.gpx`, `.csv`, `.geojson`."""
     low = (filename or "").lower()
     if low.endswith(".kmz"):
-        with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
-            kml_names = [n for n in zf.namelist() if n.lower().endswith(".kml")]
-            parsed: list[dict[str, Any]] = []
-            for kn in kml_names:
-                parsed.extend(_parse_kml_sites(zf.read(kn), filename))
+        try:
+            kml_entries = _read_zip_entries_bounded(
+                raw_bytes,
+                suffix=".kml",
+                max_entries=max_zip_entries,
+                max_entry_bytes=max_zip_entry_bytes,
+                max_total_bytes=max_zip_total_bytes,
+            )
+        except (zipfile.BadZipFile, ValueError) as exc:
+            return {"ok": False, "error": str(exc)}
+        parsed: list[dict[str, Any]] = []
+        for _kn, kml_bytes in kml_entries:
+            parsed.extend(_parse_kml_sites(kml_bytes, filename))
     elif low.endswith(".kml"):
         parsed = _parse_kml_sites(raw_bytes, filename)
     elif low.endswith(".gpx"):
@@ -1136,7 +1193,13 @@ def upsert_mine_site(
     db_path = ensure_vault_schema(vault_dir)
     now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     reg = guess_region(lat, lon)
-    sid = (site_id or "").strip() or hashlib.sha256(f"{name}:{lat:.5f}:{lon:.5f}".encode("utf-8")).hexdigest()[:12]
+    raw_sid = (site_id or "").strip()
+    if raw_sid:
+        if not _SITE_ID_RE.fullmatch(raw_sid):
+            return {"ok": False, "error": "invalid_site_id"}
+        sid = raw_sid
+    else:
+        sid = hashlib.sha256(f"{name}:{lat:.5f}:{lon:.5f}".encode("utf-8")).hexdigest()[:12]
     conn = sqlite3.connect(db_path)
     try:
         conn.execute(
@@ -1183,6 +1246,8 @@ def delete_mine_site(vault_dir: Path, site_id: str, *, cross_match_radius_m: flo
     sid = (site_id or "").strip()
     if not sid:
         return {"ok": False, "error": "site_id_required"}
+    if not _SITE_ID_RE.fullmatch(sid):
+        return {"ok": False, "error": "invalid_site_id"}
     db_path = ensure_vault_schema(vault_dir)
     conn = sqlite3.connect(db_path)
     try:
@@ -1795,6 +1860,9 @@ def import_google_timeline_bytes(
     raw_bytes: bytes,
     *,
     cross_match_radius_m: float = 3500.0,
+    max_zip_entries: int = MAX_ZIP_ENTRIES,
+    max_zip_entry_bytes: int = MAX_ZIP_ENTRY_BYTES,
+    max_zip_total_bytes: int = MAX_ZIP_TOTAL_BYTES,
 ) -> dict[str, Any]:
     """Import Google Maps `Timeline.json` (or legacy Takeout `Records.json` / `.zip`) into `tracks.db`.
 
@@ -1807,18 +1875,25 @@ def import_google_timeline_bytes(
     files_scanned = 0
 
     if low.endswith(".zip"):
-        with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
-            for inf in zf.infolist():
-                if inf.is_dir() or not inf.filename.lower().endswith(".json"):
-                    continue
-                try:
-                    obj = json.loads(zf.read(inf).decode("utf-8-sig"))
-                except Exception:
-                    continue
-                files_scanned += 1
-                tr, vi = _extract_google_timeline_records(obj, Path(inf.filename).name)
-                all_tracks.extend(tr)
-                all_visits.extend(vi)
+        try:
+            json_entries = _read_zip_entries_bounded(
+                raw_bytes,
+                suffix=".json",
+                max_entries=max_zip_entries,
+                max_entry_bytes=max_zip_entry_bytes,
+                max_total_bytes=max_zip_total_bytes,
+            )
+        except (zipfile.BadZipFile, ValueError) as exc:
+            return {"ok": False, "error": str(exc)}
+        for entry_name, entry_bytes in json_entries:
+            try:
+                obj = json.loads(entry_bytes.decode("utf-8-sig"))
+            except Exception:
+                continue
+            files_scanned += 1
+            tr, vi = _extract_google_timeline_records(obj, Path(entry_name).name)
+            all_tracks.extend(tr)
+            all_visits.extend(vi)
     elif low.endswith(".json"):
         obj = json.loads(raw_bytes.decode("utf-8-sig"))
         files_scanned = 1

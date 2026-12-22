@@ -139,8 +139,8 @@
     <div style="font-weight:700;font-size:15px" id="modalTitle">新增 / 自定义标定矿点</div>
     <label>名称<input type="text" id="mName" placeholder="例如：野外探查点 #1 / 常去地标" /></label>
     <div class="row">
-      <label style="flex:1">纬度 (WGS-84)<input type="text" id="mLat" placeholder="-25.96920" /></label>
-      <label style="flex:1">经度 (WGS-84)<input type="text" id="mLon" placeholder="32.58920" /></label>
+      <label style="flex:1">纬度 (WGS-84)<input type="text" id="mLat" placeholder="0.00000" /></label>
+      <label style="flex:1">经度 (WGS-84)<input type="text" id="mLon" placeholder="0.00000" /></label>
     </div>
     <div class="row">
       <label style="flex:1">矿种<input type="text" id="mMineral" placeholder="钽 / 锂 / 铍 / 石墨 / 红宝石 / 重砂" /></label>
@@ -187,7 +187,16 @@ const mineGroup = L.layerGroup().addTo(map);
 let STATE = { tracks: [], clusters: [], mineSites: [], summary: {}, tab: "tracks", mineFilter: "all", activeTrackId: null, modalClusterId: null, modalSiteId: null };
 
 function esc(s) {
-  return String(s || "").replace(/[&<>"']/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
+  return String(s ?? "").replace(/[&<>"']/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
+}
+
+function safeHttpUrl(raw) {
+  try {
+    const u = new URL(String(raw || ""));
+    return (u.protocol === "http:" || u.protocol === "https:") ? u.href : "";
+  } catch {
+    return "";
+  }
 }
 
 function toast(msg, ms = 3200) {
@@ -270,15 +279,16 @@ function renderMap(fitView) {
       radius: r, color: "#92400e", fillColor: "#facc15", fillOpacity: 0.85, weight: 1.5
     });
     const label = c.placeName || `驻点 #${c.clusterId}`;
+    const safeUri = safeHttpUrl(c.mapsUri);
     m.bindPopup(
       `<div style="min-width:200px;font-size:12px">` +
-      `<strong>${label}</strong> (${c.visitCount}次)<br/>` +
+      `<strong>${esc(label)}</strong> (${c.visitCount}次)<br/>` +
       `坐标: ${c.lat.toFixed(5)}, ${c.lon.toFixed(5)}<br/>` +
-      `时段: ${(c.firstSeenUtc || "").slice(0,10)} ~ ${(c.lastSeenUtc || "").slice(0,10)}<br/>` +
-      `${c.notes ? "备注: " + c.notes + "<br/>" : ""}` +
+      `时段: ${esc((c.firstSeenUtc || "").slice(0,10))} ~ ${esc((c.lastSeenUtc || "").slice(0,10))}<br/>` +
+      `${c.notes ? "备注: " + esc(c.notes) + "<br/>" : ""}` +
       `<div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap">` +
-      `<a href="${c.mapsUri}" target="_blank">Google Maps ↗</a>` +
-      `<button onclick="openClusterMineModal(${c.clusterId})">⛏️ 标定为矿点/命名</button>` +
+      `${safeUri ? `<a href="${esc(safeUri)}" target="_blank" rel="noopener noreferrer">Google Maps ↗</a>` : ""}` +
+      `<button type="button" data-act="open-cluster-mine" data-cluster-id="${esc(c.clusterId)}">⛏️ 标定为矿点/命名</button>` +
       `</div></div>`
     );
     m.addTo(clusterGroup);
@@ -295,7 +305,7 @@ function renderMap(fitView) {
       iconAnchor: [12, 12]
     });
     const m = L.marker([s.lat, s.lon], { icon });
-    const visitsHtml = (s.matchedVisits || []).slice(0, 6).map(v => `${v.date} (${v.minDistM}m, HR ${v.avgHr || "--"})`).join("<br/>") || "暂无轨迹直接命中";
+    const visitsHtml = (s.matchedVisits || []).slice(0, 6).map(v => `${esc(v.date)} (${esc(v.minDistM)}m, HR ${esc(v.avgHr || "--")})`).join("<br/>") || "暂无轨迹直接命中";
     const tagTxt = isPub ? "公开参考矿点" : "我的自定义标定";
     m.bindPopup(
       `<div style="min-width:230px;font-size:12px">` +
@@ -306,8 +316,8 @@ function renderMap(fitView) {
       `${s.gradeNotes ? "地质/备注: " + esc(s.gradeNotes) + "<br/>" : ""}` +
       `<div style="margin-top:4px;color:#374151"><strong>历史轨迹命中 (${s.matchedTrackCount}次):</strong><br/>${visitsHtml}</div>` +
       `<div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap">` +
-      `<a href="https://www.google.com/maps/search/?api=1&query=${s.lat},${s.lon}" target="_blank">Google Maps ↗</a>` +
-      `<button onclick="openEditMineModal('${s.siteId}')">✏️ ${isPub ? "转为自定义标定" : "编辑此矿点"}</button>` +
+      `<a href="https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(s.lat + "," + s.lon)}" target="_blank" rel="noopener noreferrer">Google Maps ↗</a>` +
+      `<button type="button" data-act="open-edit-mine" data-site-id="${esc(s.siteId)}">✏️ ${isPub ? "转为自定义标定" : "编辑此矿点"}</button>` +
       `</div></div>`
     );
     m.addTo(mineGroup);
@@ -346,10 +356,10 @@ function renderList() {
     STATE.clusters.forEach(c => {
       const div = document.createElement("div");
       div.className = "item";
-      const prov = c.provider ? `<span class="badge">${c.provider}</span>` : "";
+      const prov = c.provider ? `<span class="badge">${esc(c.provider)}</span>` : "";
       div.innerHTML =
-        `<div class="item-title"><span>${c.placeName || ("驻点 #" + c.clusterId)}</span><span>${c.visitCount}次</span></div>` +
-        `<div class="item-meta"><span>${c.lat.toFixed(4)}, ${c.lon.toFixed(4)}</span><span>${(c.firstSeenUtc || "").slice(0,10)}..${(c.lastSeenUtc || "").slice(0,10)}</span>${prov}</div>`;
+        `<div class="item-title"><span>${esc(c.placeName || ("驻点 #" + c.clusterId))}</span><span>${c.visitCount}次</span></div>` +
+        `<div class="item-meta"><span>${c.lat.toFixed(4)}, ${c.lon.toFixed(4)}</span><span>${esc((c.firstSeenUtc || "").slice(0,10))}..${esc((c.lastSeenUtc || "").slice(0,10))}</span>${prov}</div>`;
       div.onclick = () => { map.setView([c.lat, c.lon], 14); };
       el.appendChild(div);
     });
@@ -388,8 +398,8 @@ function renderList() {
       const minD = (s.matchedVisits && s.matchedVisits.length) ? `最近 ${Math.min(...s.matchedVisits.map(v => v.minDistM))}m` : "";
       div.innerHTML =
         `<div class="item-title"><span>${isPub ? "⛏️" : "📍"} ${esc(s.name)}</span><span>${s.matchedTrackCount ? ("命中 " + s.matchedTrackCount + " 轨") : "未命中"}</span></div>` +
-        `<div class="item-meta">${badge}<span>${esc(s.mineralType || "未填矿种")}</span>${minD ? "<span>" + minD + "</span>" : ""}<button style="margin-left:auto;padding:1px 6px;font-size:11px" onclick="event.stopPropagation();openEditMineModal('${s.siteId}')">✏️ 标定</button></div>`;
-      div.onclick = () => { map.setView([s.lat, s.lon], 13); };
+        `<div class="item-meta">${badge}<span>${esc(s.mineralType || "未填矿种")}</span>${minD ? "<span>" + esc(minD) + "</span>" : ""}<button type="button" style="margin-left:auto;padding:1px 6px;font-size:11px" data-act="open-edit-mine" data-site-id="${esc(s.siteId)}">✏️ 标定</button></div>`;
+      div.onclick = (ev) => { if (ev.target.closest("[data-act]")) return; map.setView([s.lat, s.lon], 13); };
       el.appendChild(div);
     });
   }
@@ -406,16 +416,16 @@ function selectTrack(t) {
   const osrmTxt = t.osrmStats
     ? `贴路率 <strong>${t.osrmStats.matchedPct}%</strong> · 野外无路越野段 <strong>${t.osrmStats.offRoadPct}%</strong> · 中位偏离 ${t.osrmStats.medianSnapOffsetM ?? "--"}m`
     : "尚未做 OSRM 几何贴路";
-  const mineTxt = (t.matchedMineSites || []).map(m => `${m.name}(${m.minDistM}m)`).join("、") || "无";
+  const mineTxt = (t.matchedMineSites || []).map(m => `${esc(m.name)}(${esc(m.minDistM)}m)`).join("、") || "无";
   card.innerHTML =
-    `<h4><span>${(t.startUtc || "").slice(0,16).replace("T"," ")} · ${esc(t.sport)}</span><button onclick="document.getElementById('detailCard').style.display='none'">×</button></h4>` +
+    `<h4><span>${esc((t.startUtc || "").slice(0,16).replace("T"," "))} · ${esc(t.sport)}</span><button type="button" data-act="close-detail">×</button></h4>` +
     `${t.routeLabel ? `<div style="font-weight:600;color:#0f766e;margin-bottom:4px">${esc(t.routeLabel)}</div>` : ""}` +
     `<div>里程 <strong>${t.distanceKm} km</strong> · 时长 <strong>${t.durationMin ?? "--"}m</strong> · 爬升 ${t.ascentM ?? "--"}m</div>` +
     `<div>心率 均 <strong>${t.avgHr ?? "--"}</strong> / 峰 <strong>${t.maxHr ?? "--"}</strong> · 关联矿点: ${mineTxt}</div>` +
     `<div style="margin-top:4px;color:#374151" id="osrmLine">${osrmTxt}</div>` +
     `<div class="row" style="margin-top:8px">` +
-    `<button class="primary" onclick="runOsrmSnap('${t.trackId}')">🛣️ OSRM 贴路去噪(保留越野矿道)</button>` +
-    `<a href="https://www.google.com/maps/search/?api=1&query=${t.startLat},${t.startLon}" target="_blank" style="font-size:12px">起点地图 ↗</a>` +
+    `<button type="button" class="primary" data-act="run-osrm-snap" data-track-id="${esc(t.trackId)}">🛣️ OSRM 贴路去噪(保留越野矿道)</button>` +
+    `<a href="https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(t.startLat + "," + t.startLon)}" target="_blank" rel="noopener noreferrer" style="font-size:12px">起点地图 ↗</a>` +
     `</div>`;
   card.style.display = "block";
   renderList();
@@ -560,7 +570,24 @@ document.getElementById("timelineFileInput").onchange = async (e) => {
   e.target.value = "";
   if (res.ok) {
     toast(`时间轴导入完成：新增 ${res.tracksInserted} 条轨迹 (+${res.addedKm} km)，驻点 +${res.clustersCreated}/更新 ${res.clustersUpdated}`, 6000);
-    loadData(true);
+    document.addEventListener("click", (ev) => {
+  const btn = ev.target.closest("[data-act]");
+  if (!btn) return;
+  const act = btn.dataset.act;
+  if (act === "open-cluster-mine") {
+    ev.stopPropagation();
+    openClusterMineModal(Number(btn.dataset.clusterId));
+  } else if (act === "open-edit-mine") {
+    ev.stopPropagation();
+    openEditMineModal(btn.dataset.siteId);
+  } else if (act === "close-detail") {
+    document.getElementById("detailCard").style.display = "none";
+  } else if (act === "run-osrm-snap") {
+    runOsrmSnap(btn.dataset.trackId);
+  }
+});
+
+loadData(true);
   } else {
     toast("时间轴导入失败: " + (res.hint || res.error || "格式不支持"), 6000);
   }
@@ -587,7 +614,41 @@ document.querySelectorAll(".tab").forEach(el => {
   };
 });
 ["fRegion", "fYear", "fCat"].forEach(id => {
-  document.getElementById(id).onchange = () => loadData(true);
+  document.getElementById(id).onchange = () => document.addEventListener("click", (ev) => {
+  const btn = ev.target.closest("[data-act]");
+  if (!btn) return;
+  const act = btn.dataset.act;
+  if (act === "open-cluster-mine") {
+    ev.stopPropagation();
+    openClusterMineModal(Number(btn.dataset.clusterId));
+  } else if (act === "open-edit-mine") {
+    ev.stopPropagation();
+    openEditMineModal(btn.dataset.siteId);
+  } else if (act === "close-detail") {
+    document.getElementById("detailCard").style.display = "none";
+  } else if (act === "run-osrm-snap") {
+    runOsrmSnap(btn.dataset.trackId);
+  }
+});
+
+loadData(true);
+});
+
+document.addEventListener("click", (ev) => {
+  const btn = ev.target.closest("[data-act]");
+  if (!btn) return;
+  const act = btn.dataset.act;
+  if (act === "open-cluster-mine") {
+    ev.stopPropagation();
+    openClusterMineModal(Number(btn.dataset.clusterId));
+  } else if (act === "open-edit-mine") {
+    ev.stopPropagation();
+    openEditMineModal(btn.dataset.siteId);
+  } else if (act === "close-detail") {
+    document.getElementById("detailCard").style.display = "none";
+  } else if (act === "run-osrm-snap") {
+    runOsrmSnap(btn.dataset.trackId);
+  }
 });
 
 loadData(true);

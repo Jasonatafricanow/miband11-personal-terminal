@@ -26,30 +26,30 @@ SERVICE_TOKEN = "svc-token-0123456789abcdef"
 HOUSEHOLD_JSON = {
     "timeZone": "Asia/Shanghai",
     "primary": "owner",
-    "assistantName": "溪月",
+    "assistantName": "Assistant",
     "members": [
         {
             "id": "owner",
-            "name": "成员A",
+            "name": "Member A",
             "mode": "performance",
             "role": "guardian",
-            "fnosUid": 1000,
-            "fnosUsername": "Jason",
+            "fnosUid": 2001,
+            "fnosUsername": "member_a",
             "managedMembers": ["kid"],
         },
         {
-            "id": "gao",
-            "name": "成员B",
+            "id": "partner",
+            "name": "Member B",
             "mode": "general",
             "role": "guardian",
-            "fnosUid": 1001,
-            "fnosUsername": "Frida",
+            "fnosUid": 2002,
+            "fnosUsername": "member_b",
             "managedMembers": ["kid"],
-            "familyVaultId": "wife_apple_health",
+            "familyVaultId": "member_b_apple_health",
         },
         {
             "id": "kid",
-            "name": "娃",
+            "name": "Child",
             "mode": "general",
             "role": "child",
         },
@@ -93,10 +93,10 @@ def _http_req(
         return int(exc.code), {k.lower(): v for k, v in exc.headers.items()}, parsed
 
 
-def _seed_wife_vault(data_dir: Path) -> None:
-    fam_dir = data_dir.parent / "family" / "wife_apple_health"
+def _seed_partner_vault(data_dir: Path) -> None:
+    fam_dir = data_dir.parent / "family" / "member_b_apple_health"
     fam_dir.mkdir(parents=True, exist_ok=True)
-    db = fam_dir / "wife_apple_health.db"
+    db = fam_dir / "member_b_apple_health.db"
     conn = sqlite3.connect(db)
     conn.executescript(
         """
@@ -111,7 +111,7 @@ def _seed_wife_vault(data_dir: Path) -> None:
         );
         """
     )
-    conn.execute("INSERT INTO profile_meta VALUES (?,?)", ("member_label", json.dumps("太太 (Apple Watch)")))
+    conn.execute("INSERT INTO profile_meta VALUES (?,?)", ("member_label", json.dumps("Member B (Apple Watch)")))
     conn.execute("INSERT INTO profile_meta VALUES (?,?)", ("export_date", json.dumps("2026-12-18")))
     conn.execute("INSERT INTO profile_meta VALUES (?,?)", ("total_xml_records", json.dumps(1793028)))
     conn.execute(
@@ -202,27 +202,27 @@ def test_health_auth_unit_sanitization_and_signature(tmp_path: Path) -> None:
     bad_cfg = {
         "primary": "owner",
         "members": [
-            {"id": "owner", "name": "成员A", "role": "guardian", "fnosUid": 1000, "managedMembers": ["gao", "kid"]},
-            {"id": "gao", "name": "成员B", "role": "guardian", "fnosUid": 1001, "managedMembers": ["kid"]},
-            {"id": "kid", "name": "娃", "role": "child"},
+            {"id": "owner", "name": "Member A", "role": "guardian", "fnosUid": 2001, "managedMembers": ["partner", "kid"]},
+            {"id": "partner", "name": "Member B", "role": "guardian", "fnosUid": 2002, "managedMembers": ["kid"]},
+            {"id": "kid", "name": "Child", "role": "child"},
         ],
     }
     cfg_path.write_text(json.dumps(bad_cfg), encoding="utf-8")
     reg = load_household_registry(cfg_path)
-    # Non-child "gao" stripped structurally from owner's managed_members!
+    # Non-child "partner" stripped structurally from owner's managed_members!
     assert reg.get("owner").managed_members == ("kid",)  # type: ignore[union-attr]
 
     now = 1_800_000_000
-    hdrs = sign_gateway_headers(SECRET, source="fnos", uid=1001, username="Frida", is_admin=False, now_sec=now)
-    # Frida matches gao via fnosUid
+    hdrs = sign_gateway_headers(SECRET, source="fnos", uid=2002, username="member_b", is_admin=False, now_sec=now)
+    # member_b matches partner via fnosUid
     actor, err = verify_gateway_headers(hdrs, secret=SECRET.encode("utf-8"), registry=reg, now_sec=now + 5)
     assert err is None and actor is not None
-    assert actor.member_id == "gao"
-    assert actor.allowed_members == ("gao", "kid")
+    assert actor.member_id == "partner"
+    assert actor.allowed_members == ("partner", "kid")
 
     # Tampering fails with 401
     bad = dict(hdrs)
-    bad["X-Health-Auth-Uid"] = "1000"
+    bad["X-Health-Auth-Uid"] = "2001"
     actor2, err2 = verify_gateway_headers(bad, secret=SECRET.encode("utf-8"), registry=reg, now_sec=now + 5)
     assert actor2 is None and err2 is not None and err2[0] == 401
 
@@ -236,7 +236,7 @@ def test_web_console_multiuser_rbac_physio_and_workout_track(tmp_path: Path) -> 
     data_dir.mkdir(parents=True)
     hh_path = tmp_path / "household.json"
     hh_path.write_text(json.dumps(HOUSEHOLD_JSON), encoding="utf-8")
-    _seed_wife_vault(data_dir)
+    _seed_partner_vault(data_dir)
 
     cfg = Config(
         data_dir=data_dir,
@@ -277,16 +277,16 @@ def test_web_console_multiuser_rbac_physio_and_workout_track(tmp_path: Path) -> 
     base = f"http://127.0.0.1:{port}"
 
     try:
-        owner_h = sign_gateway_headers(SECRET, source="fnos", uid=1000, username="Jason", is_admin=True)
-        gao_h = sign_gateway_headers(SECRET, source="fnos", uid=1001, username="Frida", is_admin=False)
-        guest_h = sign_gateway_headers(SECRET, source="fnos", uid=1002, username="1", is_admin=False)
+        owner_h = sign_gateway_headers(SECRET, source="fnos", uid=2001, username="member_a", is_admin=True)
+        partner_h = sign_gateway_headers(SECRET, source="fnos", uid=2002, username="member_b", is_admin=False)
+        guest_h = sign_gateway_headers(SECRET, source="fnos", uid=2003, username="guest", is_admin=False)
         svc_h = {"X-API-Token": SERVICE_TOKEN}
 
         # 1. Health check stays open
         st, _, body = _http_req(f"{base}/health")
         assert st == 200 and body["gatewayAuth"] is True
 
-        # 2. Unauthenticated blocked with 401; unmapped UID 1002 blocked with 403
+        # 2. Unauthenticated blocked with 401; unmapped UID 2003 blocked with 403
         assert _http_req(f"{base}/api/me")[0] == 401
         assert _http_req(f"{base}/api/me", headers=guest_h)[0] == 403
         assert _http_req(f"{base}/", headers=guest_h)[0] == 403
@@ -295,25 +295,25 @@ def test_web_console_multiuser_rbac_physio_and_workout_track(tmp_path: Path) -> 
         st_fam, fam_hdrs, _ = _http_req(f"{base}/family", headers=owner_h)
         assert st_fam == 302 and fam_hdrs.get("location") == "/"
 
-        # 4. Frida (gao) /api/me & capabilities & her own Apple Health archive
-        st, _, gao_me = _http_req(f"{base}/api/me", headers=gao_h)
+        # 4. Member B (partner) /api/me & capabilities & their own Apple Health archive
+        st, _, partner_me = _http_req(f"{base}/api/me", headers=partner_h)
         assert st == 200
-        assert gao_me["actor"]["memberId"] == "gao"
-        assert [v["memberId"] for v in gao_me["allowedViews"]] == ["gao", "kid"]
-        assert gao_me["capabilities"]["appleHealthArchive"] is True
-        assert gao_me["capabilities"]["physioLive"] is False
-        assert gao_me["capabilities"]["tracksVault"] is False
+        assert partner_me["actor"]["memberId"] == "partner"
+        assert [v["memberId"] for v in partner_me["allowedViews"]] == ["partner", "kid"]
+        assert partner_me["capabilities"]["appleHealthArchive"] is True
+        assert partner_me["capabilities"]["physioLive"] is False
+        assert partner_me["capabilities"]["tracksVault"] is False
 
-        st, _, gao_phys = _http_req(f"{base}/api/member/physio", headers=gao_h)
-        assert st == 200 and gao_phys["kind"] == "apple_health_archive"
-        assert "members" not in gao_phys["archive"]
-        assert "isolatedDir" not in gao_phys["archive"]
+        st, _, partner_phys = _http_req(f"{base}/api/member/physio", headers=partner_h)
+        assert st == 200 and partner_phys["kind"] == "apple_health_archive"
+        assert "members" not in partner_phys["archive"]
+        assert "isolatedDir" not in partner_phys["archive"]
 
-        # Frida can switch to kid (co-managed)
-        st, _, kid_phys = _http_req(f"{base}/api/member/physio?as=kid", headers=gao_h)
+        # Member B can switch to kid (co-managed)
+        st, _, kid_phys = _http_req(f"{base}/api/member/physio?as=kid", headers=partner_h)
         assert st == 200 and kid_phys["kind"] == "child_profile"
 
-        # 5. Strict adult isolation: Frida blocked from owner routes with 403
+        # 5. Strict adult isolation: Member B blocked from owner routes with 403
         for forbidden_url in (
             f"{base}/api/me?as=owner",
             f"{base}/api/member/physio?as=owner",
@@ -324,16 +324,16 @@ def test_web_console_multiuser_rbac_physio_and_workout_track(tmp_path: Path) -> 
             f"{base}/tracks",
             f"{base}/api/agent/family-anomalies",
         ):
-            assert _http_req(forbidden_url, headers=gao_h)[0] == 403, f"expected 403 on {forbidden_url}"
-        assert _http_req(f"{base}/api/quick-match", method="POST", headers=gao_h, body={"date": "2026-12-19"})[0] == 403
+            assert _http_req(forbidden_url, headers=partner_h)[0] == 403, f"expected 403 on {forbidden_url}"
+        assert _http_req(f"{base}/api/quick-match", method="POST", headers=partner_h, body={"date": "2026-12-19"})[0] == 403
 
-        # 6. Strict adult isolation: Jason (owner) ALSO blocked from gao's archive via browser!
-        assert _http_req(f"{base}/api/me?as=gao", headers=owner_h)[0] == 403
-        assert _http_req(f"{base}/api/member/physio?as=gao", headers=owner_h)[0] == 403
-        assert _http_req(f"{base}/api/family/overview?member=wife_apple_health", headers=owner_h)[0] == 403
+        # 6. Strict adult isolation: Member A (owner) ALSO blocked from partner's archive via browser!
+        assert _http_req(f"{base}/api/me?as=partner", headers=owner_h)[0] == 403
+        assert _http_req(f"{base}/api/member/physio?as=partner", headers=owner_h)[0] == 403
+        assert _http_req(f"{base}/api/family/overview?member=member_b_apple_health", headers=owner_h)[0] == 403
         assert _http_req(f"{base}/api/agent/family-anomalies", headers=owner_h)[0] == 403
 
-        # 7. Jason (owner) gets full live data + ewmaReadiness + 1Hz phased workout track
+        # 7. Member A (owner) gets full live data + ewmaReadiness + 1Hz phased workout track
         st, _, owner_me = _http_req(f"{base}/api/me", headers=owner_h)
         assert st == 200
         assert [v["memberId"] for v in owner_me["allowedViews"]] == ["owner", "kid"]
@@ -362,11 +362,11 @@ def test_web_console_multiuser_rbac_physio_and_workout_track(tmp_path: Path) -> 
         assert anom.get("interpretationGuideSkill") == "health-data-interpretation"
         assert anom.get("interpretationGuideUrl") == "/api/agent/interpretation-guide"
         by_id = {m["memberId"]: m for m in anom["members"]}
-        assert "owner" in by_id and "gao" in by_id
-        assert any("静息心率" in a for a in by_id["gao"]["anomalies"])
+        assert "owner" in by_id and "partner" in by_id
+        assert any("静息心率" in a for a in by_id["partner"]["anomalies"])
 
         assert _http_req(f"{base}/api/agent/interpretation-guide", headers=owner_h)[0] == 403
-        assert _http_req(f"{base}/api/agent/interpretation-guide", headers=gao_h)[0] == 403
+        assert _http_req(f"{base}/api/agent/interpretation-guide", headers=partner_h)[0] == 403
         st_g, _, guide = _http_req(f"{base}/api/agent/interpretation-guide", headers=svc_h)
         assert st_g == 200 and guide["ok"] is True and guide["guideResource"] == "health://guide/interpretation"
         assert len(guide["quickRules"]) >= 5 and "Brage" in guide["markdown"] and "Maintenance" in guide["markdown"]

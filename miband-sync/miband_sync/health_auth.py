@@ -114,7 +114,7 @@ def default_household_registry(primary_id: str = "owner") -> HouseholdRegistry:
     pid = primary_id if _MEMBER_ID_RE.match(primary_id or "") else "owner"
     return HouseholdRegistry(
         primary=pid,
-        assistant_name="溪月",
+        assistant_name="Assistant",
         members=(
             HealthMember(
                 member_id=pid,
@@ -212,7 +212,7 @@ def load_household_registry(
     primary = str(data.get("primary") or primary_fallback).strip()
     if primary not in by_id:
         primary = sanitized[0].member_id
-    assistant_name = str(data.get("assistantName") or "溪月").strip() or "溪月"
+    assistant_name = str(data.get("assistantName") or "Assistant").strip() or "Assistant"
     return HouseholdRegistry(
         primary=primary,
         assistant_name=assistant_name,
@@ -346,7 +346,7 @@ def verify_gateway_headers(
         member_hint=member_hint,
     )
     expected = hmac.new(secret, payload, hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(expected, sig):
+    if not hmac.compare_digest(expected.encode("utf-8"), sig.encode("utf-8")):
         return None, (401, "BAD_SIGNATURE", "网关身份签名校验失败")
 
     uid_num = int(uid_str) if uid_str else None

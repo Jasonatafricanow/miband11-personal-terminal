@@ -56,7 +56,7 @@ from .health_auth import (
     load_household_registry,
     verify_gateway_headers,
 )
-from .http_utils import JsonHttpHandlerMixin, serve_http_forever
+from .http_utils import JsonHttpHandlerMixin, is_loopback_host, serve_http_forever
 from .intervention_agent import (
     detect_physiological_anomalies,
     load_intervention_ledger,
@@ -107,6 +107,28 @@ _TRACKS_MAP_PATH = Path(__file__).with_name("web_assets") / "tracks_map.html"
 _FAMILY_DASHBOARD_PATH = Path(__file__).with_name("web_assets") / "family_dashboard.html"
 MAX_CONSOLE_POST_BYTES = 25 * 1024 * 1024
 MAX_TIMELINE_POST_BYTES = 80 * 1024 * 1024
+
+WEB_CONSOLE_CSP = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline' https://unpkg.com; "
+    "style-src 'self' 'unsafe-inline' https://unpkg.com; "
+    "img-src 'self' data: blob: https:; "
+    "connect-src 'self'; "
+    "font-src 'self' data:; "
+    "object-src 'none'; "
+    "base-uri 'self'; "
+    "frame-ancestors 'none'"
+)
+
+_BINARY_UPLOAD_PATHS = frozenset(
+    {
+        "/api/upload-gpx",
+        "/api/mobile/sports/upload-track",
+        "/api/mobile/football/upload-track",
+        "/api/tracks/mines/import",
+        "/api/tracks/import-google-timeline",
+    }
+)
 
 
 @lru_cache(maxsize=1)
@@ -165,12 +187,13 @@ def make_console_handler(config: Config, store: HealthRawStore):
 
     class Handler(JsonHttpHandlerMixin):
         server_version = "miband-web-console/2.2"
+        csp_policy = WEB_CONSOLE_CSP
 
         def log_message(self, fmt: str, *args: Any) -> None:
             logger.info("web-console %s " + fmt, self.address_string(), *args)
 
-        def _has_service_token(self) -> bool:
-            expected_candidates = [
+        def _configured_service_tokens(self) -> list[str]:
+            return [
                 tok.strip()
                 for tok in (
                     os.environ.get("MIBAND_MOBILE_TOKEN", ""),
@@ -180,6 +203,9 @@ def make_console_handler(config: Config, store: HealthRawStore):
                 )
                 if tok and tok.strip()
             ]
+
+        def _has_service_token(self) -> bool:
+            expected_candidates = self._configured_service_tokens()
             if not expected_candidates:
                 return False
             got = (
@@ -189,7 +215,8 @@ def make_console_handler(config: Config, store: HealthRawStore):
             ).strip()
             if not got:
                 return False
-            return any(hmac.compare_digest(got, exp) for exp in expected_candidates)
+            got_b = got.encode("utf-8")
+            return any(hmac.compare_digest(got_b, exp.encode("utf-8")) for exp in expected_candidates)
 
         def _resolve_actor(self, *, html_error: bool = False) -> tuple[HealthActor | None, HouseholdRegistry | None]:
             reg = _get_registry()
@@ -296,7 +323,7 @@ def make_console_handler(config: Config, store: HealthRawStore):
             expected = (config.mrmem_approver_token or os.environ.get("MIBAND_MEMORY_APPROVER_TOKEN") or "").strip()
             if expected:
                 got = (self.headers.get("X-Approver-Token") or self._bearer_token()).strip()
-                if not got or not hmac.compare_digest(got, expected):
+                if not got or not hmac.compare_digest(got.encode("utf-8"), expected.encode("utf-8")):
                     return False, "approver_token_required"
                 return True, "token_verified"
             if not self._is_loopback_client():
@@ -307,6 +334,7 @@ def make_console_handler(config: Config, store: HealthRawStore):
             self.send_response(status)
             self.send_header("Location", location)
             self.send_header("Content-Length", "0")
+            self._write_security_headers()
             self.end_headers()
 
         def _extract_ewma_readiness(self, det: dict[str, Any]) -> dict[str, Any]:
@@ -359,6 +387,8 @@ def make_console_handler(config: Config, store: HealthRawStore):
             }
 
         def do_GET(self) -> None:
+            if not self._check_host_header(listen_host=config.listen_host):
+                return
             parsed_url = urllib.parse.urlsplit(self.path)
             path = parsed_url.path
             qs = urllib.parse.parse_qs(parsed_url.query)
@@ -373,6 +403,10 @@ def make_console_handler(config: Config, store: HealthRawStore):
                     },
                 )
                 return
+
+            if path.startswith("/api/"):
+                if not self._check_api_origin(listen_host=config.listen_host):
+                    return
 
             if path in ("/", "/football", "/console", "/index.html"):
                 if gateway_secret is not None or has_gateway_auth_headers(self.headers):
@@ -889,13 +923,26 @@ def make_console_handler(config: Config, store: HealthRawStore):
             self._send_json(404, {"ok": False, "error": "not found"})
 
         def do_POST(self) -> None:
+            if not self._check_host_header(listen_host=config.listen_host):
+                return
+            if not self._check_api_origin(listen_host=config.listen_host):
+                return
             path = urllib.parse.urlsplit(self.path).path
+            if not self._check_mutation_content_type(allow_binary=(path in _BINARY_UPLOAD_PATHS)):
+                return
             if path != "/api/pc-presence":
                 if self._require_owner_actor() is None:
                     return
             elif has_gateway_auth_headers(self.headers):
                 if self._require_owner_actor() is None:
                     return
+            elif gateway_secret is not None or self._configured_service_tokens():
+                if not self._has_service_token():
+                    self._send_json(401, {"ok": False, "error": "unauthorized"})
+                    return
+            elif not self._is_loopback_client():
+                self._send_json(401, {"ok": False, "error": "unauthorized"})
+                return
             max_post = MAX_TIMELINE_POST_BYTES if path == "/api/tracks/import-google-timeline" else MAX_CONSOLE_POST_BYTES
             raw, body_err = self._read_raw_body(max_bytes=max_post)
             if body_err is not None:
@@ -1011,7 +1058,8 @@ def make_console_handler(config: Config, store: HealthRawStore):
                         self._send_json(401, {"ok": False, "error": "unauthorized"})
                         return
                     qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
-                    fname = (qs.get("filename") or ["sites.kml"])[0]
+                    hdr_fn = urllib.parse.unquote(self.headers.get("X-Filename") or "").strip()
+                    fname = (qs.get("filename") or [hdr_fn or "sites.kml"])[0]
                     st = (qs.get("status") or ["prospect"])[0].strip() or "prospect"
                     rad = float((qs.get("radiusM") or ["3500"])[0] or "3500")
                     res = import_mine_sites_bytes(
@@ -1029,7 +1077,8 @@ def make_console_handler(config: Config, store: HealthRawStore):
                         self._send_json(401, {"ok": False, "error": "unauthorized"})
                         return
                     qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
-                    fname = (qs.get("filename") or ["Timeline.json"])[0]
+                    hdr_fn = urllib.parse.unquote(self.headers.get("X-Filename") or "").strip()
+                    fname = (qs.get("filename") or [hdr_fn or "Timeline.json"])[0]
                     rad = float((qs.get("radiusM") or ["3500"])[0] or "3500")
                     res = import_google_timeline_bytes(
                         resolve_vault_dir(config.archive_dir),
@@ -1043,22 +1092,6 @@ def make_console_handler(config: Config, store: HealthRawStore):
                 body = json.loads(raw.decode("utf-8"))
 
                 if path == "/api/pc-presence":
-                    if not self._is_loopback_client():
-                        expected_tok = (
-                            os.environ.get("MIBAND_PRESENCE_TOKEN")
-                            or os.environ.get("MIBAND_MOBILE_TOKEN")
-                            or config.ingest_token
-                            or os.environ.get("MIBAND_INGEST_TOKEN")
-                            or ""
-                        ).strip()
-                        got_tok = (
-                            self.headers.get("X-Presence-Token")
-                            or self.headers.get("X-API-Token")
-                            or self._bearer_token()
-                        ).strip()
-                        if not expected_tok or not got_tok or not hmac.compare_digest(got_tok, expected_tok):
-                            self._send_json(401, {"ok": False, "error": "unauthorized"})
-                            return
                     saved_pc = save_pc_presence(config.data_dir, body)
                     self._send_json(200, {"ok": True, "pcPresence": saved_pc})
                     return
@@ -1432,10 +1465,45 @@ def make_console_handler(config: Config, store: HealthRawStore):
                 logger.warning("web-console POST %s failed: %s", path, exc)
                 self._send_json(400, {"ok": False, "error": str(exc)})
 
+        def do_PUT(self) -> None:
+            if not self._check_host_header(listen_host=config.listen_host):
+                return
+            if not self._check_api_origin(listen_host=config.listen_host):
+                return
+            if not self._check_mutation_content_type(allow_binary=False):
+                return
+            self._send_json(405, {"ok": False, "error": "method not allowed"})
+
+        def do_DELETE(self) -> None:
+            if not self._check_host_header(listen_host=config.listen_host):
+                return
+            if not self._check_api_origin(listen_host=config.listen_host):
+                return
+            if not self._check_mutation_content_type(allow_binary=False):
+                return
+            self._send_json(405, {"ok": False, "error": "method not allowed"})
+
     return Handler
 
 
-def run_web_console(config: Config, store: HealthRawStore, *, host: str = "0.0.0.0", port: int = 8788) -> None:
+def run_web_console(config: Config, store: HealthRawStore, *, host: str = "127.0.0.1", port: int = 8788) -> None:
+    gateway_secret = load_gateway_secret(
+        inline_secret=config.health_gateway_secret,
+        secret_file=config.health_gateway_secret_file,
+    )
+    has_auth = bool(
+        gateway_secret is not None
+        or config.ingest_token
+        or os.environ.get("MIBAND_MOBILE_TOKEN", "").strip()
+        or os.environ.get("MIBAND_PRESENCE_TOKEN", "").strip()
+        or os.environ.get("MIBAND_INGEST_TOKEN", "").strip()
+    )
+    allow_insecure = os.environ.get("MIBAND_ALLOW_INSECURE_BIND", "").strip().lower() in {"1", "true", "yes"}
+    if not is_loopback_host(host) and not has_auth and not allow_insecure:
+        raise RuntimeError(
+            "Refusing to bind web-console outside loopback without HEALTH_GATEWAY_SECRET or API token "
+            "(fail-closed; set MIBAND_ALLOW_INSECURE_BIND=1 to explicitly opt in)"
+        )
     (config.data_dir / "football_inbox").mkdir(parents=True, exist_ok=True)
     serve_http_forever(
         host,

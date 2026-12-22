@@ -365,7 +365,7 @@ class MiBandMcpServer:
             expected_tok = str(self.config.mrmem_approver_token or "").strip()
             if expected_tok:
                 got_tok = str(args.get("approver_token") or "").strip()
-                if not got_tok or not hmac.compare_digest(got_tok, expected_tok):
+                if not got_tok or not hmac.compare_digest(got_tok.encode("utf-8"), expected_tok.encode("utf-8")):
                     return {"ok": False, "error": "approver_token_required"}
             actor = str(args.get("actor") or "owner").strip() or "owner"
             if action == "edit":

@@ -544,9 +544,11 @@ function friendlyActor(raw) {
   const s = String(raw || "").trim();
   if (!s) return "";
   if (s.startsWith("migration")) return "初始导入";
-  if (s === "owner" || s === "页面") return "成员A";
-  if (s === "gao") return "成员B";
-  if (s === "kid") return "娃";
+  const viewHit = (STATE.me?.allowedViews || []).find((v) => v.memberId === s);
+  if (viewHit?.name) return viewHit.name;
+  if (s === "owner" || s === "页面") return STATE.me?.actor?.memberId === "owner" ? (STATE.me.actor.name || "Member A") : "Member A";
+  if (s === "partner" || s === "gao") return "Member B";
+  if (s === "kid") return "Child";
   return s;
 }
 
@@ -587,15 +589,21 @@ function renderHubBar(hubTitle, navLinks) {
   if (!nav) return;
   if (isEmbeddedApp()) { nav.hidden = true; return; }
   const links = (Array.isArray(navLinks) && navLinks.length) ? navLinks : [
-    { key: "chat", label: STATE.me?.assistantName || "溪月", href: "/app/piweb/chat" },
+    { key: "chat", label: STATE.me?.assistantName || "Assistant", href: "/app/piweb/chat" },
     { key: "workbench", label: "工作台", href: "/app/workbench/" },
     { key: "health", label: "健康检视台", href: "/app/health/", current: true },
     { key: "proxy", label: "旁路代理", href: "/app/proxypanel/" },
   ];
   const actor = STATE.me?.actor;
   const authTag = actor ? `${esc(actor.name)} · ${actor.source === "fnos" ? "fnOS 鉴权" : (actor.source === "homehub" ? "HomeHub 鉴权" : "本地会话")}` : "";
+  const isSafeHref = (h) => {
+    const s = String(h || "").trim();
+    if (!s) return false;
+    if (s.startsWith("/") && !s.startsWith("//") && !s.startsWith("/\\")) return true;
+    try { const u = new URL(s); return u.protocol === "http:" || u.protocol === "https:"; } catch { return false; }
+  };
   nav.innerHTML = `<b>${esc(hubTitle || "HomeHub")}</b>`
-    + links.map((it) => {
+    + links.filter((it) => isSafeHref(it.href)).map((it) => {
       const cur = it.current || String(it.href || "").includes("/app/health");
       return `<a href="${esc(it.href)}"${cur ? ' aria-current="page"' : ""}>${esc(it.label)}</a>`;
     }).join("")
@@ -947,14 +955,14 @@ function renderSpine() {
         <div class="va-row"><span>用药间隔</span><strong class="${waiting ? "warn" : "ok"}">${waiting ? `等 ${Math.floor((waiting.waitMinutes || 0) / 60)}h${(waiting.waitMinutes || 0) % 60}m` : "无受限"}</strong></div>
         <div class="va-row"><span>每日补剂</span><strong>${activeSupps.length ? `${doneSupps} / ${activeSupps.length}` : "未配置"}</strong></div>
       </div>`;
-    mobTitle = `${STATE.me.viewMember?.name || "娃"} · 家长共管`;
+    mobTitle = `${STATE.me.viewMember?.name || "Child"} · 家长共管`;
     mobMain = `<span style="font:500 24px/1 var(--font-num);color:var(--pb-${activeSym.length ? "mark" : "ok"})">${activeSym.length ? "需关注" : "平稳"}</span><span style="font-size:12.5px" class="muted">${activeSym.length ? esc(activeSym[0].symptom) : "无活跃症状"}</span>`;
     mobRight = `<div>餐食 <strong>${(nut?.meals || []).length}</strong> 项</div><div class="muted">补剂 ${doneSupps}/${activeSupps.length}</div>`;
   }
 
   const switchHtml = views.length > 1
     ? `<div class="view-switch" role="tablist" aria-label="成员视角切换">${views.map((v) =>
-        `<button type="button" class="vs-btn ${STATE.viewAs === v.memberId ? "active" : ""}" onclick="switchViewAs('${esc(v.memberId)}')">${esc(v.name)}<span class="sub-tag">·${v.relation === "self" ? "本人" : "共管"}</span></button>`
+        `<button type="button" class="vs-btn ${STATE.viewAs === v.memberId ? "active" : ""}" data-act="switch-view" data-member-id="${esc(v.memberId)}">${esc(v.name)}<span class="sub-tag">·${v.relation === "self" ? "本人" : "共管"}</span></button>`
       ).join("")}</div>`
     : "";
 
@@ -966,11 +974,11 @@ function renderSpine() {
     </div>
     <div class="vital-anchor">${anchorHtml}</div>
     <nav class="spine-nav" aria-label="主视图切换">
-      ${tabs.map((t) => `<button type="button" class="nav-btn ${STATE.tab === t.id ? "active" : ""}" onclick="switchTab('${t.id}')"><span>${t.label}</span><span class="cnt ${t.shared ? "shared" : ""}">${esc(t.cnt)}</span></button>`).join("")}
+      ${tabs.map((t) => `<button type="button" class="nav-btn ${STATE.tab === t.id ? "active" : ""}" data-act="switch-tab" data-tab="${esc(t.id)}"><span>${esc(t.label)}</span><span class="cnt ${t.shared ? "shared" : ""}">${esc(t.cnt)}</span></button>`).join("")}
     </nav>
     <div class="spine-actions">
-      <button type="button" class="btn sm primary" onclick="switchTab('nutrition')">+ 记一餐</button>
-      <button type="button" class="btn sm" onclick="refreshAll()">刷新实录</button>
+      <button type="button" class="btn sm primary" data-act="switch-tab" data-tab="nutrition">+ 记一餐</button>
+      <button type="button" class="btn sm" data-act="refresh-all">刷新实录</button>
     </div>
     <div class="ep-legend">
       <span>可信度：</span>
@@ -982,14 +990,14 @@ function renderSpine() {
   $("mobileTop").innerHTML = `
     <div class="mob-head-row">
       ${switchHtml ? `<div style="flex:1">${switchHtml}</div>` : `<strong style="font-size:15px">${esc(STATE.me.viewMember?.name || "健康检视台")}</strong>`}
-      <button type="button" class="btn sm" onclick="refreshAll()" style="min-height:38px">刷新</button>
+      <button type="button" class="btn sm" data-act="refresh-all" style="min-height:38px">刷新</button>
     </div>
     <div class="mob-vitals">
       <div><div style="font-size:11.5px" class="muted">${esc(mobTitle)}</div><div style="display:flex;align-items:baseline;gap:8px;margin-top:2px">${mobMain}</div></div>
       <div style="text-align:right;font-size:12px" class="mono">${mobRight}</div>
     </div>
     <div class="mob-tabs">
-      ${tabs.map((t) => `<button type="button" class="mob-tab ${STATE.tab === t.id ? "active" : ""}" onclick="switchTab('${t.id}')">${t.label}</button>`).join("")}
+      ${tabs.map((t) => `<button type="button" class="mob-tab ${STATE.tab === t.id ? "active" : ""}" data-act="switch-tab" data-tab="${esc(t.id)}">${esc(t.label)}</button>`).join("")}
     </div>`;
 }
 
@@ -1232,7 +1240,7 @@ function renderNutritionMiniCard() {
       <div style="display:flex;justify-content:space-between;font-size:12.5px;margin-bottom:4px"><span class="muted">今日个人补剂</span><span class="mono muted">${activeSupps.length ? `${doneSupps} / ${activeSupps.length}` : "未配置"}</span></div>
       ${(s.supplements || []).length ? (s.supplements || []).map((x) => {
         if (x.muted) return `<div class="supp-row" style="opacity:0.5"><span>${esc(x.name)} · 休息日暂停</span></div>`;
-        return `<div class="supp-row" style="padding:5px 0"><button type="button" class="supp-btn ${x.taken ? "supp-done" : ""}" onclick="toggleSupp('${esc(x.id)}', ${!x.taken})"><span class="chk-box ${x.taken ? "on" : ""}">${x.taken ? "✓" : ""}</span><span><b>${esc(x.name)}</b> <span class="muted" style="font-size:12px">${esc(x.dose || "")} · ${esc(x.timing || "")}</span></span></button>${x.medicationId ? '<span class="ep ep-shared">联动药箱</span>' : ""}</div>`;
+        return `<div class="supp-row" style="padding:5px 0"><button type="button" class="supp-btn ${x.taken ? "supp-done" : ""}" data-act="toggle-supp" data-id="${esc(x.id)}" data-taken="${!x.taken}"><span class="chk-box ${x.taken ? "on" : ""}">${x.taken ? "✓" : ""}</span><span><b>${esc(x.name)}</b> <span class="muted" style="font-size:12px">${esc(x.dose || "")} · ${esc(x.timing || "")}</span></span></button>${x.medicationId ? '<span class="ep ep-shared">联动药箱</span>' : ""}</div>`;
       }).join("") : `<div class="muted" style="font-size:12.5px">前往「饮食与代谢」添加补剂或从药箱一键导入。</div>`}
     </div>
   </div>`;
@@ -1443,7 +1451,7 @@ function renderGaoToday() {
   return `
     <div class="mast">
       <div>
-        <h1>${esc(STATE.me.viewMember?.name || "成员B")}的个人健康检视台</h1>
+        <h1>${esc(STATE.me.viewMember?.name || "Member B")}的个人健康检视台</h1>
         <p class="mast-sub">物理隔离只读 Apple Watch 档案（${fmtNum(arc.member?.totalXmlRecords)} 条记录 · 截至 ${esc(String(arc.member?.exportDate || "").slice(0, 10))}）叠加个人日常饮食与补剂记录。</p>
       </div>
       <div class="mast-actions">
@@ -1458,12 +1466,12 @@ function renderGaoToday() {
     <div class="sec">
       <div class="sec-head"><h2>生命阶段基线切换与核心体征 <span class="ep ep-direct">直测</span></h2><span class="sec-note">${esc(selObj.title)}</span></div>
       <div class="phase-grid">
-        ${phases.map((p) => `<button type="button" class="phase-card ${STATE.gaoPhaseId === p.id ? "active" : ""}" onclick="STATE.gaoPhaseId='${esc(p.id)}';renderMain()">
+        ${phases.map((p) => `<button type="button" class="phase-card ${STATE.gaoPhaseId === p.id ? "active" : ""}" data-act="gao-phase" data-phase-id="${esc(p.id)}">
           <div class="phase-range">${esc(p.range)}${p.isCanonical ? " · 常态" : ""}</div>
           <div class="phase-title">${esc(String(p.label || "").split("（")[0])}</div>
           <div class="phase-sig">RHR ${p.vitals?.avgRhr ?? "—"} · HRV ${p.vitals?.avgHrv ?? "—"}</div>
         </button>`).join("")}
-        <button type="button" class="phase-card ${STATE.gaoPhaseId === "__recent30d__" ? "active" : ""}" onclick="STATE.gaoPhaseId='__recent30d__';renderMain()">
+        <button type="button" class="phase-card ${STATE.gaoPhaseId === "__recent30d__" ? "active" : ""}" data-act="gao-phase" data-phase-id="__recent30d__">
           <div class="phase-range">近 30 天 · 最新状态</div>
           <div class="phase-title">截至 ${esc(r30.asOfDate || "—")}</div>
           <div class="phase-sig">RHR ${r30.avgRhr ?? "—"} · HRV ${r30.avgHrv ?? "—"} · 步数 ${fmtNum(r30.avgSteps)}</div>
@@ -1486,7 +1494,7 @@ function renderGaoToday() {
           <thead><tr><th>睡眠日</th><th>质检</th><th>入睡→醒来</th><th class="r">纯睡</th><th>结构</th><th class="r">效率</th></tr></thead>
           <tbody>${(arc.recentSleep || []).slice(0, 20).map((r) => {
             const [fl, fc] = flagTxt(r.flag);
-            return `<tr class="${r.flag === "truncated_watch_off" ? "row-warn" : ""}"><td class="mono">${esc(md(r.date))}</td><td><span class="ep ${fc}">${fl}</span></td><td class="mono">${esc(r.onset || "—")}→${esc(r.wakeup || "—")}</td><td class="r mono"><b>${r.asleepH ?? "—"}h</b></td><td>${renderSleepCompBar(r)}</td><td class="r mono">${r.effPct ?? "—"}%</td></tr>`;
+            return `<tr class="${r.flag === "truncated_watch_off" ? "row-warn" : ""}"><td class="mono">${esc(md(r.date))}</td><td><span class="ep ${fc}">${esc(fl)}</span></td><td class="mono">${esc(r.onset || "—")}→${esc(r.wakeup || "—")}</td><td class="r mono"><b>${r.asleepH ?? "—"}h</b></td><td>${renderSleepCompBar(r)}</td><td class="r mono">${r.effPct ?? "—"}%</td></tr>`;
           }).join("")}</tbody>
         </table></div>
       </div>
@@ -1506,15 +1514,15 @@ function renderKidToday() {
   const activeSupps = (s?.supplements || []).filter((x) => !x.muted);
   return `
     <div class="co-banner">
-      <span><b>当前处于家长共管视角：${esc(STATE.me.viewMember?.name || "娃")}</b> · 两位监护人均可记录与校准，操作自动留痕</span>
-      <button type="button" class="btn sm" onclick="switchViewAs('${esc(STATE.me.actor?.memberId)}')">返回「${esc(STATE.me.actor?.name)}」本人</button>
+      <span><b>当前处于家长共管视角：${esc(STATE.me.viewMember?.name || "Child")}</b> · 两位监护人均可记录与校准，操作自动留痕</span>
+      <button type="button" class="btn sm" data-act="switch-view" data-member-id="${esc(STATE.me.actor?.memberId)}">返回「${esc(STATE.me.actor?.name)}」本人</button>
     </div>
     <div class="mast">
       <div>
-        <h1>${esc(STATE.me.viewMember?.name || "娃")} · 日常餐食与健康共管记录</h1>
+        <h1>${esc(STATE.me.viewMember?.name || "Child")} · 日常餐食与健康共管记录</h1>
         <p class="mast-sub">专为儿童日常观察设计：聚焦餐食份量校准、每日补剂打卡与症状/用药安全间隔，隐藏成人热量赤字与竞技运动指标。</p>
       </div>
-      <div class="mast-actions"><button type="button" class="btn primary sm" onclick="switchTab('nutrition')">+ 记录一餐</button></div>
+      <div class="mast-actions"><button type="button" class="btn primary sm" data-act="switch-tab" data-tab="nutrition">+ 记录一餐</button></div>
     </div>
 
     <div class="grid-7-5">
@@ -1522,7 +1530,7 @@ function renderKidToday() {
         <div class="sec-head" style="margin-bottom:8px"><h2>今日餐食记录</h2><span class="sec-note">点击「校准」修改份量并保留历史</span></div>
         ${(s?.meals || []).length ? `<div class="tbl-wrap"><table>
           <thead><tr><th>餐次</th><th>食物</th><th class="r">份量</th><th class="r">操作</th></tr></thead>
-          <tbody>${(s.meals || []).map((m) => `<tr><td class="muted">${esc(m.slot)}</td><td>${esc(m.name)}</td><td class="r mono"><b>${m.weight_g} g</b></td><td class="r"><button type="button" class="linkbtn" onclick="editMeal('${esc(m.id)}',${m.revision ?? 0},${m.weight_g})">校准</button> <button type="button" class="linkbtn bad" onclick="delMeal('${esc(m.id)}')">删</button></td></tr>`).join("")}</tbody>
+          <tbody>${(s.meals || []).map((m) => `<tr><td class="muted">${esc(m.slot)}</td><td>${esc(m.name)}</td><td class="r mono"><b>${m.weight_g} g</b></td><td class="r"><button type="button" class="linkbtn" data-act="edit-meal" data-id="${esc(m.id)}" data-rev="${esc(m.revision ?? 0)}" data-weight="${esc(m.weight_g)}">校准</button> <button type="button" class="linkbtn bad" data-act="del-meal" data-id="${esc(m.id)}">删</button></td></tr>`).join("")}</tbody>
         </table></div>` : `<p class="muted" style="margin:8px 0">今日暂未记录餐食，点右上角「+ 记录一餐」或在饮食页快速录入。</p>`}
       </div>
 
@@ -1531,13 +1539,13 @@ function renderKidToday() {
         ${tlEvents.length ? tlEvents.map((e) => {
           if (e.type === "symptom") {
             const [stTxt, stCls] = ST[e.status] || [e.status, "ep-shared"];
-            return `<div class="supp-row"><div><b>${esc(e.symptom)}</b> <span class="ep ${stCls}">${stTxt}</span></div><span class="mono muted" style="font-size:12px">${clockCN(e.at)}${e.symptomEventId ? ` <button type="button" class="linkbtn" onclick="symptomFix('${esc(e.symptomEventId)}','${esc(e.symptom)}','${esc(e.status)}')">改</button> <button type="button" class="linkbtn bad" onclick="symptomRemove('${esc(e.symptomEventId)}','${esc(e.symptom)}','${stTxt}')">删</button>` : ""}</span></div>`;
+            return `<div class="supp-row"><div><b>${esc(e.symptom)}</b> <span class="ep ${stCls}">${esc(stTxt)}</span></div><span class="mono muted" style="font-size:12px">${clockCN(e.at)}${e.symptomEventId ? ` <button type="button" class="linkbtn" data-act="symptom-fix" data-id="${esc(e.symptomEventId)}" data-symptom="${esc(e.symptom)}" data-status="${esc(e.status)}">改</button> <button type="button" class="linkbtn bad" data-act="symptom-remove" data-id="${esc(e.symptomEventId)}" data-symptom="${esc(e.symptom)}" data-label="${esc(stTxt)}">删</button>` : ""}</span></div>`;
           }
-          return `<div class="supp-row"><div>服用 <b>${esc(e.medication)}</b> <span class="muted" style="font-size:12px">${esc(e.amount || "")}</span></div><span class="mono muted" style="font-size:12px">${clockCN(e.at)} <button type="button" class="linkbtn" onclick="doseFix('${esc(e.doseId)}','${esc(e.medication)}','${esc(e.amount || "")}')">改</button> <button type="button" class="linkbtn bad" onclick="doseRemove('${esc(e.doseId)}','${esc(e.medication)}')">删</button></span></div>`;
+          return `<div class="supp-row"><div>服用 <b>${esc(e.medication)}</b> <span class="muted" style="font-size:12px">${esc(e.amount || "")}</span></div><span class="mono muted" style="font-size:12px">${clockCN(e.at)} <button type="button" class="linkbtn" data-act="dose-fix" data-id="${esc(e.doseId)}" data-name="${esc(e.medication)}" data-amount="${esc(e.amount || "")}">改</button> <button type="button" class="linkbtn bad" data-act="dose-remove" data-id="${esc(e.doseId)}" data-name="${esc(e.medication)}">删</button></span></div>`;
         }).join("") : `<p class="muted" style="margin:6px 0">近 7 天暂无不适症状或用药记录。</p>`}
         <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--pb-line)">
           <div style="display:flex;justify-content:space-between;font-size:13px;font-weight:600;margin-bottom:6px"><span>每日补剂打卡</span><span class="mono muted">${activeSupps.filter((x) => x.taken).length} / ${activeSupps.length}</span></div>
-          ${activeSupps.length ? activeSupps.map((x) => `<div class="supp-row" style="padding:5px 0"><button type="button" class="supp-btn ${x.taken ? "supp-done" : ""}" onclick="toggleSupp('${esc(x.id)}',${!x.taken})"><span class="chk-box ${x.taken ? "on" : ""}">${x.taken ? "✓" : ""}</span><span><b>${esc(x.name)}</b> <span class="muted" style="font-size:12px">${esc(x.dose || "")} · ${esc(x.timing || "")}</span></span></button></div>`).join("") : `<span class="muted" style="font-size:12.5px">暂无补剂项</span>`}
+          ${activeSupps.length ? activeSupps.map((x) => `<div class="supp-row" style="padding:5px 0"><button type="button" class="supp-btn ${x.taken ? "supp-done" : ""}" data-act="toggle-supp" data-id="${esc(x.id)}" data-taken="${!x.taken}"><span class="chk-box ${x.taken ? "on" : ""}">${x.taken ? "✓" : ""}</span><span><b>${esc(x.name)}</b> <span class="muted" style="font-size:12px">${esc(x.dose || "")} · ${esc(x.timing || "")}</span></span></button></div>`).join("") : `<span class="muted" style="font-size:12.5px">暂无补剂项</span>`}
         </div>
       </div>
     </div>`;
@@ -1548,7 +1556,7 @@ function renderNutritionTab() {
   const s = STATE.nutSnap;
   const isChild = STATE.me?.viewMember?.role === "child";
   const isPerf = !!STATE.me?.capabilities?.nutritionPerformance;
-  const coBanner = isChild ? `<div class="co-banner"><span><b>当前正在为「${esc(STATE.me.viewMember?.name)}」记录饮食与补剂</b></span><button type="button" class="btn sm" onclick="switchViewAs('${esc(STATE.me.actor?.memberId)}')">返回本人</button></div>` : "";
+  const coBanner = isChild ? `<div class="co-banner"><span><b>当前正在为「${esc(STATE.me.viewMember?.name)}」记录饮食与补剂</b></span><button type="button" class="btn sm" data-act="switch-view" data-member-id="${esc(STATE.me.actor?.memberId)}">返回本人</button></div>` : "";
   if (!STATE.nutAvailable || !s) {
     return `${coBanner}<div class="sheet"><h2>饮食与代谢服务暂未连接</h2><p class="muted">请通过 HomeHub（<code>/app/health/</code>）或 fnOS「健康检视台」访问，系统将自动聚合 <code>/nutrition/api/*</code>。</p></div>`;
   }
@@ -1580,7 +1588,7 @@ function renderNutritionTab() {
         <span><b>今日碳水档位</b>（仅调整今日目标配额）</span>
         <div class="seg-group">
           ${[["high", "高碳日"], ["medium", "中碳日"], ["low", "低碳日"]].map(([lv, lb]) =>
-            `<button type="button" class="seg-btn ${t.carb_level === lv ? "active" : ""}" onclick="nutDispatch('set_day_context',{carbLevel:'${lv}'})">${lb}</button>`
+            `<button type="button" class="seg-btn ${t.carb_level === lv ? "active" : ""}" data-act="set-carb-level" data-level="${esc(lv)}">${lb}</button>`
           ).join("")}
         </div>
       </div>` : ""}
@@ -1601,7 +1609,7 @@ function renderNutritionTab() {
             <td><div>${esc(m.name)}${m.source_kind?.includes("estimate") ? ' <span class="muted" style="font-size:11.5px">· 估</span>' : ""}</div>${isChild ? "" : `<div class="mob-macro-sub mono">P${m.p} · C${m.c} · F${m.f}</div>`}</td>
             <td class="r mono nw">${m.weight_g}g</td>
             ${isChild ? "" : `<td class="r mono nw col-desk-only">${m.p}</td><td class="r mono nw col-desk-only">${m.c}</td><td class="r mono nw col-desk-only">${m.f}</td><td class="r mono nw"><b>${kcalOf(m)}</b></td>`}
-            <td class="r nw"><button type="button" class="linkbtn" onclick="editMeal('${esc(m.id)}',${m.revision ?? 0},${m.weight_g})">校准</button> <button type="button" class="linkbtn bad" onclick="delMeal('${esc(m.id)}')">删</button></td>
+            <td class="r nw"><button type="button" class="linkbtn" data-act="edit-meal" data-id="${esc(m.id)}" data-rev="${esc(m.revision ?? 0)}" data-weight="${esc(m.weight_g)}">校准</button> <button type="button" class="linkbtn bad" data-act="del-meal" data-id="${esc(m.id)}">删</button></td>
           </tr>`).join("") : `<tr><td colspan="${isChild ? 4 : 8}" class="muted" style="padding:18px 0">今天还没有餐食记录。选择食材填克重即可记录。</td></tr>`}</tbody>
         </table></div>
         <details class="fold">
@@ -1621,10 +1629,10 @@ function renderNutritionTab() {
         ${curSupps.length ? curSupps.map((x) => {
           const rowMain = x.muted
             ? `<div style="opacity:0.5;flex:1"><b>${esc(x.name)}</b> <span class="muted" style="font-size:12px">休息日暂停</span></div>`
-            : `<button type="button" class="supp-btn ${x.taken ? "supp-done" : ""}" onclick="toggleSupp('${esc(x.id)}',${!x.taken})"><span class="chk-box ${x.taken ? "on" : ""}">${x.taken ? "✓" : ""}</span><span><b>${esc(x.name)}</b> <span class="muted" style="font-size:12px">${esc(x.dose || "")}</span>${x.medicationId ? ' <span class="ep ep-shared">联动药箱</span>' : ""}<div class="muted" style="font-size:11.5px">${esc(x.timing || "")}</div></span></button>`;
-          return `<div class="supp-row">${rowMain}<span style="white-space:nowrap"><button type="button" class="linkbtn" onclick="editSupp('${esc(x.id)}')">改</button><button type="button" class="linkbtn bad" onclick="removeSupp('${esc(x.id)}')">删</button></span></div>`;
+            : `<button type="button" class="supp-btn ${x.taken ? "supp-done" : ""}" data-act="toggle-supp" data-id="${esc(x.id)}" data-taken="${!x.taken}"><span class="chk-box ${x.taken ? "on" : ""}">${x.taken ? "✓" : ""}</span><span><b>${esc(x.name)}</b> <span class="muted" style="font-size:12px">${esc(x.dose || "")}</span>${x.medicationId ? ' <span class="ep ep-shared">联动药箱</span>' : ""}<div class="muted" style="font-size:11.5px">${esc(x.timing || "")}</div></span></button>`;
+          return `<div class="supp-row">${rowMain}<span style="white-space:nowrap"><button type="button" class="linkbtn" data-act="edit-supp" data-id="${esc(x.id)}">改</button><button type="button" class="linkbtn bad" data-act="remove-supp" data-id="${esc(x.id)}">删</button></span></div>`;
         }).join("") : `<p class="muted" style="margin:6px 0">暂无个人补给项。</p>`}
-        ${importableMeds.length ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:10px;align-items:center"><span class="muted" style="font-size:12px">从药箱导入：</span>${importableMeds.map((m) => `<button type="button" class="btn sm" onclick="importMedAsSupp('${esc(m.id)}')">+ ${esc(m.name)}</button>`).join("")}</div>` : ""}
+        ${importableMeds.length ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:10px;align-items:center"><span class="muted" style="font-size:12px">从药箱导入：</span>${importableMeds.map((m) => `<button type="button" class="btn sm" data-act="import-med-supp" data-id="${esc(m.id)}">+ ${esc(m.name)}</button>`).join("")}</div>` : ""}
         <details class="fold">
           <summary>添加补给项</summary>
           <form class="form-grid-4" style="margin-top:8px" onsubmit="submitNewSupp(event)">
@@ -1650,7 +1658,7 @@ function renderNutritionTab() {
               const pl = isToday ? t.carb_level : d.plan;
               const fc = (s.forecast || []).find((x) => x.dayIndex === d.day_index);
               const nx = LV_NEXT[d.plan] || "medium";
-              return `<button type="button" class="week-day ${isToday ? "is-today" : ""}" onclick="nutDispatch('update_weekly_schedule',{dayIndex:${d.day_index},plan:'${nx}'})"><div class="d">${esc(d.day)}${isToday ? "·今" : ""}</div><div class="lv">${LV_SHORT[pl] || "均"}</div><div class="mono muted" style="font-size:11px">${fc ? `${fc.cG}g` : "—"}</div></button>`;
+              return `<button type="button" class="week-day ${isToday ? "is-today" : ""}" data-act="cycle-week-day" data-day-index="${esc(d.day_index)}" data-plan="${esc(nx)}"><div class="d">${esc(d.day)}${isToday ? "·今" : ""}</div><div class="lv">${LV_SHORT[pl] || "均"}</div><div class="mono muted" style="font-size:11px">${fc ? `${fc.cG}g` : "—"}</div></button>`;
             }).join("")}</div>
             ${renderForecastSvg(s.forecast, p.body_weight_kg)}
           ` : `
@@ -1777,13 +1785,13 @@ function renderSportsTab() {
           <div class="map-toolbar">
             <div class="seg-group">
               ${[["phase", "步态分段"], ["hr", "心率区间"], ["speed", "速度梯度"]].map(([m, lb]) =>
-                `<button type="button" class="seg-btn ${STATE.workoutColorMode === m ? "active" : ""}" onclick="STATE.workoutColorMode='${m}';mountWorkoutMap()">${lb}</button>`
+                `<button type="button" class="seg-btn ${STATE.workoutColorMode === m ? "active" : ""}" data-act="workout-color" data-mode="${esc(m)}">${lb}</button>`
               ).join("")}
             </div>
             <div class="seg-group">
               ${[["gaode", "高德 GCJ-02"], ["esri", "Esri WGS-84"], ["topo", "地形图"]].map(([l, lb]) => {
                 const eff = STATE.workoutLayerMode === "auto" ? (wt.needsGcj02 ? "gaode" : "esri") : STATE.workoutLayerMode;
-                return `<button type="button" class="seg-btn ${eff === l ? "active" : ""}" onclick="STATE.workoutLayerMode='${l}';mountWorkoutMap()">${lb}</button>`;
+                return `<button type="button" class="seg-btn ${eff === l ? "active" : ""}" data-act="workout-layer" data-mode="${esc(l)}">${lb}</button>`;
               }).join("")}
             </div>
           </div>
@@ -1804,7 +1812,7 @@ function renderSportsTab() {
           <div class="phase-ribbon">${phases.map((ph) => `<div style="width:${((ph.durationSec / totDur) * 100).toFixed(1)}%;background:${(PHASE_META[ph.label] || PHASE_META.STOP).color}" title="${(PHASE_META[ph.label] || PHASE_META.STOP).name} ${ph.durationSec}s"></div>`).join("")}</div>
           <div class="tbl-wrap" style="max-height:240px;overflow-y:auto"><table>
             <thead><tr><th>步态段</th><th class="r">时长</th><th class="r">距离</th><th class="r">均速</th><th class="r">均心率</th></tr></thead>
-            <tbody>${phases.map((ph, idx) => `<tr class="clickable ${STATE.selectedPhaseIdx === idx ? "selected" : ""}" onclick="focusWorkoutPhase(${idx})"><td><i class="swatch" style="background:${(PHASE_META[ph.label] || PHASE_META.STOP).color}"></i>${(PHASE_META[ph.label] || PHASE_META.STOP).name}</td><td class="r mono">${ph.durationSec}s</td><td class="r mono">${ph.distanceM}m</td><td class="r mono">${ph.avgSpeedKmh}</td><td class="r mono">${ph.avgHr ? Math.round(ph.avgHr) : "—"}</td></tr>`).join("")}</tbody>
+            <tbody>${phases.map((ph, idx) => `<tr class="clickable ${STATE.selectedPhaseIdx === idx ? "selected" : ""}" data-act="focus-phase" data-idx="${idx}"><td><i class="swatch" style="background:${(PHASE_META[ph.label] || PHASE_META.STOP).color}"></i>${(PHASE_META[ph.label] || PHASE_META.STOP).name}</td><td class="r mono">${ph.durationSec}s</td><td class="r mono">${ph.distanceM}m</td><td class="r mono">${ph.avgSpeedKmh}</td><td class="r mono">${ph.avgHr ? Math.round(ph.avgHr) : "—"}</td></tr>`).join("")}</tbody>
           </table></div>
         </div>
       </div>
@@ -1878,7 +1886,7 @@ function renderFootballSub(d, subBar) {
             <select class="ctrl-in" style="width:auto;min-height:32px;padding:4px 8px;font-size:12.5px" onchange="STATE.selectedMatchIdx=Number(this.value);renderMain()">
               ${matches.map((x, i) => `<option value="${i}" ${i === STATE.selectedMatchIdx ? "selected" : ""}>${esc(x.date)} · ${esc(x.title)}</option>`).join("")}
             </select>
-            <button type="button" class="btn danger sm" onclick="deleteSelectedMatch(${m.id},'${esc(m.title)}')">删除</button>
+            <button type="button" class="btn danger sm" data-act="delete-match" data-id="${esc(m.id)}" data-title="${esc(m.title)}">删除</button>
           </div>
         </div>
         <p style="margin:0 0 10px;font-size:13.5px">${esc(m.summary || "")}</p>
@@ -1937,7 +1945,7 @@ function renderFootballSub(d, subBar) {
                   <button type="button" class="btn sm" onclick="pitchRotate(2)">+2°</button>
                   <button type="button" class="btn sm" onclick="pitchRotate(15)">+15°</button>
                 </div>
-                <button type="button" class="btn primary sm" style="width:100%" onclick="savePitchCalibration(${m.id})">保存矫正并重算指标</button>
+                <button type="button" class="btn primary sm" style="width:100%" data-act="save-pitch-cal" data-id="${esc(m.id)}">保存矫正并重算指标</button>
               </div>
             </div>
           </div>` : ""}
@@ -1961,7 +1969,7 @@ function renderFootballSub(d, subBar) {
       <div class="sheet">
         <div class="sec-head" style="margin-bottom:8px"><h2>手环 15m 50Hz IMU 启动测试</h2><span class="sec-note">${esc(pre.progress || "满 5 次解锁基线")}</span></div>
         <svg id="wave-svg" viewBox="0 0 460 130" style="width:100%;background:var(--pb-soft);border:1px solid var(--pb-line);border-radius:4px;margin-bottom:8px"></svg>
-        ${tests.length ? `<div class="tbl-wrap"><table><thead><tr><th>时间</th><th>1轮</th><th>2轮</th><th>保持</th><th></th></tr></thead><tbody>${tests.slice(0, 6).map((t) => `<tr><td class="mono">${esc(t.date)}</td><td class="mono">${t.r1Dur}s</td><td class="mono">${t.r2Dur}s</td><td class="mono">${t.retentionPct}%</td><td><button type="button" class="linkbtn bad" onclick="deleteImuTest(${t.id})">删</button></td></tr>`).join("")}</tbody></table></div>` : `<div class="muted" style="font-size:12.5px">在手环点开「足球状态 → 15m 测试」跑完后自动回传波形。</div>`}
+        ${tests.length ? `<div class="tbl-wrap"><table><thead><tr><th>时间</th><th>1轮</th><th>2轮</th><th>保持</th><th></th></tr></thead><tbody>${tests.slice(0, 6).map((t) => `<tr><td class="mono">${esc(t.date)}</td><td class="mono">${t.r1Dur}s</td><td class="mono">${t.r2Dur}s</td><td class="mono">${t.retentionPct}%</td><td><button type="button" class="linkbtn bad" data-act="delete-imu-test" data-id="${esc(t.id)}">删</button></td></tr>`).join("")}</tbody></table></div>` : `<div class="muted" style="font-size:12.5px">在手环点开「足球状态 → 15m 测试」跑完后自动回传波形。</div>`}
       </div>
       <div class="sheet">
         <div class="sec-head" style="margin-bottom:8px"><h2>暖纸浅色微信分享卡 (1080×1440)</h2><span class="sec-note">自动屏蔽冷启动 ACWR</span></div>
@@ -2020,11 +2028,11 @@ function renderTracksSub(subBar) {
           <button type="button" class="subtab ${STATE.trackTab === "clusters" ? "active" : ""}" style="flex:1;padding:5px" onclick="STATE.trackTab='clusters';renderMain()">驻点 (${clusters.length})</button>
           <button type="button" class="subtab ${STATE.trackTab === "mines" ? "active" : ""}" style="flex:1;padding:5px" onclick="STATE.trackTab='mines';renderMain()">矿点 (${mines.length})</button>
         </div>
-        ${STATE.trackTab === "mines" ? `<div style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:8px">${[["all", "全部"], ["hit", "已命中"], ["custom", "自定义"], ["public_ref", "公开参考"]].map(([k, l]) => `<button type="button" class="btn sm ${STATE.mineFilter === k ? "primary" : ""}" onclick="STATE.mineFilter='${k}';renderMain()">${l}</button>`).join("")}</div>` : ""}
+        ${STATE.trackTab === "mines" ? `<div style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:8px">${[["all", "全部"], ["hit", "已命中"], ["custom", "自定义"], ["public_ref", "公开参考"]].map(([k, l]) => `<button type="button" class="btn sm ${STATE.mineFilter === k ? "primary" : ""}" data-act="mine-filter" data-filter="${esc(k)}">${l}</button>`).join("")}</div>` : ""}
         <div class="t-list">
-          ${STATE.trackTab === "tracks" ? tracks.slice(0, 80).map((t) => `<div class="t-item ${STATE.activeTrackId === t.trackId ? "active" : ""}" onclick="selectVaultTrack('${esc(t.trackId)}')"><div class="t-item-top"><span>${esc(String(t.startUtc || "").slice(0, 10))} · ${esc(t.sport)}</span><span class="mono">${t.distanceKm} km</span></div><div class="t-item-sub"><span>${t.durationMin ?? "—"}m</span><span>HR ${t.avgHr || "—"}/${t.maxHr || "—"}</span><span>${esc(t.source || t.region)}</span>${t.osrmStats ? `<span class="ep ep-derived">贴路${t.osrmStats.matchedPct}%</span>` : ""}</div></div>`).join("") : ""}
-          ${STATE.trackTab === "clusters" ? clusters.slice(0, 80).map((c) => `<div class="t-item" onclick="panVaultMap(${c.lat},${c.lon},14)"><div class="t-item-top"><span>${esc(c.placeName || `驻点 #${c.clusterId}`)}</span><span class="mono">${c.visitCount} 次</span></div><div class="t-item-sub"><span>${c.lat.toFixed(4)}, ${c.lon.toFixed(4)}</span><button type="button" class="linkbtn" onclick="event.stopPropagation();openMineModalForCluster(${c.clusterId})">标定为矿点</button></div></div>`).join("") : ""}
-          ${STATE.trackTab === "mines" ? filteredMines.slice(0, 80).map((s) => `<div class="t-item" onclick="panVaultMap(${s.lat},${s.lon},13)"><div class="t-item-top"><span>${esc(s.name)}</span><span class="mono">${s.matchedTrackCount ? `命中 ${s.matchedTrackCount}` : "未命中"}</span></div><div class="t-item-sub"><span class="ep ${s.status === "public_ref" ? "ep-proxy" : "ep-bad"}">${s.status === "public_ref" ? "公开参考" : "自定义"}</span><span>${esc(s.mineralType || "未填矿种")}</span><button type="button" class="linkbtn" onclick="event.stopPropagation();openMineModalForEdit('${esc(s.siteId)}')">编辑</button></div></div>`).join("") : ""}
+          ${STATE.trackTab === "tracks" ? tracks.slice(0, 80).map((t) => `<div class="t-item ${STATE.activeTrackId === t.trackId ? "active" : ""}" data-act="select-vault-track" data-track-id="${esc(t.trackId)}"><div class="t-item-top"><span>${esc(String(t.startUtc || "").slice(0, 10))} · ${esc(t.sport)}</span><span class="mono">${t.distanceKm} km</span></div><div class="t-item-sub"><span>${t.durationMin ?? "—"}m</span><span>HR ${t.avgHr || "—"}/${t.maxHr || "—"}</span><span>${esc(t.source || t.region)}</span>${t.osrmStats ? `<span class="ep ep-derived">贴路${t.osrmStats.matchedPct}%</span>` : ""}</div></div>`).join("") : ""}
+          ${STATE.trackTab === "clusters" ? clusters.slice(0, 80).map((c) => `<div class="t-item" data-act="pan-vault" data-lat="${esc(c.lat)}" data-lon="${esc(c.lon)}" data-zoom="14"><div class="t-item-top"><span>${esc(c.placeName || `驻点 #${c.clusterId}`)}</span><span class="mono">${c.visitCount} 次</span></div><div class="t-item-sub"><span>${c.lat.toFixed(4)}, ${c.lon.toFixed(4)}</span><button type="button" class="linkbtn" data-act="open-mine-cluster" data-cluster-id="${esc(c.clusterId)}">标定为矿点</button></div></div>`).join("") : ""}
+          ${STATE.trackTab === "mines" ? filteredMines.slice(0, 80).map((s) => `<div class="t-item" data-act="pan-vault" data-lat="${esc(s.lat)}" data-lon="${esc(s.lon)}" data-zoom="13"><div class="t-item-top"><span>${esc(s.name)}</span><span class="mono">${s.matchedTrackCount ? `命中 ${s.matchedTrackCount}` : "未命中"}</span></div><div class="t-item-sub"><span class="ep ${s.status === "public_ref" ? "ep-proxy" : "ep-bad"}">${s.status === "public_ref" ? "公开参考" : "自定义"}</span><span>${esc(s.mineralType || "未填矿种")}</span><button type="button" class="linkbtn" data-act="open-mine-edit" data-site-id="${esc(s.siteId)}">编辑</button></div></div>`).join("") : ""}
         </div>
         <div style="display:flex;gap:6px;margin-top:8px">
           <button type="button" class="btn sm primary" style="flex:1" onclick="calibrateTopClusters()">标定高频驻点</button>
@@ -2051,7 +2059,7 @@ function renderGaoSports() {
   return `
     <div class="mast">
       <div>
-        <h1>${esc(STATE.me.viewMember?.name || "成员B")} · 个人运动汇总与轨迹地图</h1>
+        <h1>${esc(STATE.me.viewMember?.name || "Member B")} · 个人运动汇总与轨迹地图</h1>
         <p class="mast-sub">仅展示 Apple Watch 独立隔离档案内的 ${routes.length} 条 GPX 运动路线，复用共享 Leaflet 地图引擎。</p>
       </div>
     </div>
@@ -2063,7 +2071,7 @@ function renderGaoSports() {
     </div>
     ${routes.length ? `
       <div class="grid-tracks">
-        <div class="sheet" style="padding:12px"><div class="t-list">${routes.map((r, idx) => `<div class="t-item" onclick="focusGaoRoute(${idx})"><div class="t-item-top"><span>${esc(r.date)}</span><span class="mono">${r.distanceKm ?? "—"} km</span></div><div class="t-item-sub"><span>${r.durationMin ?? "—"} min</span><span>${esc(r.region || "")}</span></div></div>`).join("")}</div></div>
+        <div class="sheet" style="padding:12px"><div class="t-list">${routes.map((r, idx) => `<div class="t-item" data-act="focus-gao-route" data-idx="${idx}"><div class="t-item-top"><span>${esc(r.date)}</span><span class="mono">${r.distanceKm ?? "—"} km</span></div><div class="t-item-sub"><span>${r.durationMin ?? "—"} min</span><span>${esc(r.region || "")}</span></div></div>`).join("")}</div></div>
         <div class="map-frame"><div id="sharedLeafletHost" class="leaflet-host"></div></div>
       </div>` : `<div class="sheet muted">当前档案暂无独立 GPX 轨迹。</div>`}`;
 }
@@ -2104,7 +2112,7 @@ function renderSharedKitchenTab() {
           <span class="alert-tag ${a.daysLeft < 0 ? "" : "warn"}">${a.daysLeft < 0 ? `过期 ${-a.daysLeft} 天` : (a.daysLeft === 0 ? "今天到期" : `剩 ${a.daysLeft} 天`)}</span>
           <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap">
             <span><b>${esc(a.name)}</b> <span class="muted">${esc(a.quantity || "")} · ${esc(a.storage || "")}${a.expiryBasis === "common" ? " · 估" : ""}</span></span>
-            <span><button type="button" class="linkbtn" onclick="pantryEditDate('${esc(a.id)}')">改日期</button> <button type="button" class="linkbtn" onclick="pantryDone('${esc(a.id)}','use')">用完</button> <button type="button" class="linkbtn bad" onclick="pantryDone('${esc(a.id)}','discard')">扔掉</button></span>
+            <span><button type="button" class="linkbtn" data-act="pantry-date" data-id="${esc(a.id)}">改日期</button> <button type="button" class="linkbtn" data-act="pantry-done" data-id="${esc(a.id)}" data-how="use">用完</button> <button type="button" class="linkbtn bad" data-act="pantry-done" data-id="${esc(a.id)}" data-how="discard">扔掉</button></span>
           </div>
         </li>`).join("")}</ul>
       </div>` : ""}
@@ -2122,11 +2130,11 @@ function renderSharedKitchenTab() {
               return `<div class="pantry-row">
                 <div><b>${esc(it.name)}</b> <span class="muted" style="font-size:12px">${esc(it.quantity || "")} · ${esc(it.storage || "")}${who ? ` · ${esc(who)}改` : ""}</span></div>
                 <div style="white-space:nowrap"><span class="mono" style="font-size:12px;color:${col}">${left}</span>
-                  <button type="button" class="linkbtn" onclick="pantryEditQty('${esc(it.id)}')">改量</button>
-                  <button type="button" class="linkbtn" onclick="pantryEditDate('${esc(it.id)}')">日期</button>
-                  <button type="button" class="linkbtn" onclick="pantryEditStorage('${esc(it.id)}')">放法</button>
-                  <button type="button" class="linkbtn" onclick="pantryDone('${esc(it.id)}','use')">用完</button>
-                  <button type="button" class="linkbtn bad" onclick="pantryDone('${esc(it.id)}','discard')">扔掉</button>
+                  <button type="button" class="linkbtn" data-act="pantry-qty" data-id="${esc(it.id)}">改量</button>
+                  <button type="button" class="linkbtn" data-act="pantry-date" data-id="${esc(it.id)}">日期</button>
+                  <button type="button" class="linkbtn" data-act="pantry-storage" data-id="${esc(it.id)}">放法</button>
+                  <button type="button" class="linkbtn" data-act="pantry-done" data-id="${esc(it.id)}" data-how="use">用完</button>
+                  <button type="button" class="linkbtn bad" data-act="pantry-done" data-id="${esc(it.id)}" data-how="discard">扔掉</button>
                 </div>
               </div>`;
             }).join("")}
@@ -2149,9 +2157,9 @@ function renderSharedKitchenTab() {
           ${STATE.menus.map((m) => `<div style="padding:8px 0;border-bottom:1px solid var(--pb-line)">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:4px">
               <b>${esc(md(m.date))} ${esc(m.mealSlot || "")} · ${m.status === "cooked" ? "已做" : "待做"}</b>
-              ${m.status !== "cooked" ? `<button type="button" class="btn sm primary" onclick="markMenuCooked('${esc(m.menuId)}')">做好了(扣冰箱)</button>` : ""}
+              ${m.status !== "cooked" ? `<button type="button" class="btn sm primary" data-act="mark-menu-cooked" data-menu-id="${esc(m.menuId)}">做好了(扣冰箱)</button>` : ""}
             </div>
-            ${(m.dishes || []).map((d) => `<div class="va-row"><span>${esc(d.name)} <span class="muted">${esc(d.kind || "")}</span></span>${d.kitchenRecipeId ? '<span class="muted">已存菜谱</span>' : `<button type="button" class="linkbtn" onclick="keepDish('${esc(m.menuId)}','${esc(d.id)}','${esc(d.name)}')">存菜谱</button>`}</div>`).join("")}
+            ${(m.dishes || []).map((d) => `<div class="va-row"><span>${esc(d.name)} <span class="muted">${esc(d.kind || "")}</span></span>${d.kitchenRecipeId ? '<span class="muted">已存菜谱</span>' : `<button type="button" class="linkbtn" data-act="keep-dish" data-menu-id="${esc(m.menuId)}" data-dish-id="${esc(d.id)}" data-name="${esc(d.name)}">存菜谱</button>`}</div>`).join("")}
           </div>`).join("")}
         </div>` : ""}
 
@@ -2162,7 +2170,7 @@ function renderSharedKitchenTab() {
             <div style="font-size:12.5px;margin-top:6px">
               <div class="muted">${(r.ingredients || []).map((i) => esc(`${i.name}${i.amount ? " " + i.amount : ""}`)).join("、")}</div>
               ${(r.steps || []).length ? `<ol style="margin:6px 0;padding-left:18px">${r.steps.map((st) => `<li>${esc(st)}</li>`).join("")}</ol>` : ""}
-              <button type="button" class="linkbtn bad" onclick="dropRecipe('${esc(r.recipeId)}','${esc(r.name)}')">删除菜谱</button>
+              <button type="button" class="linkbtn bad" data-act="drop-recipe" data-recipe-id="${esc(r.recipeId)}" data-name="${esc(r.name)}">删除菜谱</button>
             </div>
           </details>`).join("") : `<div class="muted" style="font-size:13px">暂无收藏菜谱。</div>`}
         </div>
@@ -2176,9 +2184,9 @@ function renderSharedKitchenTab() {
             ${tlEvents.length ? tlEvents.slice(0, 6).map((e) => {
               if (e.type === "symptom") {
                 const [stTxt, stCls] = ST[e.status] || [e.status, "ep-shared"];
-                return `<div class="va-row" style="padding:3px 0"><span>${esc(e.symptom)} <span class="ep ${stCls}">${stTxt}</span></span><span class="mono muted">${clockCN(e.at)}${e.symptomEventId ? ` <button type="button" class="linkbtn" onclick="symptomFix('${esc(e.symptomEventId)}','${esc(e.symptom)}','${esc(e.status)}')">改</button> <button type="button" class="linkbtn bad" onclick="symptomRemove('${esc(e.symptomEventId)}','${esc(e.symptom)}','${stTxt}')">删</button>` : ""}</span></div>`;
+                return `<div class="va-row" style="padding:3px 0"><span>${esc(e.symptom)} <span class="ep ${stCls}">${esc(stTxt)}</span></span><span class="mono muted">${clockCN(e.at)}${e.symptomEventId ? ` <button type="button" class="linkbtn" data-act="symptom-fix" data-id="${esc(e.symptomEventId)}" data-symptom="${esc(e.symptom)}" data-status="${esc(e.status)}">改</button> <button type="button" class="linkbtn bad" data-act="symptom-remove" data-id="${esc(e.symptomEventId)}" data-symptom="${esc(e.symptom)}" data-label="${esc(stTxt)}">删</button>` : ""}</span></div>`;
               }
-              return `<div class="va-row" style="padding:3px 0"><span>服用 ${esc(e.medication)} ${esc(e.amount || "")}</span><span class="mono muted">${clockCN(e.at)} <button type="button" class="linkbtn" onclick="doseFix('${esc(e.doseId)}','${esc(e.medication)}','${esc(e.amount || "")}')">改</button> <button type="button" class="linkbtn bad" onclick="doseRemove('${esc(e.doseId)}','${esc(e.medication)}')">删</button></span></div>`;
+              return `<div class="va-row" style="padding:3px 0"><span>服用 ${esc(e.medication)} ${esc(e.amount || "")}</span><span class="mono muted">${clockCN(e.at)} <button type="button" class="linkbtn" data-act="dose-fix" data-id="${esc(e.doseId)}" data-name="${esc(e.medication)}" data-amount="${esc(e.amount || "")}">改</button> <button type="button" class="linkbtn bad" data-act="dose-remove" data-id="${esc(e.doseId)}" data-name="${esc(e.medication)}">删</button></span></div>`;
             }).join("") : `<span class="muted">近 7 天无不适或用药记录</span>`}
           </div>
         </div>
@@ -2275,14 +2283,14 @@ async function mountTracksVaultMap() {
   });
   (td.clusters || []).forEach((c) => {
     L.circleMarker([c.lat, c.lon], { radius: Math.min(11, 4 + Math.sqrt(c.visitCount || 1) * 1.3), color: "#8B6A14", fillColor: "#F6EDD2", fillOpacity: 0.9, weight: 1.5 })
-      .bindPopup(`<b>${esc(c.placeName || `驻点 #${c.clusterId}`)}</b> (${c.visitCount}次)<br/>${c.lat.toFixed(5)}, ${c.lon.toFixed(5)}<br/><button type="button" onclick="openMineModalForCluster(${c.clusterId})">标定为矿点</button>`)
+      .bindPopup(`<b>${esc(c.placeName || `驻点 #${c.clusterId}`)}</b> (${c.visitCount}次)<br/>${c.lat.toFixed(5)}, ${c.lon.toFixed(5)}<br/><button type="button" data-act="open-mine-cluster" data-cluster-id="${esc(c.clusterId)}">标定为矿点</button>`)
       .addTo(clusterGroup);
   });
   (td.mineSites || []).forEach((s) => {
     const isPub = s.status === "public_ref";
     const bg = isPub ? ((s.matchedTrackCount || 0) > 0 ? "#8B6A14" : "#6F6A60") : "#C2492D";
     const icon = L.divIcon({ className: "", html: `<div style="background:${bg};color:#FFF;border:1.5px solid #FFF;border-radius:3px;padding:1px 6px;font-size:11px;font-weight:600;white-space:nowrap">${esc(s.name)}</div>`, iconAnchor: [12, 10] });
-    L.marker([s.lat, s.lon], { icon }).bindPopup(`<b>${esc(s.name)}</b><br/>矿种：${esc(s.mineralType || "—")}<br/>命中轨迹：${s.matchedTrackCount || 0} 次<br/><button type="button" onclick="openMineModalForEdit('${esc(s.siteId)}')">编辑</button>`).addTo(mineGroup);
+    L.marker([s.lat, s.lon], { icon }).bindPopup(`<b>${esc(s.name)}</b><br/>矿种：${esc(s.mineralType || "—")}<br/>命中轨迹：${s.matchedTrackCount || 0} 次<br/><button type="button" data-act="open-mine-edit" data-site-id="${esc(s.siteId)}">编辑</button>`).addTo(mineGroup);
     if (s.polygon && s.polygon.length >= 3) L.polygon(s.polygon, { color: "#C2492D", weight: 2, fillOpacity: 0.2 }).addTo(mineGroup);
     if (!isPub || (s.matchedTrackCount || 0) > 0) bounds.push([s.lat, s.lon]);
   });
@@ -2309,7 +2317,7 @@ function selectVaultTrack(trackId) {
   const bar = $("vaultTrackBar");
   if (bar) {
     bar.innerHTML = `<span><b>${esc(String(t.startUtc || "").slice(0, 10))} · ${esc(t.sport)}</b> · ${t.distanceKm} km · ${t.durationMin ?? "—"}m · HR ${t.avgHr ?? "—"}/${t.maxHr ?? "—"}${t.osrmStats ? ` · 贴路 ${t.osrmStats.matchedPct}% / 越野 ${t.osrmStats.offRoadPct}%` : ""}</span>
-      <button type="button" class="btn sm primary" onclick="runOsrmSnap('${esc(t.trackId)}')">OSRM 贴路去噪(保真越野段)</button>`;
+      <button type="button" class="btn sm primary" data-act="run-osrm-snap" data-track-id="${esc(t.trackId)}">OSRM 贴路去噪(保真越野段)</button>`;
   }
 }
 
@@ -2811,7 +2819,7 @@ $("uniTrackFile").onchange = async (ev) => {
   const f = ev.target.files?.[0]; ev.target.value = ""; if (!f) return;
   toast(`正在解析 ${f.name}…`);
   const buf = await f.arrayBuffer();
-  const r = await apiJson("/api/upload-gpx", { method: "POST", headers: { "X-Filename": encodeURIComponent(f.name) }, body: buf });
+  const r = await apiJson("/api/upload-gpx", { method: "POST", headers: { "Content-Type": "application/octet-stream", "X-Filename": encodeURIComponent(f.name) }, body: buf });
   if (!r.ok || !r.data?.ok) return toast("导入失败：" + (r.data?.error || r.status));
   toast(r.data.match ? `球赛已入库（${r.data.match.dist_km ?? "—"} km）` : `轨迹已归档入库`);
   await loadView(STATE.viewAs);
@@ -2822,9 +2830,9 @@ $("uniTimelineFile").onchange = async (ev) => {
   const f = ev.target.files?.[0]; ev.target.value = ""; if (!f) return;
   toast(`正在解析 Google 时间轴 ${f.name}…`);
   const buf = await f.arrayBuffer();
-  const r = await apiJson("/api/tracks/import-google-timeline", { method: "POST", headers: { "X-Filename": encodeURIComponent(f.name) }, body: buf });
+  const r = await apiJson("/api/tracks/import-google-timeline?filename=" + encodeURIComponent(f.name), { method: "POST", headers: { "Content-Type": "application/octet-stream", "X-Filename": encodeURIComponent(f.name) }, body: buf });
   if (!r.ok || !r.data?.ok) return toast("时间轴导入失败：" + (r.data?.error || r.status));
-  toast(`时间轴导入成功：新增轨迹 ${r.data.importedTracks || 0} 条`);
+  toast(`时间轴导入成功：新增轨迹 ${r.data.tracksInserted || r.data.importedTracks || 0} 条`);
   await loadTracksVault(true);
   renderMain();
 };
@@ -2832,12 +2840,57 @@ $("uniMineFile").onchange = async (ev) => {
   const f = ev.target.files?.[0]; ev.target.value = ""; if (!f) return;
   toast(`正在导入矿点文件 ${f.name}…`);
   const buf = await f.arrayBuffer();
-  const r = await apiJson("/api/tracks/mines/import", { method: "POST", headers: { "X-Filename": encodeURIComponent(f.name) }, body: buf });
+  const r = await apiJson("/api/tracks/mines/import?filename=" + encodeURIComponent(f.name), { method: "POST", headers: { "Content-Type": "application/octet-stream", "X-Filename": encodeURIComponent(f.name) }, body: buf });
   if (!r.ok || !r.data?.ok) return toast("矿点导入失败：" + (r.data?.error || r.status));
   toast(`矿点导入成功：新增 ${r.data.imported || 0} 个`);
   await loadTracksVault(true);
   renderMain();
 };
+
+// Delegated click handler (eliminates dynamic inline onclick handlers to prevent stored XSS)
+document.addEventListener("click", (ev) => {
+  const el = ev.target.closest("[data-act]");
+  if (!el) return;
+  const ds = el.dataset;
+  switch (ds.act) {
+    case "switch-view": switchViewAs(ds.memberId); break;
+    case "switch-tab": switchTab(ds.tab); break;
+    case "refresh-all": refreshAll(); break;
+    case "toggle-supp": toggleSupp(ds.id, ds.taken === "true"); break;
+    case "edit-supp": editSupp(ds.id); break;
+    case "remove-supp": removeSupp(ds.id); break;
+    case "import-med-supp": importMedAsSupp(ds.id); break;
+    case "gao-phase": STATE.gaoPhaseId = ds.phaseId; renderMain(); break;
+    case "edit-meal": editMeal(ds.id, Number(ds.rev || 0), Number(ds.weight || 0)); break;
+    case "del-meal": delMeal(ds.id); break;
+    case "symptom-fix": symptomFix(ds.id, ds.symptom || "", ds.status || ""); break;
+    case "symptom-remove": symptomRemove(ds.id, ds.symptom || "", ds.label || ""); break;
+    case "dose-fix": doseFix(ds.id, ds.name || "", ds.amount || ""); break;
+    case "dose-remove": doseRemove(ds.id, ds.name || ""); break;
+    case "set-carb-level": nutDispatch("set_day_context", { carbLevel: ds.level }); break;
+    case "cycle-week-day": nutDispatch("update_weekly_schedule", { dayIndex: Number(ds.dayIndex), plan: ds.plan }); break;
+    case "workout-color": STATE.workoutColorMode = ds.mode; mountWorkoutMap(); break;
+    case "workout-layer": STATE.workoutLayerMode = ds.mode; mountWorkoutMap(); break;
+    case "focus-phase": focusWorkoutPhase(Number(ds.idx)); break;
+    case "delete-match": deleteSelectedMatch(Number(ds.id), ds.title || ""); break;
+    case "save-pitch-cal": savePitchCalibration(Number(ds.id)); break;
+    case "delete-imu-test": deleteImuTest(Number(ds.id)); break;
+    case "mine-filter": STATE.mineFilter = ds.filter; renderMain(); break;
+    case "select-vault-track": selectVaultTrack(ds.trackId); break;
+    case "pan-vault": panVaultMap(Number(ds.lat), Number(ds.lon), Number(ds.zoom || 14)); break;
+    case "open-mine-cluster": ev.stopPropagation(); openMineModalForCluster(Number(ds.clusterId)); break;
+    case "open-mine-edit": ev.stopPropagation(); openMineModalForEdit(ds.siteId); break;
+    case "focus-gao-route": focusGaoRoute(Number(ds.idx)); break;
+    case "pantry-qty": pantryEditQty(ds.id); break;
+    case "pantry-date": pantryEditDate(ds.id); break;
+    case "pantry-storage": pantryEditStorage(ds.id); break;
+    case "pantry-done": pantryDone(ds.id, ds.how); break;
+    case "mark-menu-cooked": markMenuCooked(ds.menuId); break;
+    case "keep-dish": keepDish(ds.menuId, ds.dishId, ds.name || ""); break;
+    case "drop-recipe": dropRecipe(ds.recipeId, ds.name || ""); break;
+    case "run-osrm-snap": runOsrmSnap(ds.trackId); break;
+  }
+});
 
 /* ==================== MASTER RENDER LOOP ==================== */
 function renderMain() {

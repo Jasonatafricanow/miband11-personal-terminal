@@ -83,7 +83,11 @@ def main(argv: list[str] | None = None) -> int:
         aliases=["football-web"],
         help="Run unified Readiness, Mobile Bridge & AI Health Agent HTTP console (:8788)",
     )
-    p_wc.add_argument("--host", default="0.0.0.0", help="Listen host (default 0.0.0.0 for LAN phone access)")
+    p_wc.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Listen host (default 127.0.0.1; non-loopback requires HEALTH_GATEWAY_SECRET or API token)",
+    )
     p_wc.add_argument("--port", type=int, default=8788, help="Listen port (default 8788)")
 
     p_ble = sub.add_parser("ble-probe", help="Phase 2: safe read-only BLE scan & GATT inspector on NAS hci0")

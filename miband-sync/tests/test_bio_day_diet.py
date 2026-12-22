@@ -35,7 +35,7 @@ def test_cross_midnight_biological_day_keeps_all_meals_and_last_meal_ago(tmp_pat
     cfg = replace(
         Config.from_env(tmp_path),
         device_id="miband11-test",
-        nutrition_member_id="jason",
+        nutrition_member_id="owner",
         nutrition_webhook_url="http://127.0.0.1:3456/api/health-webhook",
     )
     store = HealthRawStore(cfg.raw_db_path)
@@ -70,7 +70,7 @@ def test_cross_midnight_biological_day_keeps_all_meals_and_last_meal_ago(tmp_pat
     hh_payload = {
         "members": [
             {
-                "memberId": "jason",
+                "memberId": "owner",
                 "nutrition": {
                     "targets": {"kcal": 2251, "p": 197, "c": 197, "f": 75},
                     "remaining": {"kcal": 2251, "p": 197, "c": 197, "f": 75},
@@ -88,7 +88,7 @@ def test_cross_midnight_biological_day_keeps_all_meals_and_last_meal_ago(tmp_pat
         "fatG": 49.0,
         "meals": [
             {"slot": "午餐", "name": "金枪鱼火腿芝士三明治", "weight_g": 70, "kcal": 178, "created_at": "2026-12-15T05:56:42Z"},
-            {"slot": "午餐", "name": "成员B炒的白菜蛋炒饭", "weight_g": 188, "kcal": 281, "created_at": "2026-12-15T06:10:00Z"},
+            {"slot": "午餐", "name": "家常白菜蛋炒饭", "weight_g": 188, "kcal": 281, "created_at": "2026-12-15T06:10:00Z"},
             {"slot": "晚餐", "name": "白木耳炒五花肉+蒜泥菜心白胡椒泡饭", "weight_g": 420, "kcal": 475, "created_at": "2026-12-15T14:37:53Z"},
             {"slot": "加餐", "name": "外卖清汤瘦肉丸（一大碗）", "weight_g": 220, "kcal": 312, "created_at": "2026-12-15T19:50:02Z"},
         ],
@@ -154,7 +154,7 @@ def test_sleep_elapsed_extra_naps_and_miwear_is_awake_1(tmp_path: Path, monkeypa
     cfg = replace(
         Config.from_env(tmp_path),
         device_id="miband11-test",
-        nutrition_member_id="jason",
+        nutrition_member_id="owner",
         nutrition_webhook_url="http://127.0.0.1:3456/api/health-webhook",
     )
     store = HealthRawStore(cfg.raw_db_path)

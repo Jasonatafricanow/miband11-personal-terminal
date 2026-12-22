@@ -137,11 +137,16 @@ def make_handler(config: Config, store: HealthRawStore, pipeline: IngestPipeline
             return self._has_valid_bearer(config.ingest_token)
 
         def do_GET(self) -> None:
+            if not self._check_host_header(listen_host=config.listen_host):
+                return
             parsed = urllib.parse.urlsplit(self.path)
             qs = urllib.parse.parse_qs(parsed.query)
 
             if parsed.path == "/health":
                 self._send_json(200, {"ok": True, "service": "miband-sync", "deviceId": config.device_id})
+                return
+
+            if not self._check_api_origin(listen_host=config.listen_host):
                 return
 
             if not self._authorized():
@@ -188,12 +193,18 @@ def make_handler(config: Config, store: HealthRawStore, pipeline: IngestPipeline
             self._send_json(404, {"ok": False, "error": "not found"})
 
         def do_POST(self) -> None:
+            if not self._check_host_header(listen_host=config.listen_host):
+                return
+            if not self._check_api_origin(listen_host=config.listen_host):
+                return
             parsed = urllib.parse.urlsplit(self.path)
             if not self._authorized():
                 self._send_json(401, {"ok": False, "error": "unauthorized"})
                 return
 
             if parsed.path == "/v1/ingest/db":
+                if not self._check_mutation_content_type(allow_binary=True):
+                    return
                 data, body_err = self._read_raw_body(max_bytes=config.max_upload_bytes)
                 if body_err is not None:
                     code, msg = body_err
@@ -225,11 +236,15 @@ def make_handler(config: Config, store: HealthRawStore, pipeline: IngestPipeline
                 return
 
             if parsed.path == "/v1/sync/webhook":
+                if not self._check_mutation_content_type(allow_binary=False):
+                    return
                 ps = push_days_to_nutrition(store, config)
                 self._send_json(200, {"ok": ps.pushed_failed == 0, "summary": asdict(ps)})
                 return
 
             if parsed.path == "/v1/band-action":
+                if not self._check_mutation_content_type(allow_binary=False):
+                    return
                 req_body, body_err = self._read_json_body(max_bytes=16384)
                 if body_err is not None:
                     code, msg = body_err
@@ -253,6 +268,24 @@ def make_handler(config: Config, store: HealthRawStore, pipeline: IngestPipeline
                 return
 
             self._send_json(404, {"ok": False, "error": "not found"})
+
+        def do_PUT(self) -> None:
+            if not self._check_host_header(listen_host=config.listen_host):
+                return
+            if not self._check_api_origin(listen_host=config.listen_host):
+                return
+            if not self._check_mutation_content_type(allow_binary=False):
+                return
+            self._send_json(405, {"ok": False, "error": "method not allowed"})
+
+        def do_DELETE(self) -> None:
+            if not self._check_host_header(listen_host=config.listen_host):
+                return
+            if not self._check_api_origin(listen_host=config.listen_host):
+                return
+            if not self._check_mutation_content_type(allow_binary=False):
+                return
+            self._send_json(405, {"ok": False, "error": "method not allowed"})
 
     return Handler
 
