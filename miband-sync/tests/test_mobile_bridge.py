@@ -570,6 +570,7 @@ def test_main_sleep_cycle_water_rollover_preserves_daily_hc_and_resets_live(tmp_
     from miband_sync.desk_coach import _load_water_state
 
     tz = ZoneInfo("Asia/Shanghai")
+    today_str = datetime.now(tz).strftime("%Y-%m-%d")
     # Simulate stale pre-sleep water_state.json (7 cups from old cycle, before water_events.jsonl existed)
     (tmp_path / "water_state.json").write_text(
         json.dumps(
@@ -578,13 +579,13 @@ def test_main_sleep_cycle_water_rollover_preserves_daily_hc_and_resets_live(tmp_
                 "count": 7,
                 "target": 8,
                 "remaining": 1,
-                "updatedAt": "2026-12-16T02:52:01Z",
+                "updatedAt": f"{today_str}T02:52:01Z",
             }
         ),
         encoding="utf-8",
     )
     (tmp_path / "sleep_cycle_state.json").write_text(
-        json.dumps({"key": "sleep:1797412080", "resetCalendarDate": "2026-12-16"}),
+        json.dumps({"key": "sleep:1797412080", "resetCalendarDate": today_str}),
         encoding="utf-8",
     )
 
@@ -599,7 +600,7 @@ def test_main_sleep_cycle_water_rollover_preserves_daily_hc_and_resets_live(tmp_
     assert on_disk["cycleKey"] == "sleep:1797412080" and on_disk["count"] == 0
 
     daily = load_water_daily_summary(tmp_path, tz=tz, days=7)
-    assert any(d["dayDate"] == "2026-12-16" and d["count"] == 7 and d["volumeMl"] == 1750 for d in daily)
+    assert any(d["dayDate"] == today_str and d["count"] == 7 and d["volumeMl"] == 1750 for d in daily)
 
 
 def test_mobile_heartbeat_launch_rpk_autoclose_and_stuck_spo2_guard(tmp_path: Path, monkeypatch: Any) -> None:
