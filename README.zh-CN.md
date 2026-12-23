@@ -16,7 +16,7 @@
 > **关于生态边界与独立可用性**：
 > - **本仓库统一版本为 `v2.5.1`**（腕端表盘与 4 套内置快应用均作为本项目的内置能力随主仓演进，正文不再散落子版本号，详细演进见 [DEV_LOG.md](DEV_LOG.md)；MCP 协议契约按接口兼容性独立计版，当前为 `miband-mcp v2.3.0`）。
 > - **所有模块均可脱离外部 App 独立运行**：外部用户今天就可以直接用本仓全开源的 **NAS 蓝牙直连（`miband-ble-daemon` + `web-console` + `miband-mcp` + 表盘/快应用）** 跑通完整无云闭环，或把 `android-bridge/` Kotlin 协议库、睡眠校准器、自适应血氧、运动科学栈单独拆走使用。
-> - **伴生手机端 `HomeHub-Android`**：定位为整个个人终端生态的人机交互中枢，目前仍在高频迭代打磨中故暂放私有仓，**稳定后计划正式开源**；其核心蓝牙协议库 `android-bridge/` 已在本仓完整开源。
+> - **伴生手机端 [`HomeHub-Android`](https://github.com/Jasonatafricanow/HomeHub-Android)**：定位为整个个人终端生态的人机交互中枢（`v1.5.21` + 统一反向代理网关 `nas-gateway`），现已在 [Jasonatafricanow/HomeHub-Android](https://github.com/Jasonatafricanow/HomeHub-Android) **正式开源**；其核心零依赖 Kotlin 蓝牙协议库 `android-bridge/` 同步维护在本仓。
 
 > [!IMPORTANT]
 > **非破坏性、100% 可逆与原厂边界声明 / Non-Destructive & 100% Reversible Scope Notice**

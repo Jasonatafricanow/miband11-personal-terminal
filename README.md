@@ -19,7 +19,7 @@
 > [!IMPORTANT]
 > - **100% Non-Destructive & Reversible**: Zero firmware flashing, rooting, or bootloader exploits — runs strictly on stock Mi Band 11 firmware (`4.100.161`). Re-pairing with the official Mi Fitness app restores factory state.
 > - **Modular & Standalone Today**: Every module in this repository works **independently without any external private app** — you can run the complete cloud-free loop directly between Mi Band 11 and a Linux/NAS host (`miband-ble-daemon` + `web-console` + `miband-mcp` + wrist apps), or reuse `android-bridge/`, the watchface compiler, or the sports/sleep engines on their own.
-> - **Companion Mobile Hub (`HomeHub-Android`)**: The full Android HCI host app that ties the broader home-hub ecosystem together is currently in a private repo while rapidly iterating toward a release-ready state, and is **planned to be open-sourced once stabilized**. Its zero-dependency Kotlin SPPv2 protocol library (`android-bridge/`) is already open-source in this repo.
+> - **Companion Mobile Hub ([`HomeHub-Android`](https://github.com/Jasonatafricanow/HomeHub-Android))**: The full Android HCI host app (`v1.5.21`) + unified `nas-gateway` that ties the broader home-hub ecosystem together is now **open-source** at [Jasonatafricanow/HomeHub-Android](https://github.com/Jasonatafricanow/HomeHub-Android). Its zero-dependency Kotlin SPPv2 protocol library (`android-bridge/`) is also maintained directly in this repo.
 
 ---
 
@@ -78,7 +78,7 @@ flowchart LR
 
 1. **Direct Cloud-Free Bluetooth Transport (`miband-sync/` + `android-bridge/`)**
    - Speaks Mi Band 11 BT Classic SPP Channel 5 (`SPPv2`, `HKDF-SHA256 + AES-128-CCM/CTR`) using your locally extracted 16-byte AuthKey (no reset required).
-   - Works out-of-the-box via **`miband-ble-daemon`** on Linux/NAS; when paired with an Android host built on `android-bridge/` (such as our upcoming open-source `HomeHub-Android`), `miband-ble-daemon` automatically yields into silent `STANDBY` and fails over after 20 min of phone silence.
+   - Works out-of-the-box via **`miband-ble-daemon`** on Linux/NAS; when paired with an Android host built on `android-bridge/` (such as [`HomeHub-Android`](https://github.com/Jasonatafricanow/HomeHub-Android)), `miband-ble-daemon` automatically yields into silent `STANDBY` and fails over after 20 min of phone silence.
 2. **Sleep Calibration v2.1 & Clinical PSG Validation (`v6_highfreq.py`, `sleep_calibrator.py`)**
    - Extracts hidden `SleepDetails v6` **1 Hz 2-bit wrist motion (`0x00`)** and **beat-to-beat PPG intervals (`0x01`)** — applying 3-stage leave-one-out optical slippage filtering for Mi Band 11's 40 ms optical quantization, cross-file block deduplication & clock alignment, rate-limited HR detrending, stillness + vagal hard gates, sustained pre-wake phone-screen wakeup trimming (with missed-`SCREEN_OFF` deep-sleep guards), and idempotent auto-recalibration when `phone_screen_*` or `v6.bin` telemetry arrives late — with full snapshots and 1-command lossless rollback (`calibrate-sleep --revert <id>`).
    - **Two Distinct Numbers — Kept Strictly Separate** (see [docs/PSG_VALIDATION_REPORT.md](docs/PSG_VALIDATION_REPORT.md)):
