@@ -1382,7 +1382,8 @@ def ingest_mobile_raw_bins(
     # PSG-calibrated HMM + 1 Hz motion + 10 ms IBI engine BEFORE returning to the phone bridge so
     # Android immediately syncs calibrated 4-stage hypnograms in-place into Google Health Connect.
     calibrated_sleeps: list[dict[str, Any]] = []
-    if counts.get("sleep_sessions") or counts.get("activity_minutes"):
+    has_v6_bin = any("_00_08_01_v6" in name for name in saved_names)
+    if counts.get("sleep_sessions") or counts.get("activity_minutes") or has_v6_bin:
         try:
             calibrated_sleeps = auto_calibrate_recent_sleep_sessions(
                 store,
@@ -1395,6 +1396,7 @@ def ingest_mobile_raw_bins(
                 if wd and wd not in affected:
                     affected.append(wd)
             if calibrated_sleeps:
+                resolve_sleep_cycle(store, config, today_str=datetime.now(config.tzinfo).strftime("%Y-%m-%d"))
                 logger.info(
                     "Auto-calibrated %d sleep session(s) on raw-bin ingest: %s",
                     len(calibrated_sleeps),
@@ -1429,6 +1431,62 @@ def ingest_mobile_raw_bins(
         "nutritionPushedOk": pushed_ok,
         "bandState": store.classify_band_activity_state(config.device_id),
     }
+
+
+def ingest_mobile_timeline_events(
+    store: HealthRawStore,
+    config: Config,
+    events: list[dict[str, Any]],
+    *,
+    now_ms: int | None = None,
+) -> dict[str, Any]:
+    """Persist phone context events and re-check recent sleep calibration on late-arriving screen transitions."""
+    res = append_mobile_timeline_events(config, events)
+    has_screen_ev = any(
+        isinstance(ev, dict) and str(ev.get("kind") or ev.get("type") or "").strip().startswith("phone_screen_")
+        for ev in events
+    )
+    if int(res.get("accepted") or 0) <= 0 or not has_screen_ev:
+        return res
+    try:
+        calibrated = auto_calibrate_recent_sleep_sessions(
+            store,
+            config.device_id,
+            tz=config.tzinfo,
+            raw_bin_dir=config.data_dir / "raw_bin",
+            now_ms=now_ms,
+        )
+    except (sqlite3.Error, OSError, ValueError, KeyError, TypeError) as exc:
+        logger.warning("Auto sleep recalibration after timeline screen events skipped: %s", exc)
+        return res
+    if not calibrated:
+        return res
+    affected = sorted(
+        {str((cal.get("after") or {}).get("wakeDate") or "").strip() for cal in calibrated} - {""}
+    )
+    ref_utc = (
+        datetime.fromtimestamp(now_ms / 1000.0, tz=timezone.utc) if now_ms is not None else datetime.now(timezone.utc)
+    )
+    resolve_sleep_cycle(
+        store,
+        config,
+        today_str=ref_utc.astimezone(config.tzinfo).strftime("%Y-%m-%d"),
+        now_utc=ref_utc,
+    )
+    pushed_ok = 0
+    if affected:
+        try:
+            pushed_ok = int(push_days_to_nutrition(store, config, dates=affected).pushed_ok)
+        except (OSError, http.client.HTTPException, urllib.error.URLError, ValueError, TypeError, RuntimeError) as exc:
+            logger.warning("Nutrition push after timeline sleep recalibration skipped: %s", exc)
+    logger.info(
+        "Re-calibrated %d sleep session(s) on late phone_screen event: %s",
+        len(calibrated),
+        [c.get("recordId") for c in calibrated],
+    )
+    res["calibratedSleeps"] = len(calibrated)
+    res["nutritionPushedOk"] = pushed_ok
+    return res
 
 
 class _HttpCaptureClient:

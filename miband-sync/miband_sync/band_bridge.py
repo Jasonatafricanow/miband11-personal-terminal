@@ -350,6 +350,48 @@ def _is_main_sleep_episode(ep: dict[str, Any], dynamic_min: int, same_day_eps: l
     return dur >= int(day_max * 0.85) or dur >= dynamic_min or (ep_stages > 0 and dur >= LONG_SLEEP_MIN_MINUTES)
 
 
+def _resolve_same_day_locked_cycle(
+    saved: dict[str, Any],
+    chosen_ep: dict[str, Any],
+    same_day_eps: list[dict[str, Any]],
+    *,
+    data_dir: Path,
+    cand_date: str,
+    baseline_min: int,
+    dynamic_min: int,
+) -> dict[str, Any]:
+    """Keep once-per-day locked cycle unchanged, refreshing metadata in-place if primary sleep was re-calibrated."""
+    saved_anchor = int(saved.get("anchorTs") or 0)
+    cand_ts = int(chosen_ep["_wake_ts"])
+    same_day_wakes = {int(ep["_wake_ts"]) for ep in same_day_eps}
+    if saved_anchor not in same_day_wakes and cand_ts != saved_anchor:
+        refreshed = {
+            "key": str(saved["key"]),
+            "anchorTs": cand_ts,
+            "anchorLabel": chosen_ep["_local_wake"].strftime("%m-%d %H:%M") + "醒",
+            "sleepMin": int(chosen_ep.get("total_min") or 0),
+            "baselineMin": baseline_min,
+            "thresholdMin": dynamic_min,
+            "resetCalendarDate": cand_date,
+            "mode": "sleep",
+        }
+        try:
+            _atomic_write_json(_sleep_cycle_state_path(data_dir), refreshed)
+        except OSError as exc:
+            logger.warning("Failed refreshing sleep_cycle_state.json after calibration: %s", exc)
+        return refreshed
+    return {
+        "key": str(saved["key"]),
+        "anchorTs": saved_anchor,
+        "anchorLabel": str(saved.get("anchorLabel") or ""),
+        "sleepMin": int(saved.get("sleepMin") or 0),
+        "baselineMin": baseline_min,
+        "thresholdMin": dynamic_min,
+        "resetCalendarDate": cand_date,
+        "mode": "sleep",
+    }
+
+
 def resolve_sleep_cycle(
     store: HealthRawStore,
     config: Config,
@@ -430,17 +472,15 @@ def resolve_sleep_cycle(
         cand_date = str(chosen_ep["_local_date"])
         cand_ts = int(chosen_ep["_wake_ts"])
         if saved and str(saved.get("resetCalendarDate") or "") == cand_date:
-            # Already reset once on this calendar date -> keep the locked cycle unchanged
-            return {
-                "key": str(saved["key"]),
-                "anchorTs": int(saved["anchorTs"]),
-                "anchorLabel": str(saved.get("anchorLabel") or ""),
-                "sleepMin": int(saved.get("sleepMin") or 0),
-                "baselineMin": baseline_min,
-                "thresholdMin": dynamic_min,
-                "resetCalendarDate": cand_date,
-                "mode": "sleep",
-            }
+            return _resolve_same_day_locked_cycle(
+                saved,
+                chosen_ep,
+                eps_by_local_date.get(cand_date, []),
+                data_dir=config.data_dir,
+                cand_date=cand_date,
+                baseline_min=baseline_min,
+                dynamic_min=dynamic_min,
+            )
         if saved and str(saved.get("resetCalendarDate") or "") > cand_date:
             # Never regress backward to an older calendar date
             return {

@@ -20,6 +20,7 @@ import logging
 import math
 import sqlite3
 import statistics
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -127,6 +128,131 @@ def _first_phone_screen_on_after(data_dir: Path, lo_ms: int, hi_ms: int) -> int 
     return earliest_post_on
 
 
+def _load_phone_screen_events(data_dir: Path, lo_ms: int, hi_ms: int) -> list[tuple[int, str]]:
+    """Load sorted, deduplicated `(ts_ms, kind)` phone screen transitions inside `[lo_ms, hi_ms]`."""
+    path = Path(data_dir) / "mobile_timeline.jsonl"
+    if not path.is_file():
+        return []
+    try:
+        lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()[-4000:]
+    except OSError:
+        return []
+    seen: set[tuple[int, str]] = set()
+    for line in lines:
+        if "phone_screen_" not in line:
+            continue
+        try:
+            obj = json.loads(line)
+            if not isinstance(obj, dict):
+                continue
+            kind = str(obj.get("kind") or "")
+            if kind not in ("phone_screen_on", "phone_screen_off"):
+                continue
+            ts = int(obj.get("tsMs") or 0)
+        except (json.JSONDecodeError, ValueError, TypeError):
+            continue
+        if lo_ms <= ts <= hi_ms:
+            seen.add((ts, kind))
+    return sorted(seen)
+
+
+def _merge_phone_screen_spans(
+    events: list[tuple[int, str]],
+    *,
+    max_blink_gap_ms: int = 3 * 60_000,
+) -> list[tuple[int, int | None, int, int | None]]:
+    """Build `(start_ms, end_ms_or_none, closed_active_ms, open_since_ms)` spans, smoothing short blinks."""
+    raw_spans: list[tuple[int, int | None]] = []
+    cur_on: int | None = None
+    for ts, kind in events:
+        if kind == "phone_screen_on" and cur_on is None:
+            cur_on = ts
+        elif kind == "phone_screen_off" and cur_on is not None and ts >= cur_on:
+            raw_spans.append((cur_on, ts))
+            cur_on = None
+    if cur_on is not None:
+        raw_spans.append((cur_on, None))
+
+    merged: list[tuple[int, int | None, int, int | None]] = []
+    for a, b in raw_spans:
+        dur = (b - a) if b is not None else 0
+        if merged and merged[-1][1] is not None and (a - merged[-1][1]) <= max_blink_gap_ms:
+            p_start, _p_end, p_act, _p_open = merged[-1]
+            merged[-1] = (p_start, b, p_act + dur, a if b is None else None)
+        else:
+            merged.append((a, b, dur, a if b is None else None))
+    return merged
+
+
+def _sustained_pre_wake_screen_on(
+    data_dir: Path,
+    raw_start_ms: int,
+    raw_wake_ms: int,
+    *,
+    lookback_min: int = 150,
+    min_active_min: int = 10,
+    max_blink_gap_min: int = 3,
+) -> tuple[int, bool] | None:
+    """Detect sustained active phone usage starting before `raw_wake_ms` (lying in bed scrolling phone).
+
+    Returns `(screen_on_ms, is_paired)` when an active phone-use episode (>= `min_active_min` total
+    screen-on time, smoothing `<= max_blink_gap_min` blinks) starts >= 5 min before `raw_wake_ms`
+    and remains active up to or past `raw_wake_ms`. Brief midnight clock checks (< 10 min) are ignored.
+    """
+    min_trim_ms = max(raw_start_ms + 25 * 60_000, raw_wake_ms - lookback_min * 60_000)
+    max_trim_ms = raw_wake_ms - 5 * 60_000
+    if min_trim_ms > max_trim_ms:
+        return None
+    blink_ms = max_blink_gap_min * 60_000
+    min_act_ms = min_active_min * 60_000
+    events = _load_phone_screen_events(data_dir, min_trim_ms, raw_wake_ms + 180 * 60_000)
+    for seg_start, seg_end, active_closed, open_since in _merge_phone_screen_spans(events, max_blink_gap_ms=blink_ms):
+        if not (min_trim_ms <= seg_start <= max_trim_ms):
+            continue
+        if seg_end is not None:
+            if seg_end >= raw_wake_ms - blink_ms and active_closed >= min_act_ms:
+                return (seg_start, True)
+        else:
+            open_ms = active_closed + max(0, raw_wake_ms - (open_since if open_since is not None else seg_start))
+            if open_ms >= min_act_ms:
+                return (seg_start, False)
+    return None
+
+
+def _has_long_still_sleep_run(
+    by_min: dict[int, dict[str, Any]],
+    mot1hz: dict[int, dict[str, Any]],
+    start_min: int,
+    end_min: int,
+    sleep_hr_med: float,
+    *,
+    min_run: int = 25,
+) -> bool:
+    """Guard unpaired open screen_on against a missed SCREEN_OFF broadcast followed by genuine deep sleep."""
+    run = 0
+    for m in range(start_min, end_min):
+        r = by_min.get(m)
+        if r is None:
+            run = 0
+            continue
+        m1 = mot1hz.get(m)
+        moved_1hz = bool(
+            m1 and (float(m1.get("activePct") or 0.0) >= 0.15 or float(m1.get("maxBoutSec") or 0.0) >= 8.0)
+        )
+        hr = int(r["heart_rate"]) if r.get("heart_rate") else None
+        is_deep_still = (
+            int(r.get("steps") or 0) == 0
+            and int(r.get("raw_intensity") or 0) == 0
+            and int(r.get("raw_kind") or 0) == 7
+            and not moved_1hz
+            and (hr is None or hr <= sleep_hr_med + 1.0)
+        )
+        run = run + 1 if is_deep_still else 0
+        if run >= min_run:
+            return True
+    return False
+
+
 def detect_calibrated_boundaries(
     store: HealthRawStore,
     device_id: str,
@@ -138,6 +264,8 @@ def detect_calibrated_boundaries(
     v6_highfreq: dict[str, Any] | None = None,
     phone_screen_off_ms: int | None = None,
     phone_screen_on_ms: int | None = None,
+    phone_screen_wake_trim_ms: int | None = None,
+    phone_screen_wake_trim_paired: bool = True,
 ) -> dict[str, Any]:
     """Scan persisted minute telemetry (+ optional v6 1Hz motion) before/after raw bounds for missed sleep."""
     lo_ms = raw_start_ms - max_onset_extend_min * 60_000
@@ -256,11 +384,21 @@ def detect_calibrated_boundaries(
                 break
 
     # Walk forward from raw_wake_ms while user stays worn & completely motionless at low HR
-    # Never extend past verified phone screen-on (including screen already ON right before raw_wake_ms),
-    # unworn band (`is_worn == 0`), or v6 1Hz active movement.
+    # First trim backward if sustained phone screen usage started before raw_wake_ms (bed phone scrolling).
+    # Otherwise never extend past verified phone screen-on, unworn band (`is_worn == 0`), or v6 1Hz movement.
     best_wake_min = raw_wake_ms // 60_000
     max_allowed_min = hi_ms // 60_000
-    if phone_screen_on_ms is not None:
+    trimmed_by_screen = False
+    if phone_screen_wake_trim_ms is not None:
+        trim_min = int(phone_screen_wake_trim_ms) // 60_000
+        if best_start_min + 25 <= trim_min < best_wake_min:
+            if phone_screen_wake_trim_paired or not _has_long_still_sleep_run(
+                by_min, mot1hz, trim_min + 5, best_wake_min, sleep_hr_med
+            ):
+                best_wake_min = trim_min
+                max_allowed_min = best_wake_min
+                trimmed_by_screen = True
+    if not trimmed_by_screen and phone_screen_on_ms is not None:
         sc_on = int(phone_screen_on_ms)
         if (raw_wake_ms - 90 * 60_000) <= sc_on < raw_wake_ms:
             max_allowed_min = best_wake_min
@@ -1278,6 +1416,7 @@ def apply_sleep_calibration(
         screen_on_ms = _first_phone_screen_on_after(
             timeline_dir, orig_wake, orig_wake + 60 * 60_000
         )
+        wake_trim = _sustained_pre_wake_screen_on(timeline_dir, orig_start, orig_wake)
         det = detect_calibrated_boundaries(
             store,
             device_id,
@@ -1286,6 +1425,8 @@ def apply_sleep_calibration(
             v6_highfreq=v6_hf,
             phone_screen_off_ms=screen_off_ms,
             phone_screen_on_ms=screen_on_ms,
+            phone_screen_wake_trim_ms=wake_trim[0] if wake_trim else None,
+            phone_screen_wake_trim_paired=wake_trim[1] if wake_trim else True,
         )
         eff_start = int(new_start_ts_ms) if new_start_ts_ms is not None else int(det["startTsMs"])
         eff_wake = int(new_wakeup_ts_ms) if new_wakeup_ts_ms is not None else int(det["wakeupTsMs"])
@@ -1300,14 +1441,14 @@ def apply_sleep_calibration(
     hrv_rows = store.list_hrv_samples(device_id, since_ms=eff_start - 1, limit=500)
     in_sleep_hrv = [h for h in hrv_rows if eff_start <= int(h["ts_ms"]) <= eff_wake]
     hrv_vals = [int(h["hrv_ms"]) for h in in_sleep_hrv if h.get("hrv_ms") and 1 <= int(h["hrv_ms"]) <= 250]
-    boundaries_expanded = eff_start < orig_start or eff_wake > orig_wake
+    boundaries_changed = eff_start != orig_start or eff_wake != orig_wake
     orig_has_full_hrv = (
         orig.get("hrv_avg") is not None
         and orig.get("hrv_min") is not None
         and orig.get("hrv_max") is not None
         and int(orig["hrv_max"]) > int(orig["hrv_min"])
     )
-    if not boundaries_expanded and orig_has_full_hrv:
+    if not boundaries_changed and orig_has_full_hrv:
         hrv_avg = int(orig["hrv_avg"])
         hrv_min = int(orig["hrv_min"])
         hrv_max = int(orig["hrv_max"])
@@ -1343,7 +1484,7 @@ def apply_sleep_calibration(
                 if (t_b - t_a) >= 10 * 60_000:
                     has_long_fw_awake = True
                     break
-        sig_boundary_shift = (orig_start - eff_start) >= 5 * 60_000 or (eff_wake - orig_wake) >= 5 * 60_000
+        sig_boundary_shift = abs(orig_start - eff_start) >= 5 * 60_000 or abs(eff_wake - orig_wake) >= 5 * 60_000
         if not fw_stages or sig_boundary_shift:
             eff_mode = "reconstruct"
         elif prefer_self_algorithm and (ibi_cov >= 25 or hr_act_cov >= 30):
@@ -1444,6 +1585,141 @@ def apply_sleep_calibration(
     }
 
 
+def _find_active_algo_calibration_baseline(
+    store: HealthRawStore,
+    device_id: str,
+    cal_start_ms: int,
+    cal_wake_ms: int,
+) -> dict[str, Any] | None:
+    """Return the active (non-reverted) raw firmware baseline behind an `algo_calibrated` session."""
+    with store.connect() as conn:
+        row = conn.execute(
+            """
+            SELECT id, created_at, prev_sessions_json
+            FROM sleep_calibration_history
+            WHERE device_id = ?
+              AND calibrated_start_ms = ?
+              AND calibrated_wake_ms = ?
+              AND reverted_at IS NULL
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (device_id, int(cal_start_ms), int(cal_wake_ms)),
+        ).fetchone()
+    if row is None:
+        return None
+    try:
+        prev_sessions = json.loads(row["prev_sessions_json"] or "[]")
+    except (json.JSONDecodeError, TypeError):
+        return None
+    if not isinstance(prev_sessions, list) or len(prev_sessions) != 1 or not isinstance(prev_sessions[0], dict):
+        return None
+    ps = prev_sessions[0]
+    if str(ps.get("source") or "") in ("manual_calibrated", "algo_calibrated"):
+        return None
+    orig_st = int(ps.get("start_ts_ms") or 0)
+    orig_wk = int(ps.get("wakeup_ts_ms") or (orig_st + int(ps.get("total_min") or 0) * 60_000))
+    if orig_st <= 0 or orig_wk <= orig_st:
+        return None
+    try:
+        created_ts = datetime.fromisoformat(str(row["created_at"]).replace("Z", "+00:00")).timestamp()
+    except (ValueError, TypeError):
+        created_ts = 0.0
+    return {"cal_id": int(row["id"]), "created_ts": created_ts, "orig_start": orig_st, "orig_wake": orig_wk}
+
+
+def _has_sufficient_cardiac_coverage(
+    store: HealthRawStore,
+    device_id: str,
+    st_ms: int,
+    wk_ms: int,
+    v6_hf: dict[str, Any],
+) -> bool:
+    """Return True when minute HR or high-SQI v6 IBI coverage suffices for physiological stage decoding."""
+    span_min = max(0, int(round((wk_ms - st_ms) / 60_000.0)))
+    if span_min < 25:
+        return False
+    act_rows, _ = store.get_activity_window(device_id, st_ms, wk_ms)
+    st_m, wk_m = st_ms // 60_000, wk_ms // 60_000
+    hr_act_cov = sum(1 for r in act_rows if r.get("heart_rate") and 35 <= int(r["heart_rate"]) <= 140)
+    ibi_sqi_cov = sum(
+        1
+        for m, v in (v6_hf.get("ibiByMin") or {}).items()
+        if st_m <= m < wk_m and float(v.get("sqi", 1.0)) >= 0.35
+    )
+    return hr_act_cov >= max(15, int(span_min * 0.45)) or ibi_sqi_cov >= max(15, int(span_min * 0.30))
+
+
+def _v6_arrived_after_calibration(
+    v6_hf: dict[str, Any],
+    created_ts: float,
+    start_ms: int,
+    wake_ms: int,
+) -> bool:
+    """Return True when an overlapping v6 high-frequency file arrived after the session was calibrated."""
+    latest_mtime = v6_hf.get("latestFileMtime")
+    if latest_mtime is None or created_ts <= 0.0:
+        return False
+    if not (created_ts + 2.0 < float(latest_mtime) <= time.time() + 5.0):
+        return False
+    st_m, wk_m = start_ms // 60_000, wake_ms // 60_000
+    ibi_cov = sum(
+        1 for m, v in (v6_hf.get("ibiByMin") or {}).items() if st_m <= m < wk_m and float(v.get("sqi", 1.0)) >= 0.35
+    )
+    mot_cov = sum(1 for m in (v6_hf.get("motion1hzByMin") or {}) if st_m <= m < wk_m)
+    return ibi_cov >= 15 or mot_cov >= 30
+
+
+def _maybe_recalibrate_algo_session(
+    store: HealthRawStore,
+    device_id: str,
+    *,
+    tz: ZoneInfo,
+    eff_raw_bin_dir: Path,
+    cur_st: int,
+    cur_wk: int,
+) -> dict[str, Any] | None:
+    """Re-evaluate an `algo_calibrated` session from its raw baseline when late screen or v6 evidence arrives."""
+    base = _find_active_algo_calibration_baseline(store, device_id, cur_st, cur_wk)
+    if base is None:
+        return None
+    orig_st, orig_wk = int(base["orig_start"]), int(base["orig_wake"])
+    v6_hf = load_v6_highfreq_for_window(eff_raw_bin_dir, orig_st - 5400_000, orig_wk + 3600_000)
+    if not _has_sufficient_cardiac_coverage(store, device_id, orig_st, orig_wk, v6_hf):
+        return None
+    timeline_dir = store.db_path.parent
+    screen_off_ms = _last_phone_screen_off_before(timeline_dir, orig_st - 90 * 60_000, orig_st)
+    screen_on_ms = _first_phone_screen_on_after(timeline_dir, orig_wk, orig_wk + 60 * 60_000)
+    wake_trim = _sustained_pre_wake_screen_on(timeline_dir, orig_st, orig_wk)
+    det = detect_calibrated_boundaries(
+        store,
+        device_id,
+        raw_start_ms=orig_st,
+        raw_wake_ms=orig_wk,
+        v6_highfreq=v6_hf,
+        phone_screen_off_ms=screen_off_ms,
+        phone_screen_on_ms=screen_on_ms,
+        phone_screen_wake_trim_ms=wake_trim[0] if wake_trim else None,
+        phone_screen_wake_trim_paired=wake_trim[1] if wake_trim else True,
+    )
+    new_st, new_wk = int(det["startTsMs"]), int(det["wakeupTsMs"])
+    bounds_changed = abs(new_st - cur_st) >= 3 * 60_000 or abs(new_wk - cur_wk) >= 3 * 60_000
+    v6_fresh = _v6_arrived_after_calibration(v6_hf, float(base["created_ts"]), new_st, new_wk)
+    if not bounds_changed and not v6_fresh:
+        return None
+    store.revert_sleep_calibration(device_id, int(base["cal_id"]))
+    return apply_sleep_calibration(
+        store,
+        device_id,
+        tz=tz,
+        raw_start_ts_ms=orig_st,
+        mode="auto",
+        raw_bin_dir=eff_raw_bin_dir,
+        source_label="algo_calibrated",
+        prefer_self_algorithm=True,
+    )
+
+
 def auto_calibrate_recent_sleep_sessions(
     store: HealthRawStore,
     device_id: str,
@@ -1453,10 +1729,14 @@ def auto_calibrate_recent_sleep_sessions(
     lookback_hours: float = 36.0,
     settle_min: int = 5,
     now_ms: int | None = None,
+    allow_recalibrate_algo: bool = True,
 ) -> list[dict[str, Any]]:
     """Automatically run our PSG-calibrated HMM + 1 Hz + 10 ms IBI sleep engine on newly ingested raw sessions.
 
-    - Never overwrites existing `manual_calibrated` or `algo_calibrated` sessions.
+    - Never overwrites existing `manual_calibrated` sessions.
+    - When `allow_recalibrate_algo=True`, re-evaluates recent `algo_calibrated` sessions from their
+      lossless pre-calibration firmware baseline if late-arriving phone screen events change boundaries
+      by >= 3 min or a newer `SleepDetails v6` high-frequency archive arrives.
     - Waits until `wakeup_ts_ms` is at least `settle_min` in the past and sufficient minute activity
       or `SleepDetails v6` high-frequency evidence is present in the store.
     - Always snapshots pre-calibration state into `sleep_calibration_history` (lossless rollback) and
@@ -1465,21 +1745,23 @@ def auto_calibrate_recent_sleep_sessions(
     cur_ms = int(datetime.now(timezone.utc).timestamp() * 1000) if now_ms is None else int(now_ms)
     since_ms = cur_ms - int(float(lookback_hours) * 3600_000)
     settle_cutoff_ms = cur_ms - max(0, int(settle_min)) * 60_000
+    excluded_sources = ("manual_calibrated",) if allow_recalibrate_algo else ("manual_calibrated", "algo_calibrated")
+    placeholders = ",".join("?" for _ in excluded_sources)
 
     with store.connect() as conn:
         candidates = [
             dict(r)
             for r in conn.execute(
-                """
+                f"""
                 SELECT start_ts_ms, wakeup_ts_ms, total_min, source
                 FROM sleep_sessions
                 WHERE device_id = ?
                   AND COALESCE(wakeup_ts_ms, start_ts_ms) >= ?
                   AND COALESCE(wakeup_ts_ms, start_ts_ms) <= ?
-                  AND source NOT IN ('manual_calibrated', 'algo_calibrated')
+                  AND source NOT IN ({placeholders})
                 ORDER BY start_ts_ms ASC
                 """,
-                (device_id, since_ms, settle_cutoff_ms),
+                (device_id, since_ms, settle_cutoff_ms, *excluded_sources),
             ).fetchall()
         ]
 
@@ -1488,26 +1770,17 @@ def auto_calibrate_recent_sleep_sessions(
     for cand in candidates:
         st_ms = int(cand["start_ts_ms"])
         wk_ms = int(cand["wakeup_ts_ms"] or (st_ms + int(cand.get("total_min") or 0) * 60_000))
-        span_min = max(0, int(round((wk_ms - st_ms) / 60_000.0)))
-        if span_min < 25:
-            continue
-        act_rows, _ = store.get_activity_window(device_id, st_ms, wk_ms)
-        v6_hf = load_v6_highfreq_for_window(eff_raw_bin_dir, st_ms, wk_ms)
-        st_m = st_ms // 60_000
-        wk_m = wk_ms // 60_000
-        hr_act_cov = sum(
-            1 for r in act_rows if r.get("heart_rate") and 35 <= int(r["heart_rate"]) <= 140
-        )
-        ibi_sqi_cov = sum(
-            1
-            for m, v in (v6_hf.get("ibiByMin") or {}).items()
-            if st_m <= m < wk_m and float(v.get("sqi", 1.0)) >= 0.35
-        )
-        # Gate auto-calibration on verified CARDIAC coverage (valid minute HR or high-SQI v6 IBI);
-        # 1Hz motion alone (e.g. when PPG slipped to sqi=0.0) cannot distinguish DEEP/LIGHT/REM.
-        if hr_act_cov < max(15, int(span_min * 0.45)) and ibi_sqi_cov < max(15, int(span_min * 0.30)):
-            continue
         try:
+            if str(cand.get("source") or "") == "algo_calibrated":
+                recal = _maybe_recalibrate_algo_session(
+                    store, device_id, tz=tz, eff_raw_bin_dir=eff_raw_bin_dir, cur_st=st_ms, cur_wk=wk_ms
+                )
+                if recal is not None:
+                    results.append(recal)
+                continue
+            v6_hf = load_v6_highfreq_for_window(eff_raw_bin_dir, st_ms, wk_ms)
+            if not _has_sufficient_cardiac_coverage(store, device_id, st_ms, wk_ms, v6_hf):
+                continue
             res = apply_sleep_calibration(
                 store,
                 device_id,

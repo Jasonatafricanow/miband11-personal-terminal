@@ -84,11 +84,11 @@ from .memory_governance import (
     rollback_action_proposal,
 )
 from .mobile_bridge import (
-    append_mobile_timeline_events,
     build_day_activity_timeline,
     export_health_connect_delta,
     ingest_garmin_fit_upload,
     ingest_mobile_raw_bins,
+    ingest_mobile_timeline_events,
     proxy_mobile_rpk_command,
     read_mobile_artifact_json,
     record_mobile_command_result,
@@ -1075,7 +1075,7 @@ class _ConsoleHandlerBase(JsonHttpHandlerMixin):
             return True
         if path == "/api/mobile/timeline/events":
             evs = body.get("events") if isinstance(body.get("events"), list) else [body]
-            self._send_json(200, append_mobile_timeline_events(self.config, evs))
+            self._send_json(200, ingest_mobile_timeline_events(self.store, self.config, evs))
             return True
         return False
 

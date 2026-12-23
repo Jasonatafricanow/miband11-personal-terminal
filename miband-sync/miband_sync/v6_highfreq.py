@@ -632,6 +632,7 @@ def load_v6_highfreq_for_window(
         "ibiBlockCount": 0,
         "motionBlockCount": 0,
         "clockScaleRatio": 1.0,
+        "latestFileMtime": None,
     }
     if not raw_bin_dir:
         return empty
@@ -644,10 +645,12 @@ def load_v6_highfreq_for_window(
     collected_ibi_blocks: list[tuple[int, bytes]] = []
     collected_mot_blocks: list[tuple[int, bytes]] = []
     files_scanned = 0
+    latest_mtime: float | None = None
 
     for fp in sorted(rdir.glob("*_00_08_01_v6*.bin")):
         try:
             raw = fp.read_bytes()
+            fp_mtime = fp.stat().st_mtime
         except OSError:
             continue
         f_ibi, f_mot = _extract_v6_raw_blocks(raw)
@@ -656,6 +659,8 @@ def load_v6_highfreq_for_window(
         ov_mot = [(ts, pl) for ts, pl in f_mot if (ts + 650) >= lo_s and ts <= hi_s]
         if ov_ibi or ov_mot:
             files_scanned += 1
+            if latest_mtime is None or fp_mtime > latest_mtime:
+                latest_mtime = fp_mtime
             collected_ibi_blocks.extend(ov_ibi)
             collected_mot_blocks.extend(ov_mot)
 
@@ -685,4 +690,5 @@ def load_v6_highfreq_for_window(
         "ibiBlockCount": len(dedup_ibi_blocks),
         "motionBlockCount": len(dedup_mot_blocks),
         "clockScaleRatio": clock_ratio,
+        "latestFileMtime": latest_mtime,
     }
