@@ -33,11 +33,16 @@ Stock wearable apps lock raw sensor files behind vendor clouds, omit sleep stage
 | **`<3 h` naps output zero stages; micro-arousals over-count wake** | Unlocks hidden stock `SleepDetails v6` **1 Hz 2-bit wrist motion** + **beat-to-beat IBI** at zero extra battery drain (`sleep_calibrator.py` v2.1 + 1-command `--revert`) | Recovers `<3 h` blank naps (`150m → 195m`), cuts fake wakefulness (`113m → 6m`), converges v1 over-inflated deep sleep (`40.8% → 19.2%`) |
 | **Blood oxygen burns battery (`mode=2`) or misses illness** | Dual-tier adaptive `SmartSpo2Scheduler` (`smart_spo2.py`): power-saving normal tier (`3 h` awake / `2.5 h` sleep) + **zero-drain 4-signal early illness auto-escalation** (`60 m / 45 m`) + 15-min low-SpO2 retest | `< 1%/day` normal SpO2 cost; extracts nocturnal breathing rate (`~0.8 breaths/min` MAE) from existing sleep IBI at zero extra LED drain |
 | **No safe local interface for AI health agents** | Zero-dependency **3-tool MCP server (`miband-mcp`)** with owner-token-gated memory admission, physical rollback (`/v1/memory/purge`), and 6-layer safety guardrails | 1-command offline closed-loop demo proves sleep-block → memory-grounded alert → cooldown → writeback |
-| **Closed wrist UI & weak outdoor workout analytics** | Pure-Python Lua/LVGL WatchFace V2 compiler + 4 built-in Vela wrist apps + Kalman-RTS/ZUPT GPS denoising + peer-reviewed sports science engine (`pro_sports.py`) | `< 1,750 B` interconnect budget enforced; `187` offline Python unit tests + Kotlin/ESM protocol suites |
+| **Closed wrist UI & weak outdoor workout analytics** | Pure-Python Lua/LVGL WatchFace V2 compiler + 4 built-in Vela wrist apps + Kalman-RTS/ZUPT GPS denoising + peer-reviewed sports science engine (`pro_sports.py`) | `< 1,750 B` interconnect budget enforced; `198` offline Python unit tests + Kotlin/ESM protocol suites |
 
 ---
 
 ## Try the Full Closed-Loop Demo in 1 Command (Zero Hardware, Zero API Keys)
+
+<p align="center">
+  <img src="docs/screenshots/closed-loop-demo.gif" width="840" alt="Live JSON-RPC 2.0 closed-loop demo: sleep guardrail block, EWMA anomaly detection, awake desk-stress alert, cooldown suppression, and MR-Mem recall">
+</p>
+<p align="center"><sub>Captured from <code>python scripts/demo_agent_closed_loop.py</code>: 100% local MCP JSON-RPC 2.0 closed loop proving sleep guardrail block → EWMA anomaly detection → memory-grounded wrist alert → cooldown suppression → MR-Mem recall.</sub></p>
 
 ```bash
 git clone https://github.com/Jasonatafricanow/miband11-personal-terminal.git
@@ -47,7 +52,7 @@ python scripts/demo_agent_closed_loop.py
 
 The script synthesizes a 14-day baseline + HRV-drop stress day, boots local protocol-compatible stubs for MR-Mem TrueSpan and Statebar-MCP, and executes real **MCP JSON-RPC 2.0** calls proving: **sleep guardrail block → awake desk-stress alert using recalled memory → cooldown suppression → receipt writeback & recall** (plus `agentSelfApproveBlocked=True`).
 
-Run the full offline Python test suite (`187 passed`):
+Run the full offline Python test suite (`198 passed`):
 
 ```bash
 cd miband-sync
@@ -104,7 +109,7 @@ flowchart LR
 
 | Dimension | Verified Evidence | Explicit Limitations |
 | :--- | :--- | :--- |
-| **Automated Tests** | **`187 passed`** (`miband-sync/tests/`) + Kotlin `android-bridge/` golden vectors + `rpk-shared/` ESM checks | Author-run CI & internal fresh-context AI self-review cycles; **not an external third-party audit** |
+| **Automated Tests** | **`198 passed`** (`miband-sync/tests/`) + Kotlin `android-bridge/` golden vectors + `rpk-shared/` ESM checks | Author-run CI & internal fresh-context AI self-review cycles; **not an external third-party audit** |
 | **Clinical PSG Benchmarks** | Reproducible offline LOSO scripts on **49 clinical PSG recordings (305.4 h)** ([Walch](scripts/eval_walch_psg.py) + [SLPDB](scripts/eval_slpdb_psg.py)) | Offline public datasets lack simultaneous wrist motion + beat-to-beat IBI; zero-training `sleep_calibrator.py` is not a clinical PSG replacement |
 | **Hardware Scope** | Verified live on physical **Mi Band 11 (`4.100.161`)** + Linux NAS + Android 15 phone | Calibrated specifically for Mi Band 11 (`4.100.161`, N=1 longitudinal tuning); future stock OTA updates could alter undocumented binary layouts |
 | **Physical Hardware Limits** | No built-in GNSS/gyro (on-demand phone GPS or planned 10 Hz pod); SpO2 `mode=2` sticky red LED mitigated by dual-side close + `stuck_all_day_guard`; `2 KB` interconnect cap enforced `< 1,750 B` | Clean 48–72 h OTA-free phone-master battery baseline under `v2.5.0` is scheduled next; `HomeHub-Android` app repo remains private until release-ready |
@@ -113,7 +118,7 @@ flowchart LR
 
 ## Repository Map & Deep-Dive Docs
 
-- `miband-sync/` — Python backend (SPPv2 daemon & failover, Sleep v2.1 calibrator, `smart_spo2.py` adaptive blood oxygen, `miband-mcp` 3-tool server & memory governance, 8-year vault merger, `pro_sports.py`, WatchFace V2 compiler, NAS web console `:8788`, `187` pytest tests)
+- `miband-sync/` — Python backend (SPPv2 daemon & failover, Sleep v2.1 calibrator, `smart_spo2.py` adaptive blood oxygen, `miband-mcp` 3-tool server & memory governance, 8-year vault merger, `pro_sports.py`, WatchFace V2 compiler, NAS web console `:8788`, `198` pytest tests)
 - `android-bridge/` — Zero-dependency pure-Kotlin SPPv2 protocol library (reusable in any Android app)
 - `band-{health,workbench,focus,football}-rpk/` & `rpk-shared/` — 4 built-in Vela wrist apps & shared interconnect library
 - `scripts/` — `demo_agent_closed_loop.py` · `eval_walch_psg.py` · `eval_slpdb_psg.py` · `render_showcase.py`
