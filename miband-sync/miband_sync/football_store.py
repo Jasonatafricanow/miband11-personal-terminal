@@ -6,7 +6,6 @@ import hashlib
 import json
 import logging
 import math
-import re
 import sqlite3
 import statistics
 import struct
@@ -20,6 +19,88 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from .football_geo import (
+    HSR_SPEED_MPS as HSR_SPEED_MPS,
+)
+from .football_geo import (
+    MAX_HUMAN_ACCEL_MPS2 as MAX_HUMAN_ACCEL_MPS2,
+)
+from .football_geo import (
+    MAX_HUMAN_SPEED_MPS as MAX_HUMAN_SPEED_MPS,
+)
+from .football_geo import (
+    MOVING_SPEED_MPS as MOVING_SPEED_MPS,
+)
+from .football_geo import (
+    SMALL_SIDED_ACCEL_MPS2 as SMALL_SIDED_ACCEL_MPS2,
+)
+from .football_geo import (
+    SMALL_SIDED_HSR_SPEED_MPS as SMALL_SIDED_HSR_SPEED_MPS,
+)
+from .football_geo import (
+    SMALL_SIDED_PITCH_MAX_LEN_M as SMALL_SIDED_PITCH_MAX_LEN_M,
+)
+from .football_geo import (
+    SMALL_SIDED_SPRINT_SPEED_MPS as SMALL_SIDED_SPRINT_SPEED_MPS,
+)
+from .football_geo import (
+    SPRINT_SPEED_MPS as SPRINT_SPEED_MPS,
+)
+from .football_geo import (
+    _apply_pitch_calibration_metadata as _apply_pitch_calibration_metadata,
+)
+from .football_geo import (
+    _bannister_trimp as _bannister_trimp,
+)
+from .football_geo import (
+    _calc_hr_zones as _calc_hr_zones,
+)
+from .football_geo import (
+    _compute_match_burnout,
+    _infer_computed_pitch_mode,
+)
+from .football_geo import (
+    _edwards_load as _edwards_load,
+)
+from .football_geo import (
+    _estimate_pitch_geometry as _estimate_pitch_geometry,
+)
+from .football_geo import (
+    _ewma_7_28 as _ewma_7_28,
+)
+from .football_geo import (
+    _gcj_transform_lat as _gcj_transform_lat,
+)
+from .football_geo import (
+    _gcj_transform_lon as _gcj_transform_lon,
+)
+from .football_geo import (
+    _haversine_m as _haversine_m,
+)
+from .football_geo import (
+    _metabolic_power_wkg as _metabolic_power_wkg,
+)
+from .football_geo import (
+    _rewrite_summary_coverage as _rewrite_summary_coverage,
+)
+from .football_geo import (
+    _rewrite_summary_metrics as _rewrite_summary_metrics,
+)
+from .football_geo import (
+    _rewrite_summary_pitch_mode as _rewrite_summary_pitch_mode,
+)
+from .football_geo import (
+    generate_demo_gpx_bytes as generate_demo_gpx_bytes,
+)
+from .football_geo import (
+    is_in_china as is_in_china,
+)
+from .football_geo import (
+    project_pitch_heatmap_and_coverage as project_pitch_heatmap_and_coverage,
+)
+from .football_geo import (
+    wgs84_to_gcj02 as wgs84_to_gcj02,
+)
 from .raw_store import HealthRawStore
 
 logger = logging.getLogger("miband_sync.football_store")
@@ -105,254 +186,8 @@ CREATE TABLE IF NOT EXISTS pitch_presets (
 );
 """
 
-MAX_HUMAN_SPEED_MPS = 10.6
-MAX_HUMAN_ACCEL_MPS2 = 5.8
-HSR_SPEED_MPS = 4.17
-SPRINT_SPEED_MPS = 5.50
-SMALL_SIDED_PITCH_MAX_LEN_M = 52.0    # 5v5/6v6 small-sided pitches (<52m); 7v7/8v8/11v11 >=52m
-SMALL_SIDED_HSR_SPEED_MPS = 3.61      # 13.0 km/h for 5v5/6v6 small-sided pitches (<52m)
-SMALL_SIDED_SPRINT_SPEED_MPS = 4.58   # 16.5 km/h for 5v5/6v6 small-sided pitches (<52m)
-SMALL_SIDED_ACCEL_MPS2 = 1.60         # 1.6 m/s^2 for tight-space bursts
-MOVING_SPEED_MPS = 1.20
-
-_GCJ_A = 6378245.0
-_GCJ_EE = 0.00669342162296594323
-
-
-def is_in_china(lat: float, lon: float) -> bool:
-    return 72.004 <= lon <= 137.8347 and 0.8293 <= lat <= 55.8271
-
-
-def _gcj_transform_lat(x: float, y: float) -> float:
-    ret = -100.0 + 2.0 * x + 3.0 * y + 0.2 * y * y + 0.1 * x * y + 0.2 * math.sqrt(abs(x))
-    ret += (20.0 * math.sin(6.0 * x * math.pi) + 20.0 * math.sin(2.0 * x * math.pi)) * 2.0 / 3.0
-    ret += (20.0 * math.sin(y * math.pi) + 40.0 * math.sin(y / 3.0 * math.pi)) * 2.0 / 3.0
-    ret += (160.0 * math.sin(y / 12.0 * math.pi) + 320.0 * math.sin(y * math.pi / 30.0)) * 2.0 / 3.0
-    return ret
-
-
-def _gcj_transform_lon(x: float, y: float) -> float:
-    ret = 300.0 + x + 2.0 * y + 0.1 * x * x + 0.1 * x * y + 0.1 * math.sqrt(abs(x))
-    ret += (20.0 * math.sin(6.0 * x * math.pi) + 20.0 * math.sin(2.0 * x * math.pi)) * 2.0 / 3.0
-    ret += (20.0 * math.sin(x * math.pi) + 40.0 * math.sin(x / 3.0 * math.pi)) * 2.0 / 3.0
-    ret += (150.0 * math.sin(x / 12.0 * math.pi) + 300.0 * math.sin(x / 30.0 * math.pi)) * 2.0 / 3.0
-    return ret
-
-
-def wgs84_to_gcj02(lat: float, lon: float) -> tuple[float, float]:
-    """Convert raw GPS WGS-84 coordinates into China GCJ-02 (Mars) coordinates for Gaode/Tencent tiles."""
-    if not is_in_china(lat, lon):
-        return (lat, lon)
-    dlat = _gcj_transform_lat(lon - 105.0, lat - 35.0)
-    dlon = _gcj_transform_lon(lon - 105.0, lat - 35.0)
-    radlat = lat / 180.0 * math.pi
-    magic = math.sin(radlat)
-    magic = 1.0 - _GCJ_EE * magic * magic
-    sqrtmagic = math.sqrt(magic)
-    dlat = (dlat * 180.0) / ((_GCJ_A * (1.0 - _GCJ_EE)) / (magic * sqrtmagic) * math.pi)
-    dlon = (dlon * 180.0) / (_GCJ_A / sqrtmagic * math.cos(radlat) * math.pi)
-    return (lat + dlat, lon + dlon)
-
-
-def _estimate_pitch_geometry(xy_pts: list[tuple[float, float]]) -> tuple[float, float, float, float, float]:
-    """Estimate pitch center (dx, dy), length_m, width_m, and orientation angle (deg CCW from East) via 2D PCA."""
-    if len(xy_pts) < 10:
-        return (0.0, 0.0, 62.0, 42.0, 0.0)
-    mx = sum(p[0] for p in xy_pts) / len(xy_pts)
-    my = sum(p[1] for p in xy_pts) / len(xy_pts)
-    sxx = sum((p[0] - mx) ** 2 for p in xy_pts) / len(xy_pts)
-    syy = sum((p[1] - my) ** 2 for p in xy_pts) / len(xy_pts)
-    sxy = sum((p[0] - mx) * (p[1] - my) for p in xy_pts) / len(xy_pts)
-    angle_rad = 0.5 * math.atan2(2.0 * sxy, sxx - syy)
-    cos_a, sin_a = math.cos(angle_rad), math.sin(angle_rad)
-    us = sorted((p[0] - mx) * cos_a + (p[1] - my) * sin_a for p in xy_pts)
-    vs = sorted(-(p[0] - mx) * sin_a + (p[1] - my) * cos_a for p in xy_pts)
-    lo_i = max(0, int(len(us) * 0.02))
-    hi_i = min(len(us) - 1, int(len(us) * 0.98))
-    u_lo, u_hi = us[lo_i], us[hi_i]
-    v_lo, v_hi = vs[lo_i], vs[hi_i]
-    # Add small touchline buffer (players rarely stand right on both lines simultaneously)
-    raw_len = (u_hi - u_lo) + 4.0
-    raw_wid = (v_hi - v_lo) + 4.0
-    if raw_wid > raw_len:
-        raw_len, raw_wid = raw_wid, raw_len
-        angle_rad += math.pi / 2.0
-    angle_deg = math.degrees(angle_rad)
-    while angle_deg > 90.0:
-        angle_deg -= 180.0
-    while angle_deg <= -90.0:
-        angle_deg += 180.0
-    pitch_len = round(max(34.0, min(110.0, raw_len)), 1)
-    pitch_wid = round(max(22.0, min(74.0, raw_wid)), 1)
-    # Re-center on midpoints of robust bounding box
-    u_mid = 0.5 * (u_lo + u_hi)
-    v_mid = 0.5 * (v_lo + v_hi)
-    dx = round(mx + u_mid * cos_a - v_mid * sin_a, 2)
-    dy = round(my + u_mid * sin_a + v_mid * cos_a, 2)
-    return (dx, dy, pitch_len, pitch_wid, round(angle_deg, 1))
-
-
-def project_pitch_heatmap_and_coverage(
-    track_xy: list[list[float]],
-    *,
-    pitch_dx_m: float,
-    pitch_dy_m: float,
-    pitch_len_m: float,
-    pitch_wid_m: float,
-    pitch_rot_deg: float,
-    cols: int = 15,
-    rows: int = 10,
-) -> tuple[list[list[float]], float, int]:
-    """Project local ENU track points onto calibrated pitch rectangle; returns (heatmap, coverage_pct, covered_area_m2)."""
-    grid = [[0.0 for _ in range(cols)] for _ in range(rows)]
-    visited = [[False for _ in range(cols)] for _ in range(rows)]
-    if not track_xy or pitch_len_m <= 1.0 or pitch_wid_m <= 1.0:
-        return (grid, 0.0, 0)
-
-    rad = math.radians(pitch_rot_deg)
-    cos_a, sin_a = math.cos(rad), math.sin(rad)
-    half_l = pitch_len_m / 2.0
-    half_w = pitch_wid_m / 2.0
-
-    def _to_uv(x: float, y: float) -> tuple[float, float]:
-        rx, ry = x - pitch_dx_m, y - pitch_dy_m
-        return (rx * cos_a + ry * sin_a, -rx * sin_a + ry * cos_a)
-
-    prev_uv: tuple[float, float] | None = None
-    for pt in track_xy:
-        u, v = _to_uv(float(pt[0]), float(pt[1]))
-        # Rasterize short segments between consecutive samples so sprints don't skip cells
-        if prev_uv is not None:
-            du, dv = u - prev_uv[0], v - prev_uv[1]
-            seg_len = math.hypot(du, dv)
-            if 0.0 < seg_len <= 18.0:
-                steps = max(1, int(seg_len / 2.5))
-                for s in range(1, steps + 1):
-                    iu = prev_uv[0] + du * (s / steps)
-                    iv = prev_uv[1] + dv * (s / steps)
-                    if -half_l <= iu <= half_l and -half_w <= iv <= half_w:
-                        cx = max(0, min(cols - 1, int((iu + half_l) / pitch_len_m * cols)))
-                        cy = max(0, min(rows - 1, int((half_w - iv) / pitch_wid_m * rows)))
-                        visited[cy][cx] = True
-        if -half_l <= u <= half_l and -half_w <= v <= half_w:
-            cx = max(0, min(cols - 1, int((u + half_l) / pitch_len_m * cols)))
-            cy = max(0, min(rows - 1, int((half_w - v) / pitch_wid_m * rows)))
-            grid[cy][cx] += 1.0
-            visited[cy][cx] = True
-        prev_uv = (u, v)
-
-    covered_cells = sum(1 for r in visited for cell in r if cell)
-    cov_pct = round(100.0 * covered_cells / (cols * rows), 1)
-    cov_area = int(round((cov_pct / 100.0) * pitch_len_m * pitch_wid_m))
-
-    smooth = [[0.0 for _ in range(cols)] for _ in range(rows)]
-    for r_i in range(rows):
-        for c_i in range(cols):
-            acc_v, wsum = 0.0, 0.0
-            for dr in (-1, 0, 1):
-                for dc in (-1, 0, 1):
-                    rr, cc = r_i + dr, c_i + dc
-                    if 0 <= rr < rows and 0 <= cc < cols:
-                        w = 2.0 if (dr == 0 and dc == 0) else 0.7
-                        acc_v += grid[rr][cc] * w
-                        wsum += w
-            smooth[r_i][c_i] = acc_v / wsum
-    mx = max((v for row in smooth for v in row), default=1.0) or 1.0
-    heatmap = [[round(v / mx, 3) for v in row] for row in smooth]
-    return (heatmap, cov_pct, cov_area)
-
-
 def _utc_now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-
-
-def _rewrite_summary_coverage(summary: str, cov_pct: float, cov_area: int) -> str:
-    """Keep summary text coverage % and m² strictly synchronized after pitch calibration/preset updates."""
-    if not summary:
-        return summary
-    repl = f"覆盖球场 {cov_pct:.0f}%（{cov_area}m²）"
-    if re.search(r"覆盖球场\s*[\d.]+%（\d+m²）", summary):
-        return re.sub(r"覆盖球场\s*[\d.]+%（\d+m²）", repl, summary)
-    return summary
-
-
-def _rewrite_summary_pitch_mode(summary: str, is_small_sided: bool) -> str:
-    if not summary:
-        return summary
-    mode_tag = "小场模式" if is_small_sided else "标准场"
-    return re.sub(r"(小场模式|标准场)", mode_tag, summary)
-
-
-def _rewrite_summary_metrics(
-    summary: str,
-    *,
-    peak_accel_mps2: float | None = None,
-    hmpd_m: int | None = None,
-    peak_power_wkg: float | None = None,
-) -> str:
-    if not summary:
-        return summary
-    out = summary
-    if peak_accel_mps2 is not None and re.search(r"启动峰值\s*[\d.]+m/s²", out):
-        out = re.sub(r"启动峰值\s*[\d.]+m/s²", f"启动峰值 {float(peak_accel_mps2):.2f}m/s²", out)
-    if hmpd_m is not None and peak_power_wkg is not None and re.search(r"高代谢跑\s*\d+m（峰值\s*[\d.]+W/kg）", out):
-        out = re.sub(
-            r"高代谢跑\s*\d+m（峰值\s*[\d.]+W/kg）",
-            f"高代谢跑 {int(hmpd_m)}m（峰值 {float(peak_power_wkg):.1f}W/kg）",
-            out,
-        )
-    return out
-
-
-def _apply_pitch_calibration_metadata(
-    metabolic: dict[str, Any],
-    summary: str,
-    *,
-    cov_pct: float,
-    cov_area: int,
-    pitch_len_m: float,
-    recomputed: bool = False,
-    prev_pitch_len_m: float | None = None,
-) -> tuple[dict[str, Any], str]:
-    """Synchronize metabolic pitch_mode/thresholds and summary text after pitch calibration or preset apply.
-
-    When `pitch_len_m` crosses the 52m small-sided / full-pitch boundary and mechanical metrics were NOT
-    recomputed (`recomputed=False`), keep the computed `pitch_mode` & thresholds honest (recording
-    `metrics_computed_under_pitch_mode` and `calibrated_pitch_mode` separately) so `max_spd_kmh < sprint_thresh_kmh`
-    can never contradict a stale non-zero `sprints` count.
-    """
-    met = dict(metabolic or {})
-    new_summary = _rewrite_summary_coverage(str(summary or ""), cov_pct, cov_area)
-    if pitch_len_m > 0.0:
-        is_small_cal = pitch_len_m < SMALL_SIDED_PITCH_MAX_LEN_M
-        target_mode = "small_sided" if is_small_cal else "full_pitch"
-        computed_mode = str(met.get("metrics_computed_under_pitch_mode") or met.get("pitch_mode") or "")
-        if not computed_mode and new_summary:
-            if "小场模式" in new_summary:
-                computed_mode = "small_sided"
-            elif "标准场" in new_summary:
-                computed_mode = "full_pitch"
-        if not computed_mode and prev_pitch_len_m is not None and float(prev_pitch_len_m) > 0.0:
-            computed_mode = "small_sided" if float(prev_pitch_len_m) < SMALL_SIDED_PITCH_MAX_LEN_M else "full_pitch"
-        crossed_boundary = bool(computed_mode) and computed_mode != target_mode
-        if met or crossed_boundary:
-            met["calibrated_pitch_len_m"] = round(float(pitch_len_m), 1)
-            met["calibrated_pitch_mode"] = target_mode
-            if recomputed or not crossed_boundary:
-                met["pitch_mode"] = target_mode
-                met["hsr_thresh_kmh"] = round((SMALL_SIDED_HSR_SPEED_MPS if is_small_cal else HSR_SPEED_MPS) * 3.6, 1)
-                met["sprint_thresh_kmh"] = round((SMALL_SIDED_SPRINT_SPEED_MPS if is_small_cal else SPRINT_SPEED_MPS) * 3.6, 1)
-                met["accel_thresh_mps2"] = SMALL_SIDED_ACCEL_MPS2 if is_small_cal else 2.0
-                met["metrics_computed_under_pitch_mode"] = target_mode
-                met["metrics_recomputed"] = bool(recomputed or not crossed_boundary)
-            else:
-                # Boundary crossed without raw track bytes: do NOT overwrite computed thresholds to lie!
-                met["pitch_mode"] = computed_mode
-                met["metrics_computed_under_pitch_mode"] = computed_mode
-                met["metrics_recomputed"] = False
-        if recomputed or not crossed_boundary:
-            new_summary = _rewrite_summary_pitch_mode(new_summary, is_small_cal)
-    return met, new_summary
 
 
 def _match_source_priority(session_id: str, source: str) -> int:
@@ -458,6 +293,32 @@ def archive_raw_track_file(data_dir: Path, raw_bytes: bytes, *, start_ts_ms: int
     return f"raw_sports/{arch_path.name}"
 
 
+def _scale_hr_zones_and_cardio(
+    *,
+    old_zones: dict[str, Any],
+    old_cardio: float,
+    old_avg_hr: float,
+    old_method: str,
+    eff_old_dur: float,
+    new_active: float,
+) -> tuple[dict[str, float], float]:
+    if new_active <= 0.0:
+        return {k: 0.0 for k in old_zones}, 0.0
+    if eff_old_dur > 0.5 and abs(new_active - eff_old_dur) > 0.5:
+        z_scale = new_active / eff_old_dur
+        zones = {k: round(float(v) * z_scale, 1) for k, v in old_zones.items()}
+    else:
+        zones = old_zones
+    if eff_old_dur > 0.5:
+        scaled_cardio = old_cardio * (new_active / eff_old_dur)
+        if "TRIMP" in old_method and scaled_cardio > new_active * 4.37:
+            return zones, round(_bannister_trimp(new_active, old_avg_hr), 1)
+        return zones, round(scaled_cardio, 1)
+    if "TRIMP" in old_method:
+        return zones, round(_bannister_trimp(new_active, old_avg_hr), 1)
+    return zones, round(old_cardio, 1)
+
+
 def _transfer_hr_rescaled(
     target: dict[str, Any],
     donor: dict[str, Any],
@@ -477,36 +338,19 @@ def _transfer_hr_rescaled(
 
     target["avg_hr"] = donor["avg_hr"]
     target["max_hr"] = donor.get("max_hr")
-    # 1) Custom (hr_rest, hr_max) TRIMP is preserved linearly without default-parameter drift.
-    # 2) Valid matches with partial PPG HR validity (old_zones_sum < old_active) are NEVER inflated.
-    # 3) Corrupted rows whose old_zones_sum > old_active * 1.10 (e.g. 47.3 vs 31.9) or TRIMP > 4.37 * active_min are healed.
-    # 4) Zero active_min zeros out both HR zones and cardio_load.
     eff_old_dur = (
         old_zones_sum
         if (old_zones_sum > 0.5 and (old_active <= 0.5 or old_zones_sum > old_active * 1.10))
         else old_active
     )
-    if new_active <= 0.0:
-        target["hr_zones"] = {k: 0.0 for k in old_zones}
-        new_cardio = 0.0
-    else:
-        if eff_old_dur > 0.5 and abs(new_active - eff_old_dur) > 0.5:
-            z_scale = new_active / eff_old_dur
-            target["hr_zones"] = {k: round(float(v) * z_scale, 1) for k, v in old_zones.items()}
-        else:
-            target["hr_zones"] = old_zones
-        if eff_old_dur > 0.5:
-            scaled_cardio = old_cardio * (new_active / eff_old_dur)
-            if "TRIMP" in old_method and scaled_cardio > new_active * 4.37:
-                new_cardio = round(_bannister_trimp(new_active, old_avg_hr), 1)
-            else:
-                new_cardio = round(scaled_cardio, 1)
-        elif "TRIMP" in old_method:
-            new_cardio = round(_bannister_trimp(new_active, old_avg_hr), 1)
-        else:
-            new_cardio = round(old_cardio, 1)
-
-    target["cardio_load"] = new_cardio
+    target["hr_zones"], target["cardio_load"] = _scale_hr_zones_and_cardio(
+        old_zones=old_zones,
+        old_cardio=old_cardio,
+        old_avg_hr=old_avg_hr,
+        old_method=old_method,
+        eff_old_dur=eff_old_dur,
+        new_active=new_active,
+    )
     target["load_method"] = old_method
     donor_met = donor.get("metabolic") or {}
     t_met = dict(target.get("metabolic") or {})
@@ -520,17 +364,81 @@ def _transfer_hr_rescaled(
         target["metabolic"] = t_met
 
     hz = target["hr_zones"]
-    high_hr_min = float(hz.get("Z4 阈值", 0.0)) + float(hz.get("Z5 极限", 0.0))
     if target.get("dist_km") is None and float(target.get("mech_load") or 0.0) == 0.0:
         target["total_load"] = round(float(target["cardio_load"]), 1)
+        high_hr_min = float(hz.get("Z4 阈值", 0.0)) + float(hz.get("Z5 极限", 0.0))
         rpe_v = int(target.get("rpe") or 7)
-        target["burnout"] = int(max(45, min(98, round(46 + min(26, float(target["cardio_load"]) * 0.16) + rpe_v * 2.5 + min(10, high_hr_min * 0.3)))))
+        raw_b = 46 + min(26, float(target["cardio_load"]) * 0.16) + rpe_v * 2.5 + min(10, high_hr_min * 0.3)
+        target["burnout"] = int(max(45, min(98, round(raw_b))))
     else:
-        target["total_load"] = round(0.55 * float(target["cardio_load"]) + 0.45 * float(target.get("mech_load") or 0.0), 1)
-        dist_v = float(target.get("dist_km") or 0.0)
-        hsr_v = int(target.get("hsr_m") or 0)
-        hmpd_v = int((target.get("metabolic") or {}).get("hmpd_m") or 0)
-        target["burnout"] = int(max(42, min(99, round(54 + 18 * (dist_v / 6.5) + 12 * (max(hsr_v, hmpd_v) / 700.0) + min(12, high_hr_min * 0.35)))))
+        target["total_load"] = round(
+            0.55 * float(target["cardio_load"]) + 0.45 * float(target.get("mech_load") or 0.0), 1
+        )
+        target["burnout"] = _compute_match_burnout(
+            dist_km=float(target.get("dist_km") or 0.0),
+            hsr_m=int(target.get("hsr_m") or 0),
+            hmpd_m=int((target.get("metabolic") or {}).get("hmpd_m") or 0),
+            hr_zones=hz,
+        )
+
+
+def _apply_recomputed_mechanical_fields(
+    out: dict[str, Any],
+    met: dict[str, Any],
+    recalc: dict[str, Any],
+    *,
+    summary: str,
+    cov_pct: float,
+    cov_area: int,
+    pitch_len_m: float,
+) -> dict[str, Any]:
+    for mk in (
+        "hsr_m",
+        "sprints",
+        "accels",
+        "decels",
+        "drop_pct",
+        "half",
+        "mech_load",
+        "burst",
+        "stamina",
+        "peak_accel_mps2",
+        "launch_accel_mps2",
+    ):
+        out[mk] = recalc[mk]
+    re_met = dict(recalc.get("metabolic") or {})
+    for rk in (
+        "pitch_mode",
+        "hsr_thresh_kmh",
+        "sprint_thresh_kmh",
+        "accel_thresh_mps2",
+        "hmpd_m",
+        "vhmpd_m",
+        "avg_power_wkg",
+        "peak_power_wkg",
+        "total_energy_kj_kg",
+        "metabolic_kcal",
+    ):
+        if rk in re_met:
+            met[rk] = re_met[rk]
+    out["total_load"] = round(0.55 * float(out.get("cardio_load") or 0.0) + 0.45 * float(out.get("mech_load") or 0.0), 1)
+    out["burnout"] = _compute_match_burnout(
+        dist_km=float(out.get("dist_km") or 0.0),
+        hsr_m=int(out.get("hsr_m") or 0),
+        hmpd_m=int(met.get("hmpd_m") or 0),
+        hr_zones=dict(out.get("hr_zones") or {}),
+    )
+    met, new_summary = _apply_pitch_calibration_metadata(
+        met, summary, cov_pct=cov_pct, cov_area=cov_area, pitch_len_m=pitch_len_m, recomputed=True
+    )
+    out["metabolic"] = met
+    out["summary"] = _rewrite_summary_metrics(
+        new_summary,
+        peak_accel_mps2=out.get("peak_accel_mps2"),
+        hmpd_m=met.get("hmpd_m"),
+        peak_power_wkg=met.get("peak_power_wkg"),
+    )
+    return out
 
 
 def _recompute_pitch_mode_for_match(
@@ -546,35 +454,21 @@ def _recompute_pitch_mode_for_match(
     device_id: str = "",
     prev_pitch_len_m: float | None = None,
 ) -> dict[str, Any]:
-    """Apply pitch calibration metadata and recompute mechanical metrics if crossing the 52m boundary with raw bytes.
-
-    Preserves all existing HR / cardio_load / RPE / title / source fields untouched so re-running on an
-    HR-less Apple Watch GPX never wipes externally fused heart-rate load. Passes `raw_store`/`device_id`
-    when available so externally fused Mi Band HR stays consistent inside `active_mask`.
-    """
+    """Apply pitch calibration metadata and recompute mechanical metrics if crossing the 52m boundary with raw bytes."""
     out = dict(m)
     met = dict(out.get("metabolic") or {})
     geo = dict(out.get("geo") or {})
     summary = str(out.get("summary") or "")
-    computed_mode = str(met.get("metrics_computed_under_pitch_mode") or met.get("pitch_mode") or "")
-    if not computed_mode and summary:
-        if "小场模式" in summary:
-            computed_mode = "small_sided"
-        elif "标准场" in summary:
-            computed_mode = "full_pitch"
-    if not computed_mode and prev_pitch_len_m is not None and float(prev_pitch_len_m) > 0.0:
-        computed_mode = "small_sided" if float(prev_pitch_len_m) < SMALL_SIDED_PITCH_MAX_LEN_M else "full_pitch"
+    computed_mode = _infer_computed_pitch_mode(met, summary, prev_pitch_len_m)
     target_mode = "small_sided" if (pitch_len_m > 0.0 and pitch_len_m < SMALL_SIDED_PITCH_MAX_LEN_M) else "full_pitch"
     crossed = pitch_len_m > 0.0 and bool(computed_mode) and computed_mode != target_mode
 
-    src_bytes = raw_bytes
-    src_name = filename
+    src_bytes, src_name = raw_bytes, filename
     if crossed and src_bytes is None:
         sp = _resolve_match_source_path(data_dir, geo.get("source_path"))
         if sp is not None:
             try:
-                src_bytes = sp.read_bytes()
-                src_name = sp.name
+                src_bytes, src_name = sp.read_bytes(), sp.name
             except OSError as exc:
                 logger.warning("Could not read archived track %s for cross-52m recalibration: %s", sp, exc)
                 src_bytes = None
@@ -582,77 +476,18 @@ def _recompute_pitch_mode_for_match(
     if crossed and src_bytes is not None:
         try:
             is_fit = src_name.lower().endswith(".fit") or (len(src_bytes) >= 12 and src_bytes[8:12] == b".FIT")
-            if is_fit:
-                recalc = analyze_fit_bytes(
-                    src_bytes,
-                    filename=src_name or "match.fit",
-                    pitch_len_override_m=pitch_len_m,
-                    raw_store=raw_store,
-                    device_id=device_id,
-                )
-            else:
-                recalc = analyze_gpx_bytes(
-                    src_bytes,
-                    filename=src_name or "match.gpx",
-                    pitch_len_override_m=pitch_len_m,
-                    raw_store=raw_store,
-                    device_id=device_id,
-                )
-            for mk in (
-                "hsr_m",
-                "sprints",
-                "accels",
-                "decels",
-                "drop_pct",
-                "half",
-                "mech_load",
-                "burst",
-                "stamina",
-                "peak_accel_mps2",
-                "launch_accel_mps2",
-            ):
-                out[mk] = recalc[mk]
-            re_met = dict(recalc.get("metabolic") or {})
-            for rk in (
-                "pitch_mode",
-                "hsr_thresh_kmh",
-                "sprint_thresh_kmh",
-                "accel_thresh_mps2",
-                "hmpd_m",
-                "vhmpd_m",
-                "avg_power_wkg",
-                "peak_power_wkg",
-                "total_energy_kj_kg",
-                "metabolic_kcal",
-            ):
-                if rk in re_met:
-                    met[rk] = re_met[rk]
-            cardio_v = float(out.get("cardio_load") or 0.0)
-            mech_v = float(out.get("mech_load") or 0.0)
-            out["total_load"] = round(0.55 * cardio_v + 0.45 * mech_v, 1)
-            hz = dict(out.get("hr_zones") or {})
-            high_hr_min = float(hz.get("Z4 阈值", 0.0)) + float(hz.get("Z5 极限", 0.0))
-            dist_v = float(out.get("dist_km") or 0.0)
-            hsr_v = int(out.get("hsr_m") or 0)
-            hmpd_v = int(met.get("hmpd_m") or 0)
-            out["burnout"] = int(max(42, min(99, round(54 + 18 * (dist_v / 6.5) + 12 * (max(hsr_v, hmpd_v) / 700.0) + min(12, high_hr_min * 0.35)))))
-            met, new_summary = _apply_pitch_calibration_metadata(
-                met,
-                summary,
-                cov_pct=cov_pct,
-                cov_area=cov_area,
-                pitch_len_m=pitch_len_m,
-                recomputed=True,
+            analyzer = analyze_fit_bytes if is_fit else analyze_gpx_bytes
+            default_fn = "match.fit" if is_fit else "match.gpx"
+            recalc = analyzer(
+                src_bytes,
+                filename=src_name or default_fn,
+                pitch_len_override_m=pitch_len_m,
+                raw_store=raw_store,
+                device_id=device_id,
             )
-            new_summary = _rewrite_summary_metrics(
-                new_summary,
-                peak_accel_mps2=out.get("peak_accel_mps2"),
-                hmpd_m=met.get("hmpd_m"),
-                peak_power_wkg=met.get("peak_power_wkg"),
+            return _apply_recomputed_mechanical_fields(
+                out, met, recalc, summary=summary, cov_pct=cov_pct, cov_area=cov_area, pitch_len_m=pitch_len_m
             )
-            out["metabolic"] = met
-            out["summary"] = new_summary
-            return out
         except (OSError, ValueError, KeyError, TypeError, ET.ParseError, struct.error) as exc:
             logger.warning("Cross-52m mechanical recomputation failed, keeping computed thresholds intact: %s", exc)
 
@@ -669,15 +504,6 @@ def _recompute_pitch_mode_for_match(
         out["metabolic"] = met
     out["summary"] = new_summary
     return out
-
-
-def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    r = 6371000.0
-    p1, p2 = math.radians(lat1), math.radians(lat2)
-    dp = math.radians(lat2 - lat1)
-    dl = math.radians(lon2 - lon1)
-    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
-    return 2 * r * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1 - a)))
 
 
 class FootballStore:
@@ -1609,81 +1435,14 @@ class FootballStore:
         }
 
 
-# ---------------- Analytics Helpers ----------------
-
-def _calc_hr_zones(hr_dt_pairs: list[tuple[float, float]], hr_max: float = 188.0) -> dict[str, float]:
-    zones = {"Z1 热身": 0.0, "Z2 有氧": 0.0, "Z3 节奏": 0.0, "Z4 阈值": 0.0, "Z5 极限": 0.0}
-    for hr, dt_sec in hr_dt_pairs:
-        pct = hr / hr_max
-        if pct < 0.60:
-            zones["Z1 热身"] += dt_sec / 60.0
-        elif pct < 0.70:
-            zones["Z2 有氧"] += dt_sec / 60.0
-        elif pct < 0.80:
-            zones["Z3 节奏"] += dt_sec / 60.0
-        elif pct < 0.90:
-            zones["Z4 阈值"] += dt_sec / 60.0
-        else:
-            zones["Z5 极限"] += dt_sec / 60.0
-    return {k: round(v, 1) for k, v in zones.items()}
-
-
-def _edwards_load(zones: dict[str, float]) -> float:
-    return (
-        zones.get("Z1 热身", 0) * 1.0
-        + zones.get("Z2 有氧", 0) * 2.0
-        + zones.get("Z3 节奏", 0) * 3.0
-        + zones.get("Z4 阈值", 0) * 4.0
-        + zones.get("Z5 极限", 0) * 5.0
-    ) * 0.65
-
-
-def _bannister_trimp(active_min: float, avg_hr: float, hr_rest: float = 57.0, hr_max: float = 188.0) -> float:
-    hrr = max(0.0, min(1.0, (avg_hr - hr_rest) / max(30.0, hr_max - hr_rest)))
-    return active_min * hrr * 0.64 * math.exp(1.92 * hrr)
-
-
-def _metabolic_power_wkg(speed_mps: float, accel_mps2: float, *, kt_grass: float = 1.29) -> float:
-    """di Prampero (2005) / Osgnach (2010) instantaneous metabolic power on grass (W/kg)."""
-    if speed_mps <= 0.0:
-        return 0.0
-    a = max(-4.5, min(4.5, float(accel_mps2)))
-    es = a / 9.81
-    em = math.sqrt(es * es + 1.0)
-    ec = (
-        155.4 * (es ** 5)
-        - 30.4 * (es ** 4)
-        - 43.3 * (es ** 3)
-        + 46.3 * (es ** 2)
-        + 19.5 * es
-        + 3.6
-    ) * em * kt_grass
-    return min(65.0, max(0.0, max(0.5, ec) * float(speed_mps)))
-
-
-def _fuse_band_hr_into_points(
-    raw_pts: list[tuple[datetime, float, float, float | None, float | None, float | None]],
-    raw_store: HealthRawStore | None,
+def _query_band_hr_series(
+    raw_store: HealthRawStore,
     device_id: str,
     *,
-    max_gap_sec: float = 45.0,
-    hr_resolution_out: dict[str, str] | None = None,
-) -> tuple[list[tuple[datetime, float, float, float | None, float | None, float | None]], bool]:
-    """Fuse Mi Band 11 1 Hz workout HR (or 1-min activity HR) into GPX/FIT points lacking heart rate."""
-    if not raw_pts or raw_store is None or not device_id:
-        return raw_pts, False
-    hr_present = sum(1 for p in raw_pts if p[3] is not None)
-    if hr_present >= max(5, len(raw_pts) // 5):
-        return raw_pts, False
-    ts_vals = [p[0].timestamp() for p in raw_pts]
-    st_ms = int(min(ts_vals) * 1000) - 60_000
-    en_ms = int(max(ts_vals) * 1000) + 60_000
-    span_sec = max(1.0, max(ts_vals) - min(ts_vals))
-    band_hr_pts: list[tuple[float, float]] = []
-    # Scale 1 Hz density threshold by track duration (seconds), NOT trackpoint count, so both
-    # 5-10 Hz pods (36k pts/hr) and sparse 0.2 Hz tracks (720 pts/hr) classify 1 Hz band HR accurately!
-    min_dense = max(5, int(span_sec * 0.25))
-    res_tag = ""
+    st_ms: int,
+    en_ms: int,
+    min_dense: int,
+) -> tuple[list[tuple[float, float]], str]:
     try:
         with raw_store.connect() as conn:
             s_rows = conn.execute(
@@ -1699,27 +1458,47 @@ def _fuse_band_hr_into_points(
                 (device_id, st_ms // 1000, en_ms // 1000),
             ).fetchall()
             if len(s_rows) >= min_dense:
-                band_hr_pts = [(float(r["ts_sec"]), float(r["heart_rate"])) for r in s_rows]
-                res_tag = "1hz_band"
-            else:
-                m_rows = conn.execute(
-                    """
-                    SELECT ts_ms, heart_rate FROM activity_minutes
-                    WHERE device_id = ? AND ts_ms >= ? AND ts_ms <= ?
-                      AND heart_rate BETWEEN 40 AND 220
-                    ORDER BY ts_ms ASC
-                    """,
-                    (device_id, st_ms, en_ms),
-                ).fetchall()
-                merged_hr: dict[float, float] = {float(r["ts_ms"]) / 1000.0: float(r["heart_rate"]) for r in m_rows}
-                for r in s_rows:
-                    merged_hr[float(r["ts_sec"])] = float(r["heart_rate"])
-                band_hr_pts = sorted(merged_hr.items())
-                if band_hr_pts:
-                    res_tag = "1min_band"
+                return [(float(r["ts_sec"]), float(r["heart_rate"])) for r in s_rows], "1hz_band"
+            m_rows = conn.execute(
+                """
+                SELECT ts_ms, heart_rate FROM activity_minutes
+                WHERE device_id = ? AND ts_ms >= ? AND ts_ms <= ?
+                  AND heart_rate BETWEEN 40 AND 220
+                ORDER BY ts_ms ASC
+                """,
+                (device_id, st_ms, en_ms),
+            ).fetchall()
+            merged_hr: dict[float, float] = {float(r["ts_ms"]) / 1000.0: float(r["heart_rate"]) for r in m_rows}
+            for r in s_rows:
+                merged_hr[float(r["ts_sec"])] = float(r["heart_rate"])
+            pts = sorted(merged_hr.items())
+            return pts, ("1min_band" if pts else "")
     except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
         logger.warning("Failed to query Mi Band HR for GPX/FIT fusion: %s", exc)
-        band_hr_pts = []
+        return [], ""
+
+
+def _fuse_band_hr_into_points(
+    raw_pts: list[tuple[datetime, float, float, float | None, float | None, float | None]],
+    raw_store: HealthRawStore | None,
+    device_id: str,
+    *,
+    max_gap_sec: float = 45.0,
+    hr_resolution_out: dict[str, str] | None = None,
+) -> tuple[list[tuple[datetime, float, float, float | None, float | None, float | None]], bool]:
+    """Fuse Mi Band 11 1 Hz workout HR (or 1-min activity HR) into GPX/FIT points lacking heart rate."""
+    if not raw_pts or raw_store is None or not device_id:
+        return raw_pts, False
+    if sum(1 for p in raw_pts if p[3] is not None) >= max(5, len(raw_pts) // 5):
+        return raw_pts, False
+    ts_vals = [p[0].timestamp() for p in raw_pts]
+    band_hr_pts, res_tag = _query_band_hr_series(
+        raw_store,
+        device_id,
+        st_ms=int(min(ts_vals) * 1000) - 60_000,
+        en_ms=int(max(ts_vals) * 1000) + 60_000,
+        min_dense=max(5, int(max(1.0, max(ts_vals) - min(ts_vals)) * 0.25)),
+    )
     if not band_hr_pts:
         return raw_pts, False
     band_ts = [t for t, _ in band_hr_pts]
@@ -1732,14 +1511,8 @@ def _fuse_band_hr_into_points(
             continue
         t_s = p[0].timestamp()
         pos = bisect_left(band_ts, t_s)
-        best_idx = -1
-        best_diff = max_gap_sec + 1.0
-        for cand in (pos - 1, pos):
-            if 0 <= cand < nb:
-                diff = abs(band_ts[cand] - t_s)
-                if diff < best_diff:
-                    best_diff = diff
-                    best_idx = cand
+        cands = [(abs(band_ts[i] - t_s), i) for i in (pos - 1, pos) if 0 <= i < nb]
+        best_diff, best_idx = min(cands, default=(max_gap_sec + 1.0, -1))
         if best_idx >= 0 and best_diff <= max_gap_sec:
             fused_pts.append((p[0], p[1], p[2], band_hr_pts[best_idx][1], p[4], p[5]))
             matched += 1
@@ -2567,21 +2340,6 @@ def build_quick_match_from_band_hr(
     }
 
 
-def _ewma_7_28(daily_series: list[float]) -> tuple[float, float, float]:
-    """Zero-initialized EWMA (lambda_a=2/8, lambda_c=2/29) over an 84-day warmup window — zero boundary cliff."""
-    la, lc = 2.0 / 8.0, 2.0 / 29.0
-    ea, ec = 0.0, 0.0
-    for v in daily_series:
-        ea = v * la + ea * (1.0 - la)
-        ec = v * lc + ec * (1.0 - lc)
-    if sum(daily_series) <= 0.0:
-        return 0.0, 0.0, 1.0
-    acute_7d = round(ea * 7.0, 1)
-    chronic_28d = round(max(1.0, ec * 7.0), 1)
-    ratio = round(acute_7d / chronic_28d, 2) if chronic_28d > 0 else 1.0
-    return acute_7d, chronic_28d, ratio
-
-
 def compute_28d_load_trend(
     matches: list[dict[str, Any]],
     *,
@@ -2995,58 +2753,3 @@ def scan_football_inbox(
             logger.warning("Failed to ingest football inbox file %s: %s", p.name, exc)
             continue
     return imported
-
-
-def generate_demo_gpx_bytes(*, tz: ZoneInfo = _DEFAULT_TZ) -> bytes:
-    """Generate a realistic 40-minute China-pitch GPX sample (with sprints & launches) for satellite calibration testing."""
-    now_local = datetime.now(timezone.utc).astimezone(tz)
-    t0 = (now_local - timedelta(hours=2)).astimezone(timezone.utc).replace(microsecond=0)
-    # Real open football pitch (Beijing Workers' Stadium WGS-84, crisp on Gaode GCJ-02 & Esri satellite tiles)
-    lat0, lon0 = 39.93018, 116.44720
-    m_lat = 111132.0
-    m_lon = 111320.0 * math.cos(math.radians(lat0))
-    pts: list[str] = []
-    x, y = 0.0, 0.0
-    total_sec = 40 * 60
-    for s in range(total_sec):
-        t = (t0 + timedelta(seconds=s)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        # Create realistic football speed profile: mostly jog/walk + periodic explosive sprints every 75s
-        cyc = s % 75
-        if 10 <= cyc <= 17:
-            # Explosive sprint burst (~7.2 m/s = 26 km/h, launch accel ~3.2 m/s^2)
-            spd = 1.2 + min(6.2, (cyc - 9) * 2.4) if cyc <= 13 else max(1.5, 7.4 - (cyc - 13) * 1.4)
-        elif 40 <= cyc <= 52:
-            # High-speed run (~4.6 m/s)
-            spd = 4.6
-        elif 62 <= cyc <= 70:
-            # Brief standing recovery (excluded from moving_min)
-            spd = 0.4
-        else:
-            spd = 2.0 + 0.6 * math.sin(s / 9.0)
-
-        # Keep player roaming realistically across a 92x58m N-S pitch (with slight intentional 5m drift for demo)
-        ang = math.sin(s / 21.0) * 2.4 + math.cos(s / 37.0) * 1.6
-        nx = x + spd * math.cos(ang)
-        ny = y + spd * math.sin(ang)
-        if abs(nx) > 27.0:
-            nx = math.copysign(26.5, nx)
-        if abs(ny) > 45.0:
-            ny = math.copysign(44.5, ny)
-        x, y = nx, ny
-        lat = lat0 + (y + 5.0) / m_lat
-        lon = lon0 + (x - 4.0) / m_lon
-        hr = int(142 + min(34, spd * 4.5) + 6 * math.sin(s / 50.0))
-        pts.append(
-            f'<trkpt lat="{lat:.6f}" lon="{lon:.6f}"><time>{t}</time>'
-            f'<extensions><gpxtpx:TrackPointExtension><gpxtpx:hr>{hr}</gpxtpx:hr>'
-            f'</gpxtpx:TrackPointExtension></extensions></trkpt>'
-        )
-    xml = (
-        '<?xml version="1.0" encoding="UTF-8"?>'
-        '<gpx version="1.1" xmlns="http://www.topografix.com/GPX/1/1" '
-        'xmlns:gpxtpx="http://www.garmin.com/xmlschemas/TrackPointExtension/v1">'
-        "<trk><name>演示球赛 · 卫星校准测试</name><trkseg>"
-        + "".join(pts)
-        + "</trkseg></trk></gpx>"
-    )
-    return xml.encode("utf-8")

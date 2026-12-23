@@ -7,7 +7,9 @@ import asyncio
 import json
 import logging
 import sqlite3
+import struct
 import sys
+import zlib
 from dataclasses import asdict
 from pathlib import Path
 
@@ -44,18 +46,18 @@ from .webhook_pusher import push_days_to_nutrition
 from .workbench_bridge import build_workbench_summary
 from .xiaomi_health import ActivityFileId, commit_parsed_files, parse_activity_file
 from .xiaomi_proto import SPO2_MODE_ALL_DAY, SPO2_MODE_OFF
-from .xiaomi_v2 import XiaomiBleV2Client, build_health_calendar_events
+from .xiaomi_v2 import BLE_TRANSPORT_ERRORS, XiaomiBleV2Client, build_health_calendar_events
 
 _DAEMON_OP_ERRORS = (
-    OSError,
+    *BLE_TRANSPORT_ERRORS,
     sqlite3.Error,
     json.JSONDecodeError,
     ValueError,
     KeyError,
     TypeError,
-    RuntimeError,
-    TimeoutError,
-    asyncio.TimeoutError,
+    IndexError,
+    struct.error,
+    zlib.error,
 )
 
 
@@ -71,6 +73,44 @@ def _run_cli_async(coro, *, check_ok: bool = False) -> int:
         return 1
     print(json.dumps(out, ensure_ascii=False, indent=2))
     return 0 if (not check_ok or out.get("ok")) else 1
+
+
+async def _sync_optional_ui(client: XiaomiBleV2Client, store: HealthRawStore, config: Config, args: argparse.Namespace, res: dict) -> None:
+    if not (args.sync_calendar or args.sync_rpk):
+        return
+    summary = build_band_summary(store, config)
+    if args.sync_calendar:
+        events = build_health_calendar_events(summary, config.tzinfo)
+        await client.sync_calendar_events(events)
+        res["calendarSynced"] = [e.title for e in events]
+    if args.sync_rpk:
+        sent = await client.send_rpk_json(args.sync_rpk, summary)
+        res["rpkSynced"] = {"package": args.sync_rpk, "sent": sent}
+
+
+def _run_ble_cmd(
+    args: argparse.Namespace,
+    config: Config,
+    action,
+    *,
+    transport: str = "spp",
+    check_ok: bool = False,
+) -> int:
+    mac = (getattr(args, "mac", "") or config.ble_mac).strip()
+    if not mac:
+        print(json.dumps({"ok": False, "error": "MIBAND_BLE_MAC is required"}, ensure_ascii=False), file=sys.stderr)
+        return 1
+    key = load_auth_key(config.ble_authkey_hex, config.ble_authkey_file)
+
+    async def _run() -> dict:
+        client = XiaomiBleV2Client(mac, key, adapter=config.ble_adapter, transport=transport)
+        try:
+            await client.connect_and_authenticate(timeout=args.timeout)
+            return await action(client, mac, key)
+        finally:
+            await client.disconnect()
+
+    return _run_cli_async(_run(), check_ok=check_ok)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -370,109 +410,62 @@ def main(argv: list[str] | None = None) -> int:
         return ble_probe.main(ble_args)
 
     if args.cmd == "ble-handshake":
-        mac = (args.mac or config.ble_mac).strip()
-        if not mac:
-            print(json.dumps({"ok": False, "error": "MIBAND_BLE_MAC is required"}, ensure_ascii=False), file=sys.stderr)
-            return 1
-        key = load_auth_key(config.ble_authkey_hex, config.ble_authkey_file)
+        async def _hs(client: XiaomiBleV2Client, mac: str, key: bytes) -> dict:
+            dev_info = await client.fetch_device_info()
+            bat = await client.fetch_battery()
+            rpks = await client.fetch_rpk_list()
+            res: dict = {
+                "ok": True,
+                "mac": mac,
+                "authKey": redact_auth_key(key),
+                "deviceInfo": asdict(dev_info) if dev_info else None,
+                "battery": asdict(bat) if bat else None,
+                "rpks": [{"id": r.app_id, "name": r.name, "shaLen": len(r.sha)} for r in rpks],
+            }
+            await _sync_optional_ui(client, store, config, args, res)
+            return res
 
-        async def _run_hs() -> dict:
-            client = XiaomiBleV2Client(mac, key, adapter=config.ble_adapter, transport=args.transport)
-            try:
-                await client.connect_and_authenticate(timeout=args.timeout)
-                dev_info = await client.fetch_device_info()
-                bat = await client.fetch_battery()
-                rpks = await client.fetch_rpk_list()
-                res: dict = {
-                    "ok": True,
-                    "mac": mac,
-                    "authKey": redact_auth_key(key),
-                    "deviceInfo": asdict(dev_info) if dev_info else None,
-                    "battery": asdict(bat) if bat else None,
-                    "rpks": [{"id": r.app_id, "name": r.name, "shaLen": len(r.sha)} for r in rpks],
-                }
-                if args.sync_calendar or args.sync_rpk:
-                    summary = build_band_summary(store, config)
-                    if args.sync_calendar:
-                        events = build_health_calendar_events(summary, config.tzinfo)
-                        await client.sync_calendar_events(events)
-                        res["calendarSynced"] = [e.title for e in events]
-                    if args.sync_rpk:
-                        sent = await client.send_rpk_json(args.sync_rpk, summary)
-                        res["rpkSynced"] = {"package": args.sync_rpk, "sent": sent}
-                return res
-            finally:
-                await client.disconnect()
-
-        return _run_cli_async(_run_hs())
+        return _run_ble_cmd(args, config, _hs, transport=args.transport)
 
     if args.cmd == "sync-band":
-        mac = (args.mac or config.ble_mac).strip()
-        if not mac:
-            print(json.dumps({"ok": False, "error": "MIBAND_BLE_MAC is required"}, ensure_ascii=False), file=sys.stderr)
-            return 1
-        key = load_auth_key(config.ble_authkey_hex, config.ble_authkey_file)
+        async def _sync(client: XiaomiBleV2Client, mac: str, _key: bytes) -> dict:
+            raw_files = await client.fetch_activity_files(
+                raw_bin_dir=config.data_dir / "raw_bin",
+                ack_on_device=args.ack_on_device,
+            )
+            parsed = [
+                parse_activity_file(fid, data, device_id=config.device_id, tz=config.tzinfo, source="nas_ble")
+                for fid, data in raw_files
+            ]
+            counts = commit_parsed_files(store, parsed, source="nas_ble")
+            res: dict = {
+                "ok": True,
+                "mac": mac,
+                "files": [
+                    {
+                        "label": pf.file_id.label,
+                        "filename": pf.file_id.filename,
+                        "bytes": pf.raw_len,
+                        "parser": pf.parser_name,
+                        "sleepSessions": len(pf.sleep_sessions),
+                        "sleepStages": len(pf.sleep_stages),
+                        "dailySummaries": len(pf.daily_summaries),
+                        "activityMinutes": len(pf.activity_minutes),
+                    }
+                    for pf in parsed
+                ],
+                "ingested": counts,
+            }
+            affected = counts.get("affected_dates") or []
+            if affected and not args.no_push:
+                res["nutritionPush"] = asdict(push_days_to_nutrition(store, config, dates=affected))
+            res["daily"] = [
+                aggregate_day(store, d, device_id=config.device_id, tz=config.tzinfo).to_dict() for d in affected
+            ]
+            await _sync_optional_ui(client, store, config, args, res)
+            return res
 
-        async def _run_sync() -> dict:
-            client = XiaomiBleV2Client(mac, key, adapter=config.ble_adapter, transport="spp")
-            try:
-                await client.connect_and_authenticate(timeout=args.timeout)
-                raw_bin_dir = config.data_dir / "raw_bin"
-                raw_files = await client.fetch_activity_files(
-                    raw_bin_dir=raw_bin_dir,
-                    ack_on_device=args.ack_on_device,
-                )
-                parsed = [
-                    parse_activity_file(
-                        fid,
-                        data,
-                        device_id=config.device_id,
-                        tz=config.tzinfo,
-                        source="nas_ble",
-                    )
-                    for fid, data in raw_files
-                ]
-                counts = commit_parsed_files(store, parsed, source="nas_ble")
-                res: dict = {
-                    "ok": True,
-                    "mac": mac,
-                    "files": [
-                        {
-                            "label": pf.file_id.label,
-                            "filename": pf.file_id.filename,
-                            "bytes": pf.raw_len,
-                            "parser": pf.parser_name,
-                            "sleepSessions": len(pf.sleep_sessions),
-                            "sleepStages": len(pf.sleep_stages),
-                            "dailySummaries": len(pf.daily_summaries),
-                            "activityMinutes": len(pf.activity_minutes),
-                        }
-                        for pf in parsed
-                    ],
-                    "ingested": counts,
-                }
-                affected = counts.get("affected_dates") or []
-                if affected and not args.no_push:
-                    ps = push_days_to_nutrition(store, config, dates=affected)
-                    res["nutritionPush"] = asdict(ps)
-                res["daily"] = [
-                    aggregate_day(store, d, device_id=config.device_id, tz=config.tzinfo).to_dict()
-                    for d in affected
-                ]
-                if args.sync_calendar or args.sync_rpk:
-                    summary = build_band_summary(store, config)
-                    if args.sync_calendar:
-                        events = build_health_calendar_events(summary, config.tzinfo)
-                        await client.sync_calendar_events(events)
-                        res["calendarSynced"] = [e.title for e in events]
-                    if args.sync_rpk:
-                        sent = await client.send_rpk_json(args.sync_rpk, summary)
-                        res["rpkSynced"] = {"package": args.sync_rpk, "sent": sent}
-                return res
-            finally:
-                await client.disconnect()
-
-        return _run_cli_async(_run_sync())
+        return _run_ble_cmd(args, config, _sync)
 
     if args.cmd == "ble-daemon":
         import time
@@ -948,56 +941,24 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "install-rpk":
-        mac = (args.mac or config.ble_mac).strip()
-        if not mac:
-            print(json.dumps({"ok": False, "error": "MIBAND_BLE_MAC is required"}, ensure_ascii=False), file=sys.stderr)
-            return 1
-        key = load_auth_key(config.ble_authkey_hex, config.ble_authkey_file)
-
-        async def _run_install() -> dict:
-            client = XiaomiBleV2Client(mac, key, adapter=config.ble_adapter, transport="spp")
-            try:
-                await client.connect_and_authenticate(timeout=args.timeout)
-                return await client.install_rpk(Path(args.rpk_path))
-            finally:
-                await client.disconnect()
-
-        return _run_cli_async(_run_install(), check_ok=True)
+        return _run_ble_cmd(
+            args, config, lambda client, _m, _k: client.install_rpk(Path(args.rpk_path)), check_ok=True
+        )
 
     if args.cmd == "watchface-list":
-        mac = (args.mac or config.ble_mac).strip()
-        if not mac:
-            print(json.dumps({"ok": False, "error": "MIBAND_BLE_MAC is required"}, ensure_ascii=False), file=sys.stderr)
-            return 1
-        key = load_auth_key(config.ble_authkey_hex, config.ble_authkey_file)
+        async def _wf(client: XiaomiBleV2Client, _m: str, _k: bytes) -> dict:
+            wfs = await client.fetch_watchface_list()
+            return {"ok": True, "watchfaces": [asdict(w) for w in wfs]}
 
-        async def _run_wf() -> dict:
-            client = XiaomiBleV2Client(mac, key, adapter=config.ble_adapter, transport="spp")
-            try:
-                await client.connect_and_authenticate(timeout=args.timeout)
-                wfs = await client.fetch_watchface_list()
-                return {"ok": True, "watchfaces": [asdict(w) for w in wfs]}
-            finally:
-                await client.disconnect()
-
-        return _run_cli_async(_run_wf())
+        return _run_ble_cmd(args, config, _wf)
 
     if args.cmd == "install-watchface":
-        mac = (args.mac or config.ble_mac).strip()
-        if not mac:
-            print(json.dumps({"ok": False, "error": "MIBAND_BLE_MAC is required"}, ensure_ascii=False), file=sys.stderr)
-            return 1
-        key = load_auth_key(config.ble_authkey_hex, config.ble_authkey_file)
-
-        async def _run_wfi() -> dict:
-            client = XiaomiBleV2Client(mac, key, adapter=config.ble_adapter, transport="spp")
-            try:
-                await client.connect_and_authenticate(timeout=args.timeout)
-                return await client.install_watchface(Path(args.face_path), activate=args.activate)
-            finally:
-                await client.disconnect()
-
-        return _run_cli_async(_run_wfi(), check_ok=True)
+        return _run_ble_cmd(
+            args,
+            config,
+            lambda client, _m, _k: client.install_watchface(Path(args.face_path), activate=args.activate),
+            check_ok=True,
+        )
 
     if args.cmd == "build-watchface":
         health_s = build_band_summary(store, config)
@@ -1028,28 +989,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "notify":
-        mac = (args.mac or config.ble_mac).strip()
-        if not mac:
-            print(json.dumps({"ok": False, "error": "MIBAND_BLE_MAC is required"}, ensure_ascii=False), file=sys.stderr)
-            return 1
-        key = load_auth_key(config.ble_authkey_hex, config.ble_authkey_file)
+        async def _notify(client: XiaomiBleV2Client, _m: str, _k: bytes) -> dict:
+            nid = await client.send_notification(args.title, args.body, app_name=args.app_name, tz=config.tzinfo)
+            await asyncio.sleep(0.5)
+            return {"ok": True, "notifId": nid, "title": args.title, "body": args.body}
 
-        async def _run_notify() -> dict:
-            client = XiaomiBleV2Client(mac, key, adapter=config.ble_adapter, transport="spp")
-            try:
-                await client.connect_and_authenticate(timeout=args.timeout)
-                nid = await client.send_notification(
-                    args.title,
-                    args.body,
-                    app_name=args.app_name,
-                    tz=config.tzinfo,
-                )
-                await asyncio.sleep(0.5)
-                return {"ok": True, "notifId": nid, "title": args.title, "body": args.body}
-            finally:
-                await client.disconnect()
-
-        return _run_cli_async(_run_notify())
+        return _run_ble_cmd(args, config, _notify)
 
     if args.cmd == "backfill-raw":
         raw_dir = config.data_dir / "raw_bin"

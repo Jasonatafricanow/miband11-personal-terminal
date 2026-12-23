@@ -207,7 +207,7 @@ def _load_rr_cache(data_dir: Path) -> dict[str, dict[str, Any]]:
             raw = json.loads(p.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
                 return {str(k): dict(v) for k, v in raw.items() if isinstance(v, dict)}
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             pass
         return {}
 
@@ -222,7 +222,7 @@ def _save_rr_cache(data_dir: Path, cache: dict[str, dict[str, Any]]) -> None:
                 raw = json.loads(p.read_text(encoding="utf-8"))
                 if isinstance(raw, dict):
                     disk_cur = {str(k): dict(v) for k, v in raw.items() if isinstance(v, dict)}
-            except (OSError, json.JSONDecodeError):
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                 disk_cur = {}
         disk_cur.update(cache)
         items = sorted(

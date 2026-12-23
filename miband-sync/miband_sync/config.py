@@ -2,31 +2,57 @@
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo
 
 
+def read_json_dict(path: Path) -> dict[str, Any]:
+    """Read a JSON object from `path`, returning `{}` if missing or malformed."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def write_json_atomic(path: Path, obj: Any) -> None:
+    """Atomically write `obj` as formatted UTF-8 JSON to `path` (fsync + os.replace)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(obj, ensure_ascii=False, indent=2) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def _env_parsed(name: str, parser: Any, default: Any) -> Any:
+    raw = (os.getenv(name) or "").strip()
+    return parser(raw) if raw else default
+
+
 def _env_bool(name: str, default: bool = False) -> bool:
-    raw = os.getenv(name)
-    if raw is None or raw.strip() == "":
-        return default
-    return raw.strip().lower() in {"1", "true", "yes", "on"}
+    return _env_parsed(name, lambda s: s.lower() in {"1", "true", "yes", "on"}, default)
 
 
 def _env_int(name: str, default: int) -> int:
-    raw = os.getenv(name)
-    if raw is None or raw.strip() == "":
-        return default
-    return int(raw.strip())
+    return _env_parsed(name, int, default)
 
 
 def _env_float(name: str, default: float) -> float:
-    raw = os.getenv(name)
-    if raw is None or raw.strip() == "":
-        return default
-    return float(raw.strip())
+    return _env_parsed(name, float, default)
+
+
+def _env_path(*names: str) -> Path | None:
+    for n in names:
+        raw = os.getenv(n, "").strip()
+        if raw:
+            return Path(raw)
+    return None
 
 
 @dataclass(frozen=True)
@@ -118,14 +144,9 @@ class Config:
         inbox_dir = Path(os.getenv("MIBAND_INBOX_DIR") or (data_dir / "inbox"))
         archive_dir = Path(os.getenv("MIBAND_ARCHIVE_DIR") or (data_dir / "archive"))
 
-        authkey_file_raw = os.getenv("MIBAND_BLE_AUTHKEY_FILE", "").strip()
-        authkey_file = Path(authkey_file_raw) if authkey_file_raw else None
-
-        gw_secret_file_raw = os.getenv("HEALTH_GATEWAY_SECRET_FILE", "").strip()
-        gw_secret_file = Path(gw_secret_file_raw) if gw_secret_file_raw else None
-
-        hh_cfg_raw = (os.getenv("MIBAND_HOUSEHOLD_CONFIG") or os.getenv("HOUSEHOLD_CONFIG") or "").strip()
-        hh_cfg_path = Path(hh_cfg_raw) if hh_cfg_raw else None
+        authkey_file = _env_path("MIBAND_BLE_AUTHKEY_FILE")
+        gw_secret_file = _env_path("HEALTH_GATEWAY_SECRET_FILE")
+        hh_cfg_path = _env_path("MIBAND_HOUSEHOLD_CONFIG", "HOUSEHOLD_CONFIG")
 
         wb_token = os.getenv("WORKBENCH_OWNER_TOKEN", "").strip()
         wb_env_file = os.getenv("WORKBENCH_ENV_FILE", "").strip()

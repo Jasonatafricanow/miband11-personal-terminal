@@ -41,7 +41,7 @@ from .workbench_bridge import (
     forward_workbench_action,
     forward_workbench_decision,
 )
-from .xiaomi_v2 import build_health_calendar_events
+from .xiaomi_v2 import BLE_TRANSPORT_ERRORS, build_health_calendar_events
 
 logger = logging.getLogger("miband_sync.daemon")
 
@@ -200,7 +200,7 @@ class AutoPushStateStore:
                 raw = json.loads(self.path.read_text(encoding="utf-8"))
                 if isinstance(raw, dict):
                     return raw
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             logger.warning("Failed to load auto-push state %s: %s", self.path, exc)
         return {}
 
@@ -566,7 +566,7 @@ async def maybe_auto_push_once(
     armed_at = clock() if now is None else now
     try:
         launched = await client.launch_rpk(pkg)
-    except (OSError, RuntimeError, TimeoutError, asyncio.TimeoutError) as exc:
+    except BLE_TRANSPORT_ERRORS as exc:
         logger.warning("Auto-push launch_rpk(%s) raised: %s", pkg, exc)
         coordinator.record_launch_failed(pkg, clock() if now is None else now)
         return None, more_pending

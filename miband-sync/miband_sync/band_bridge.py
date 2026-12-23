@@ -17,7 +17,8 @@ from pathlib import Path
 from typing import Any
 
 from .aggregator import aggregate_day
-from .config import Config
+from .config import Config, read_json_dict
+from .config import write_json_atomic as _atomic_write_json
 from .http_utils import get_json, post_json
 from .raw_store import HealthRawStore
 
@@ -30,23 +31,8 @@ RECENT_BASELINE_WINDOW_SEC = 14 * 24 * 3600
 
 
 def _read_json_dict(path: Path) -> dict[str, Any] | None:
-    if not path.is_file():
-        return None
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        return raw if isinstance(raw, dict) else None
-    except (OSError, json.JSONDecodeError):
-        return None
-
-
-def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    with open(tmp, "w", encoding="utf-8") as fh:
-        fh.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, path)
+    raw = read_json_dict(path)
+    return raw if raw else None
 
 
 def _water_state_path(data_dir: Path) -> Path:

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import http.client
 import io
 import json
 import logging
@@ -847,6 +848,7 @@ def batch_calibrate_clusters(
                             )
                         except (
                             OSError,
+                            http.client.HTTPException,
                             urllib.error.URLError,
                             json.JSONDecodeError,
                             ValueError,
@@ -890,6 +892,7 @@ def batch_calibrate_clusters(
             except (
                 OSError,
                 sqlite3.Error,
+                http.client.HTTPException,
                 urllib.error.URLError,
                 json.JSONDecodeError,
                 ValueError,

@@ -15,10 +15,10 @@ Closes the AI Systems Architect loop on top of Mi Band 11 physiological telemetr
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import logging
 import math
-import os
 import sqlite3
 import statistics
 import time
@@ -32,6 +32,8 @@ from typing import Any
 from .aggregator import aggregate_day
 from .band_bridge import load_water_state
 from .config import Config
+from .config import read_json_dict as _read_json
+from .config import write_json_atomic as _atomic_write_json
 from .desk_coach import DeskCoach, load_pc_presence
 from .football_bridge import build_football_dashboard_data
 from .http_utils import post_json
@@ -88,26 +90,6 @@ def _signed_bedtime_minutes(dt_local: datetime) -> int:
     """Return bedtime minutes relative to midnight: 18:00..23:59 -> [-360..-1], 00:00..17:59 -> [0..1079]."""
     m = dt_local.hour * 60 + dt_local.minute
     return m - 1440 if dt_local.hour >= 18 else m
-
-
-def _atomic_write_json(path: Path, obj: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    with open(tmp, "w", encoding="utf-8") as fh:
-        fh.write(json.dumps(obj, ensure_ascii=False, indent=2) + "\n")
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, path)
-
-
-def _read_json(path: Path) -> dict[str, Any]:
-    if not path.is_file():
-        return {}
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        return raw if isinstance(raw, dict) else {}
-    except (OSError, json.JSONDecodeError):
-        return {}
 
 
 def load_intervention_ledger(data_dir: Path, *, limit: int = 20) -> list[dict[str, Any]]:
@@ -2397,6 +2379,7 @@ def synthesize_intervention(
             reasoner = "llm_json_schema"
         except (
             OSError,
+            http.client.HTTPException,
             urllib.error.URLError,
             json.JSONDecodeError,
             ValueError,
@@ -2549,7 +2532,14 @@ def run_proactive_health_cycle(
                 dispatch["webhookSent"] = 200 <= int(wh_status) < 300
                 dispatch["webhookStatus"] = wh_status
                 dispatch["webhookResponse"] = wh_body
-            except (OSError, urllib.error.URLError, ValueError, TypeError, RuntimeError) as exc:
+            except (
+                OSError,
+                http.client.HTTPException,
+                urllib.error.URLError,
+                ValueError,
+                TypeError,
+                RuntimeError,
+            ) as exc:
                 dispatch["webhookError"] = str(exc)
 
     # Stage 6: Closed-loop episodic writeback to MR-Mem & Statebar

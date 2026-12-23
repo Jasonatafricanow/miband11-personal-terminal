@@ -19,6 +19,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .config import read_json_dict, write_json_atomic
+
 logger = logging.getLogger("miband_sync.desk_coach")
 
 PC_PRESENCE_FILE = "pc_presence.json"
@@ -26,30 +28,13 @@ PC_PRESENCE_HISTORY_FILE = "pc_presence_history.jsonl"
 DESK_COACH_STATE_FILE = "desk_coach_state.json"
 
 
-def _read_json_dict(path: Path) -> dict[str, Any] | None:
-    if not path.is_file():
-        return None
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        return raw if isinstance(raw, dict) else None
-    except (OSError, json.JSONDecodeError):
-        return None
-
-
 def _atomic_write_json(path: Path, obj: dict[str, Any]) -> None:
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(obj, ensure_ascii=False, indent=2) + "\n"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            fh.write(payload)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
+        write_json_atomic(path, obj)
     except (OSError, TypeError, ValueError) as exc:
         logger.warning("Failed atomic JSON write %s: %s", path, exc)
         try:
-            tmp.unlink(missing_ok=True)
+            path.with_name(f".{path.name}.{os.getpid()}.tmp").unlink(missing_ok=True)
         except OSError:
             pass
 
@@ -219,14 +204,14 @@ def load_pc_presence(data_dir: Path, *, now_ts: float | None = None, max_age_sec
 
 
 def _load_water_state(data_dir: Path) -> dict[str, Any]:
-    raw = _read_json_dict(Path(data_dir) / "water_state.json")
-    if raw is None:
+    raw = read_json_dict(Path(data_dir) / "water_state.json")
+    if not raw:
         return {}
 
     # Cross-check persisted biological sleep cycle so stale water_state.json from a prior
     # sleep cycle never leaks outdated cup counts into DeskCoach alerts.
-    cyc = _read_json_dict(Path(data_dir) / "sleep_cycle_state.json")
-    if cyc is not None:
+    cyc = read_json_dict(Path(data_dir) / "sleep_cycle_state.json")
+    if cyc:
         try:
             active_key = str(cyc.get("key") or "").strip()
             raw_key = str(raw.get("cycleKey") or "").strip()
@@ -271,8 +256,8 @@ class DeskCoach:
         self._state = self._load_state()
 
     def _load_state(self) -> dict[str, Any]:
-        raw = _read_json_dict(self.state_path)
-        if raw is not None:
+        raw = read_json_dict(self.state_path)
+        if raw:
             return raw
         return {
             "sedentaryStartTs": None,
@@ -771,8 +756,8 @@ class FocusSessionStore:
         self._state = self._load()
 
     def _load(self) -> dict[str, Any]:
-        raw = _read_json_dict(self.path)
-        if raw is not None:
+        raw = read_json_dict(self.path)
+        if raw:
             return raw
         return {
             "active": None,

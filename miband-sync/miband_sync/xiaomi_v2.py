@@ -117,6 +117,47 @@ from .xiaomi_proto import (
 
 logger = logging.getLogger(__name__)
 
+try:
+    from bleak.exc import BleakError as _BleakError
+
+    BLE_TRANSPORT_ERRORS: tuple[type[BaseException], ...] = (
+        OSError,
+        RuntimeError,
+        TimeoutError,
+        asyncio.TimeoutError,
+        _BleakError,
+    )
+except ImportError:
+    BLE_TRANSPORT_ERRORS = (OSError, RuntimeError, TimeoutError, asyncio.TimeoutError)
+
+
+class _LinuxSocketTransportMixin:
+    _reader_task: asyncio.Task[None] | None
+    _sock: socket.socket | None
+    on_close: Callable[[], None] | None
+
+    def _fire_on_close(self) -> None:
+        if self.on_close:
+            try:
+                self.on_close()
+            except (RuntimeError, ValueError, OSError) as exc:
+                logger.debug("Transport on_close callback error: %s", exc)
+
+    async def disconnect(self) -> None:
+        if self._reader_task is not None:
+            self._reader_task.cancel()
+            try:
+                await self._reader_task
+            except (asyncio.CancelledError, OSError, RuntimeError) as exc:
+                logger.debug("Transport reader task ended on disconnect: %s", exc)
+            self._reader_task = None
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError as exc:
+                logger.debug("Transport socket close error: %s", exc)
+            self._sock = None
+
 PACKET_PREAMBLE = b"\xa5\xa5"
 V1_PACKET_PREAMBLE = b"\xba\xdc\xfe"
 V1_PACKET_EPILOGUE = b"\xef"
@@ -418,7 +459,7 @@ def _pack_sockaddr_l2(mac_str: str, cid: int = _L2CAP_CID_ATT, addr_type: int = 
     return struct.pack("<HH6sHBx", _AF_BLUETOOTH, 0, bdaddr, cid, addr_type)
 
 
-class LinuxLeAttTransport:
+class LinuxLeAttTransport(_LinuxSocketTransportMixin):
     """Direct Linux kernel BLE ATT transport over L2CAP CID=4 (BDADDR_LE_PUBLIC).
 
     Avoids BlueZ ControllerMode=dual BR/EDR hijacking on dual-mode Xiaomi bands
@@ -552,29 +593,10 @@ class LinuxLeAttTransport:
         except OSError as exc:
             logger.debug("LE ATT socket closed: %s", exc)
         finally:
-            if self.on_close:
-                try:
-                    self.on_close()
-                except (RuntimeError, ValueError, OSError) as exc:
-                    logger.debug("Transport on_close callback error: %s", exc)
-
-    async def disconnect(self) -> None:
-        if self._reader_task is not None:
-            self._reader_task.cancel()
-            try:
-                await self._reader_task
-            except (asyncio.CancelledError, OSError, RuntimeError):
-                pass
-            self._reader_task = None
-        if self._sock is not None:
-            try:
-                self._sock.close()
-            except OSError:
-                pass
-            self._sock = None
+            self._fire_on_close()
 
 
-class LinuxSppRfcommTransport:
+class LinuxSppRfcommTransport(_LinuxSocketTransportMixin):
     """Direct Linux BT Classic SPP RFCOMM transport (used by Mi Band 10 / 11 in Gadgetbridge).
 
     Connects directly to RFCOMM channel 5 (Serial Port Profile 0x1101), performs the
@@ -661,26 +683,7 @@ class LinuxSppRfcommTransport:
         except OSError as exc:
             logger.debug("RFCOMM socket closed: %s", exc)
         finally:
-            if self.on_close:
-                try:
-                    self.on_close()
-                except (RuntimeError, ValueError, OSError) as exc:
-                    logger.debug("Transport on_close callback error: %s", exc)
-
-    async def disconnect(self) -> None:
-        if self._reader_task is not None:
-            self._reader_task.cancel()
-            try:
-                await self._reader_task
-            except (asyncio.CancelledError, OSError, RuntimeError):
-                pass
-            self._reader_task = None
-        if self._sock is not None:
-            try:
-                self._sock.close()
-            except OSError:
-                pass
-            self._sock = None
+            self._fire_on_close()
 
 
 class XiaomiBleV2Client:
@@ -1031,7 +1034,7 @@ class XiaomiBleV2Client:
         if self._client is not None:
             try:
                 await self._client.disconnect()
-            except (OSError, RuntimeError, TimeoutError, asyncio.TimeoutError) as exc:
+            except BLE_TRANSPORT_ERRORS as exc:
                 logger.debug("Client disconnect ignored error: %s", exc)
             self._client = None
 
