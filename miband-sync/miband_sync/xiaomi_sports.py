@@ -44,6 +44,7 @@ SUBTYPE_JUMP_ROPE = 0x0E
 SUBTYPE_HIIT = 0x10
 SUBTYPE_OUTDOOR_WALKING_V2 = 0x16
 SUBTYPE_OUTDOOR_CYCLING = 0x17
+SUBTYPE_ESPORTS_FOCUS = 0x1A  # Native Mi Band 11 Esports/Game mode -> repurposed as High-Focus Mode
 
 # Xiaomi workout type code -> (Health Connect exerciseType slug, Chinese title)
 XIAOMI_WORKOUT_TYPE_MAP: dict[int, tuple[str, str]] = {
@@ -125,6 +126,7 @@ SPORTS_SUBTYPE_DEFAULT_MAP: dict[int, tuple[str, str]] = {
     SUBTYPE_HIIT: ("hiit", "HIIT 高强度间歇"),
     SUBTYPE_OUTDOOR_WALKING_V2: ("walking", "户外运动"),
     SUBTYPE_OUTDOOR_CYCLING: ("biking", "户外骑行"),
+    SUBTYPE_ESPORTS_FOCUS: ("deep_focus", "高专注模式"),
 }
 
 
@@ -520,7 +522,45 @@ def _decode_summary_fields(subtype: int, version: int, body: bytes) -> dict[str,
         r.read_u8("hr_min")
         return r.values
 
+    if subtype == SUBTYPE_ESPORTS_FOCUS:
+        return _decode_esports_focus_summary(body)
+
     return None
+
+
+def _decode_esports_focus_summary(body: bytes) -> dict[str, Any] | None:
+    """Decode Mi Band 11 Esports / High-Focus Mode (`0x1A`, v1) 127-byte summary."""
+    if len(body) < 34:
+        return None
+    t_start, t_end, active_sec = struct.unpack_from("<III", body, 14)
+    cal_burnt, cal_total = struct.unpack_from("<HH", body, 26)
+    hr_avg, hr_max, hr_min = struct.unpack_from("<BBB", body, 30)
+    out: dict[str, Any] = {
+        "time_start": int(t_start),
+        "time_end": int(t_end),
+        "active_sec": int(active_sec),
+        "calories_burnt": int(cal_burnt),
+        "calories_total": int(cal_total),
+        "hr_avg": int(hr_avg),
+        "hr_max": int(hr_max),
+        "hr_min": int(hr_min),
+        "focus_mode": True,
+    }
+    if len(body) >= 56:
+        hz1, hz2, hz3 = struct.unpack_from("<III", body, 44)
+        if hz1 + hz2 + hz3 > 0:
+            out["focus_hr_zones_sec"] = [int(hz1), int(hz2), int(hz3)]
+    if len(body) >= 74:
+        sz1, sz2, sz3 = struct.unpack_from("<III", body, 62)
+        if sz1 + sz2 + sz3 > 0:
+            out["focus_stress_zones_sec"] = [int(sz1), int(sz2), int(sz3)]
+    if len(body) >= 81:
+        s_min, s_mid, s_max = struct.unpack_from("<BBB", body, 78)
+        if s_max > 0:
+            out["focus_stress_min"] = int(s_min)
+            out["focus_stress_mid"] = int(s_mid)
+            out["focus_stress_max"] = int(s_max)
+    return out
 
 
 def _probe_unknown_summary_layout(file_ts_sec: int, subtype: int, body: bytes) -> dict[str, Any] | None:
@@ -552,6 +592,26 @@ def _probe_unknown_summary_layout(file_ts_sec: int, subtype: int, body: bytes) -
                         out["hr_min"] = int(hmin)
                 return out
     return None
+
+
+def _attach_focus_zones(hr_zones: dict[str, Any], vals: dict[str, Any]) -> None:
+    """Attach High-Focus Mode (`0x1A`) HR/stress zone breakdown onto `hr_zones`."""
+    if not vals.get("focus_mode"):
+        return
+    hr_zones["focusMode"] = True
+    for dst_k, src_k in (
+        ("focusHrZonesSec", "focus_hr_zones_sec"),
+        ("focusStressZonesSec", "focus_stress_zones_sec"),
+    ):
+        if vals.get(src_k):
+            hr_zones[dst_k] = vals[src_k]
+    for dst_k, src_k in (
+        ("focusStressMin", "focus_stress_min"),
+        ("focusStressMid", "focus_stress_mid"),
+        ("focusStressMax", "focus_stress_max"),
+    ):
+        if vals.get(src_k) is not None:
+            hr_zones[dst_k] = int(vals[src_k])
 
 
 def parse_workout_summary(
@@ -588,7 +648,7 @@ def parse_workout_summary(
     ex_type, title_cn = resolve_sport_meta(file_id.subtype, x_type)
 
     cal = vals.get("calories_burnt") or vals.get("calories_total")
-    hr_zones = {
+    hr_zones: dict[str, Any] = {
         k: int(vals[src_k])
         for k, src_k in (
             ("warmUp", "z_warm_up"),
@@ -599,6 +659,7 @@ def parse_workout_summary(
         )
         if vals.get(src_k) and int(vals[src_k]) > 0
     }
+    _attach_focus_zones(hr_zones, vals)
     spd_max = vals.get("speed_max")
     if spd_max is not None and not (0.0 < float(spd_max) < 150.0):
         spd_max = None
@@ -634,6 +695,44 @@ def parse_workout_summary(
         gpx_path=None,
         source=source,
     )
+
+
+def parse_esports_focus_details_v1(
+    file_id: Any,
+    data: bytes,
+    *,
+    device_id: str,
+    source: str = "band_sport",
+) -> list[SportWorkoutSampleRow]:
+    """Parse Mi Band 11 Esports/High-Focus (`01_1A_00_v1.bin`) 1 Hz 3-byte telemetry stream."""
+    body = _verify_or_strip_crc(data)
+    if body is None or len(body) < 21:
+        return []
+    dur_sec = struct.unpack_from("<I", body, 10)[0]
+    t_start = struct.unpack_from("<I", body, 14)[0]
+    if not (1_500_000_000 <= t_start <= 4_102_444_800):
+        t_start = int(file_id.ts_sec)
+    max_recs = (len(body) - 18) // 3
+    n_recs = min(int(dur_sec) if 0 < dur_sec <= max_recs else max_recs, max_recs)
+    workout_start_ms = int(t_start) * 1000
+    rows: list[SportWorkoutSampleRow] = []
+    for i in range(n_recs):
+        hr_bpm = int(body[18 + i * 3])
+        if 30 <= hr_bpm <= 230:
+            rows.append(
+                SportWorkoutSampleRow(
+                    device_id=device_id,
+                    workout_start_ms=workout_start_ms,
+                    ts_sec=int(t_start) + i,
+                    segment_idx=0,
+                    steps=0,
+                    heart_rate=hr_bpm,
+                    dist_dm=0,
+                    is_stationary=1,
+                    source=source,
+                )
+            )
+    return rows
 
 
 def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:

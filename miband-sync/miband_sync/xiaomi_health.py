@@ -34,6 +34,8 @@ from .raw_store import (
     SportWorkoutSampleRow,
 )
 from .xiaomi_sports import (
+    SUBTYPE_ESPORTS_FOCUS,
+    parse_esports_focus_details_v1,
     parse_workout_details_v9,
     parse_workout_gps_with_samples,
     parse_workout_summary,
@@ -1061,15 +1063,25 @@ def parse_activity_file(
                     out.sport_workouts.append(g_row)
                 out.sport_workout_samples.extend(g_samples)
             else:
-                details = parse_workout_details_v9(file_id, data)
-                if details is not None:
-                    out.parser_name = "WorkoutDetailsV9Parser"
-                    out.workout_details = details
-                    out.sport_workout_samples.extend(
-                        workout_details_to_sample_rows(details, device_id=device_id, source=source)
+                if int(file_id.subtype) == SUBTYPE_ESPORTS_FOCUS:
+                    f_samples = parse_esports_focus_details_v1(
+                        file_id, data, device_id=device_id, source=source
                     )
+                    if f_samples:
+                        out.parser_name = "EsportsFocusDetailsV1Parser"
+                        out.sport_workout_samples.extend(f_samples)
+                    else:
+                        out.parser_name = "WorkoutDetailsArchived"
                 else:
-                    out.parser_name = "WorkoutDetailsArchived"
+                    details = parse_workout_details_v9(file_id, data)
+                    if details is not None:
+                        out.parser_name = "WorkoutDetailsV9Parser"
+                        out.workout_details = details
+                        out.sport_workout_samples.extend(
+                            workout_details_to_sample_rows(details, device_id=device_id, source=source)
+                        )
+                    else:
+                        out.parser_name = "WorkoutDetailsArchived"
             return out
         out.parser_name = "sports_archived"
         return out

@@ -638,15 +638,15 @@ class HealthRawStore:
         """
         with self._connect() as conn:
             # Guard against incoming raw BLE/SPP rows whose start_ts_ms shifted relative to an
-            # existing manual_calibrated / algo_calibrated session (e.g. band re-syncs truncated
-            # 02:48->05:34 after we calibrated it to 01:55->05:57). Skipping overlapping raw rows
-            # prevents ghost duplicate rows from reappearing in sleep_sessions.
+            # existing manual_calibrated / algo_calibrated session. For `algo_calibrated`, if
+            # firmware later appends a back-to-sleep continuation (`eff_wk > max_cal_wk + 15m`),
+            # unlock and extend the anchored row in-place so auto-calibration cleanly re-runs.
             dev_ids = sorted({item[0] for item in batch})
-            cal_ranges: dict[str, list[tuple[int, int]]] = {}
+            cal_ranges: dict[str, list[tuple[int, int, str]]] = {}
             for dev in dev_ids:
                 crows = conn.execute(
                     """
-                    SELECT start_ts_ms, wakeup_ts_ms, total_min
+                    SELECT start_ts_ms, wakeup_ts_ms, total_min, source
                     FROM sleep_sessions
                     WHERE device_id = ? AND source IN ('manual_calibrated', 'algo_calibrated')
                     """,
@@ -656,24 +656,108 @@ class HealthRawStore:
                     (
                         int(cr["start_ts_ms"]),
                         int(cr["wakeup_ts_ms"] or (int(cr["start_ts_ms"]) + max(1, int(cr["total_min"] or 60)) * 60_000)),
+                        str(cr["source"]),
                     )
                     for cr in crows
                 ]
             filtered_batch = []
+            extended_count = 0
+            extend_threshold_ms = 15 * 60_000
             for item in batch:
                 dev, st_ms, wk_ms = item[0], int(item[1]), item[2]
                 t_min, src = item[6], item[14]
                 if src not in ("manual_calibrated", "algo_calibrated") and cal_ranges.get(dev):
                     eff_wk = int(wk_ms) if wk_ms is not None else (st_ms + max(1, int(t_min or 60)) * 60_000)
-                    overlaps_cal = any(
-                        st_ms < c_wk and eff_wk > c_st for c_st, c_wk in cal_ranges[dev]
-                    )
-                    if overlaps_cal:
+                    overlapping = [
+                        (c_st, c_wk, c_src)
+                        for c_st, c_wk, c_src in cal_ranges[dev]
+                        if st_ms < c_wk and eff_wk > c_st
+                    ]
+                    if overlapping:
+                        has_manual = any(c_src == "manual_calibrated" for _, _, c_src in overlapping)
+                        max_cal_wk = max(c_wk for _, c_wk, _ in overlapping)
+                        if (not has_manual) and eff_wk > max_cal_wk + extend_threshold_ms:
+                            self._unlock_and_extend_algo_sleep(conn, dev, item, overlapping, eff_wk, now)
+                            overlap_starts = {c_st for c_st, _, _ in overlapping}
+                            cal_ranges[dev] = [r for r in cal_ranges[dev] if r[0] not in overlap_starts]
+                            extended_count += 1
                         continue
                 filtered_batch.append(item)
             if filtered_batch:
                 conn.executemany(sql, filtered_batch)
-        return len(filtered_batch)
+        return len(filtered_batch) + extended_count
+
+    @staticmethod
+    def _unlock_and_extend_algo_sleep(
+        conn: sqlite3.Connection,
+        dev: str,
+        item: tuple[Any, ...],
+        overlapping: list[tuple[int, int, str]],
+        eff_wk: int,
+        now: str,
+    ) -> None:
+        """Unlock and extend an `algo_calibrated` row in-place when firmware appends a continuation."""
+        st_ms = int(item[1])
+        overlapping.sort(key=lambda x: x[0])
+        anchor_st = overlapping[0][0]
+        for extra_st, _, _ in overlapping[1:]:
+            conn.execute(
+                "DELETE FROM sleep_sessions WHERE device_id = ? AND start_ts_ms = ?",
+                (dev, extra_st),
+            )
+        conn.execute(
+            """
+            DELETE FROM sleep_stages
+            WHERE device_id = ? AND source = 'algo_calibrated' AND ts_ms >= ? AND ts_ms <= ?
+            """,
+            (dev, min(anchor_st, st_ms), eff_wk),
+        )
+        conn.execute(
+            """
+            UPDATE sleep_sessions
+            SET wakeup_ts_ms   = ?,
+                wake_date      = ?,
+                is_awake       = ?,
+                total_min      = ?,
+                deep_min       = ?,
+                light_min      = ?,
+                rem_min        = ?,
+                awake_min      = ?,
+                hrv_avg        = COALESCE(?, hrv_avg),
+                hrv_min        = CASE
+                                   WHEN hrv_min IS NOT NULL AND ? IS NOT NULL THEN MIN(hrv_min, ?)
+                                   ELSE COALESCE(?, hrv_min)
+                                 END,
+                hrv_max        = CASE
+                                   WHEN hrv_max IS NOT NULL AND ? IS NOT NULL THEN MAX(hrv_max, ?)
+                                   ELSE COALESCE(?, hrv_max)
+                                 END,
+                source         = ?,
+                updated_at     = ?
+            WHERE device_id = ? AND start_ts_ms = ?
+            """,
+            (
+                eff_wk,
+                item[4],
+                item[5],
+                item[6],
+                item[7],
+                item[8],
+                item[9],
+                item[10],
+                item[11],
+                item[12],
+                item[12],
+                item[12],
+                item[13],
+                item[13],
+                item[13],
+                item[14],
+                now,
+                dev,
+                anchor_st,
+            ),
+        )
 
     def calibrate_sleep_session(
         self,

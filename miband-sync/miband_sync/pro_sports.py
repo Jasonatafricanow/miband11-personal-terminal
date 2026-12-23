@@ -1088,6 +1088,7 @@ def compute_athlete_performance_profile(
                    distance_m, calories, hr_avg, hr_max, speed_max_kmh, source
             FROM sport_workouts
             WHERE device_id = ? AND duration_sec >= 60
+              AND COALESCE(exercise_type, '') != 'deep_focus'
             ORDER BY start_ts_ms ASC
             """,
             (device_id,),
@@ -1170,6 +1171,7 @@ def compute_athlete_performance_profile(
             JOIN sport_workout_samples s
               ON s.device_id = sw.device_id AND s.workout_start_ms = sw.start_ts_ms
             WHERE sw.device_id = ?
+              AND COALESCE(sw.exercise_type, '') != 'deep_focus'
             GROUP BY sw.start_ts_ms
             HAVING n_pts >= 120
             ORDER BY sw.start_ts_ms DESC
