@@ -164,7 +164,7 @@ def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
                 os.fsync(fh.fileno())
             os.replace(tmp_path, path)
             tmp_path = None
-        except Exception as exc:
+        except (OSError, TypeError, ValueError) as exc:
             logger.warning("Failed to persist state JSON %s: %s", path, exc)
             if tmp_path is not None:
                 try:
@@ -200,7 +200,7 @@ class AutoPushStateStore:
                 raw = json.loads(self.path.read_text(encoding="utf-8"))
                 if isinstance(raw, dict):
                     return raw
-        except Exception as exc:
+        except (OSError, json.JSONDecodeError) as exc:
             logger.warning("Failed to load auto-push state %s: %s", self.path, exc)
         return {}
 
@@ -566,7 +566,7 @@ async def maybe_auto_push_once(
     armed_at = clock() if now is None else now
     try:
         launched = await client.launch_rpk(pkg)
-    except Exception as exc:
+    except (OSError, RuntimeError, TimeoutError, asyncio.TimeoutError) as exc:
         logger.warning("Auto-push launch_rpk(%s) raised: %s", pkg, exc)
         coordinator.record_launch_failed(pkg, clock() if now is None else now)
         return None, more_pending
@@ -1430,7 +1430,7 @@ def evaluate_master_lease(
         rec = json.loads(p.read_text(encoding="utf-8"))
         if not isinstance(rec, dict):
             raise ValueError("not dict")
-    except Exception:
+    except (OSError, json.JSONDecodeError, ValueError):
         return {
             "owner": "nas_default",
             "nasShouldConnect": True,
@@ -1477,7 +1477,8 @@ def write_nas_master_state(data_dir: Path, *, mode: str, reason: str, now_ts: fl
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, path)
-    except Exception:
+    except (OSError, TypeError, ValueError) as exc:
+        logger.warning("Failed to persist NAS master state %s: %s", path, exc)
         try:
             tmp.unlink(missing_ok=True)
         except OSError:

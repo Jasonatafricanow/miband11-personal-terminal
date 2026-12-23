@@ -555,15 +555,15 @@ class LinuxLeAttTransport:
             if self.on_close:
                 try:
                     self.on_close()
-                except Exception:
-                    pass
+                except (RuntimeError, ValueError, OSError) as exc:
+                    logger.debug("Transport on_close callback error: %s", exc)
 
     async def disconnect(self) -> None:
         if self._reader_task is not None:
             self._reader_task.cancel()
             try:
                 await self._reader_task
-            except Exception:
+            except (asyncio.CancelledError, OSError, RuntimeError):
                 pass
             self._reader_task = None
         if self._sock is not None:
@@ -664,15 +664,15 @@ class LinuxSppRfcommTransport:
             if self.on_close:
                 try:
                     self.on_close()
-                except Exception:
-                    pass
+                except (RuntimeError, ValueError, OSError) as exc:
+                    logger.debug("Transport on_close callback error: %s", exc)
 
     async def disconnect(self) -> None:
         if self._reader_task is not None:
             self._reader_task.cancel()
             try:
                 await self._reader_task
-            except Exception:
+            except (asyncio.CancelledError, OSError, RuntimeError):
                 pass
             self._reader_task = None
         if self._sock is not None:
@@ -857,7 +857,7 @@ class XiaomiBleV2Client:
 
         try:
             cmd = decode_command(body)
-        except Exception as exc:
+        except (ValueError, KeyError, IndexError, struct.error) as exc:
             logger.warning("Failed to decode protobuf command: %s", exc)
             return
 
@@ -1031,8 +1031,8 @@ class XiaomiBleV2Client:
         if self._client is not None:
             try:
                 await self._client.disconnect()
-            except Exception:
-                pass
+            except (OSError, RuntimeError, TimeoutError, asyncio.TimeoutError) as exc:
+                logger.debug("Client disconnect ignored error: %s", exc)
             self._client = None
 
     async def fetch_device_info(self, timeout: float = 6.0) -> DeviceInfo | None:

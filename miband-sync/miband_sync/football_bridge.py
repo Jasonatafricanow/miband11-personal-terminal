@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import sqlite3
 import statistics
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -42,7 +43,7 @@ def get_football_store(config: Config) -> FootballStore:
                     if isinstance(item, dict) and item.get("ts"):
                         fb.save_sprint_test(item, tz=config.tzinfo)
             legacy.rename(config.data_dir / "football_tests.json.migrated")
-        except Exception as exc:
+        except (OSError, json.JSONDecodeError, sqlite3.Error, ValueError, TypeError) as exc:
             logger.warning("Legacy football_tests.json migration skipped: %s", exc)
     return fb
 
@@ -280,7 +281,7 @@ def collect_multisport_load_sessions(
                         "totalDistanceM": tel.get("totalDistanceM"),
                     }
                 sessions.append(sess_item)
-    except Exception as exc:
+    except (sqlite3.Error, OSError, ValueError, TypeError, KeyError) as exc:
         logger.warning("Skipping band sport_workouts for unified ACWR: %s", exc)
 
     # 2. Kettlebell strength sessions from focus_state.json (group sets within 20 min into one session)
@@ -338,7 +339,7 @@ def collect_multisport_load_sessions(
                         "burnout": int(max(45, min(88, round(48 + kb_load * 0.6)))),
                     }
                 )
-        except Exception as exc:
+        except (OSError, json.JSONDecodeError, ValueError, TypeError, KeyError) as exc:
             logger.debug("Skipping kettlebell history for unified ACWR: %s", exc)
 
     return sessions

@@ -22,6 +22,7 @@ import os
 import sqlite3
 import statistics
 import time
+import urllib.error
 from bisect import bisect_right
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
@@ -105,7 +106,7 @@ def _read_json(path: Path) -> dict[str, Any]:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
         return raw if isinstance(raw, dict) else {}
-    except Exception:
+    except (OSError, json.JSONDecodeError):
         return {}
 
 
@@ -1177,7 +1178,7 @@ def evaluate_hr_motion_residuals(
             except sqlite3.OperationalError:
                 fb_rows = None
                 continue
-            except Exception as exc:
+            except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
                 logger.debug("Skipping football.db workout_windows for Brage residuals: %s", exc)
                 fb_rows = None
                 break
@@ -1209,7 +1210,7 @@ def evaluate_hr_motion_residuals(
                     continue
                 if en_k >= start_ms - 3_600_000 and st_k < end_ms and en_k > st_k:
                     workout_windows.append((st_k, en_k))
-        except Exception as exc:
+        except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
             logger.debug("Skipping focus_state.json kbHistory for Brage residuals: %s", exc)
     workout_windows.sort(key=lambda w: w[0])
     return compute_hr_motion_residuals(
@@ -1297,7 +1298,7 @@ def compute_ewma_readiness(
             # so Day-1 single workouts or multi-set kettlebell sessions never emit a 3.6x ACWR alert.
             if lt.get("ratio") is not None and chronic_val >= 5.0 and sessions_28d >= 3 and active_days_28d >= 3:
                 acwr_ratio = round(float(lt["ratio"]), 2)
-    except Exception as exc:
+    except (sqlite3.Error, OSError, ValueError, TypeError, KeyError) as exc:
         logger.warning("Failed to compute ACWR loadTrend for EWMA readiness: %s", exc)
 
     hrv_autonomic = compute_hrv_autonomic_metrics(history, target_day)
@@ -1311,7 +1312,7 @@ def compute_ewma_readiness(
     hr_motion_residuals: dict[str, Any] | None = None
     try:
         hr_motion_residuals = evaluate_hr_motion_residuals(store, config, as_of_date=target_day, lookback_days=14)
-    except Exception as exc:
+    except (sqlite3.Error, OSError, ValueError, TypeError, KeyError) as exc:
         logger.warning("Failed to evaluate Brage HR motion residuals: %s", exc)
         hr_motion_residuals = None
 
@@ -2394,7 +2395,15 @@ def synthesize_intervention(
             if decision["channel"] not in ("band_wrist", "agent_webhook", "memory_only"):
                 decision["channel"] = guardrail["effectiveMaxChannel"]
             reasoner = "llm_json_schema"
-        except Exception as exc:
+        except (
+            OSError,
+            urllib.error.URLError,
+            json.JSONDecodeError,
+            ValueError,
+            KeyError,
+            TypeError,
+            RuntimeError,
+        ) as exc:
             logger.warning("LLM synthesis failed, falling back to deterministic policy: %s", exc)
             decision = None
 
@@ -2540,7 +2549,7 @@ def run_proactive_health_cycle(
                 dispatch["webhookSent"] = 200 <= int(wh_status) < 300
                 dispatch["webhookStatus"] = wh_status
                 dispatch["webhookResponse"] = wh_body
-            except Exception as exc:
+            except (OSError, urllib.error.URLError, ValueError, TypeError, RuntimeError) as exc:
                 dispatch["webhookError"] = str(exc)
 
     # Stage 6: Closed-loop episodic writeback to MR-Mem & Statebar

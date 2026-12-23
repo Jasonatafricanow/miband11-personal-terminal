@@ -29,6 +29,16 @@ MAX_SLEEP_CYCLE_AGE_SEC = 48 * 3600
 RECENT_BASELINE_WINDOW_SEC = 14 * 24 * 3600
 
 
+def _read_json_dict(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
@@ -69,62 +79,58 @@ def sync_water_state_cycle(
         return load_water_state(data_dir, ck, target=target)
 
     path = _water_state_path(data_dir)
-    if path.is_file():
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
-            raw = None
-        if isinstance(raw, dict):
-            old_ck = str(raw.get("cycleKey") or "").strip()
-            if old_ck == ck:
-                return load_water_state(data_dir, ck, target=target)
-            old_cnt = max(0, int(raw.get("count") or 0))
-            old_tgt = max(1, int(raw.get("target") or target))
-            if old_cnt > 0:
-                old_ms = int(raw.get("updatedAtMs") or 0)
-                if old_ms <= 0 and raw.get("updatedAt"):
-                    odt = _parse_iso_ts(raw.get("updatedAt"))
-                    if odt is not None:
-                        old_ms = int(odt.timestamp() * 1000)
-                if old_ms <= 0:
-                    old_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-                old_dt = datetime.fromtimestamp(old_ms / 1000.0, tz=timezone.utc)
-                old_local = old_dt.astimezone(tz) if tz is not None else old_dt
-                old_day = old_local.strftime("%Y-%m-%d")
-                existing_evs = load_water_events(data_dir, since_ms=0, limit=1000)
-                has_cycle_ev = any(
-                    str(ev.get("cycleKey") or "") == old_ck and old_ck
-                    for ev in existing_evs
+    raw = _read_json_dict(path)
+    if raw is not None:
+        old_ck = str(raw.get("cycleKey") or "").strip()
+        if old_ck == ck:
+            return load_water_state(data_dir, ck, target=target)
+        old_cnt = max(0, int(raw.get("count") or 0))
+        old_tgt = max(1, int(raw.get("target") or target))
+        if old_cnt > 0:
+            old_ms = int(raw.get("updatedAtMs") or 0)
+            if old_ms <= 0 and raw.get("updatedAt"):
+                odt = _parse_iso_ts(raw.get("updatedAt"))
+                if odt is not None:
+                    old_ms = int(odt.timestamp() * 1000)
+            if old_ms <= 0:
+                old_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+            old_dt = datetime.fromtimestamp(old_ms / 1000.0, tz=timezone.utc)
+            old_local = old_dt.astimezone(tz) if tz is not None else old_dt
+            old_day = old_local.strftime("%Y-%m-%d")
+            existing_evs = load_water_events(data_dir, since_ms=0, limit=1000)
+            has_cycle_ev = any(
+                str(ev.get("cycleKey") or "") == old_ck and old_ck
+                for ev in existing_evs
+            )
+            has_day_ev = any(
+                (
+                    datetime.fromtimestamp(int(ev.get("tsMs") or 0) / 1000.0, tz=timezone.utc)
+                    .astimezone(tz)
+                    .strftime("%Y-%m-%d")
+                    if (tz is not None and int(ev.get("tsMs") or 0) > 0)
+                    else str(ev.get("date") or "")
                 )
-                has_day_ev = any(
-                    (
-                        datetime.fromtimestamp(int(ev.get("tsMs") or 0) / 1000.0, tz=timezone.utc)
-                        .astimezone(tz)
-                        .strftime("%Y-%m-%d")
-                        if (tz is not None and int(ev.get("tsMs") or 0) > 0)
-                        else str(ev.get("date") or "")
-                    )
-                    == old_day
-                    for ev in existing_evs
-                )
-                if not has_cycle_ev and not has_day_ev:
-                    ev = {
-                        "tsMs": old_ms,
-                        "date": old_day,
-                        "delta": old_cnt,
-                        "volumeMl": old_cnt * 250,
-                        "cycleKey": old_ck,
-                        "countAfter": old_cnt,
-                        "backfilled": True,
-                    }
-                    try:
-                        ev_path = _water_events_path(data_dir)
-                        ev_path.parent.mkdir(parents=True, exist_ok=True)
-                        with open(ev_path, "a", encoding="utf-8") as fh:
-                            fh.write(json.dumps(ev, ensure_ascii=False, separators=(",", ":")) + "\n")
-                    except OSError as exc:
-                        logger.warning("Failed appending backfilled water event: %s", exc)
-            target = old_tgt
+                == old_day
+                for ev in existing_evs
+            )
+            if not has_cycle_ev and not has_day_ev:
+                ev = {
+                    "tsMs": old_ms,
+                    "date": old_day,
+                    "delta": old_cnt,
+                    "volumeMl": old_cnt * 250,
+                    "cycleKey": old_ck,
+                    "countAfter": old_cnt,
+                    "backfilled": True,
+                }
+                try:
+                    ev_path = _water_events_path(data_dir)
+                    ev_path.parent.mkdir(parents=True, exist_ok=True)
+                    with open(ev_path, "a", encoding="utf-8") as fh:
+                        fh.write(json.dumps(ev, ensure_ascii=False, separators=(",", ":")) + "\n")
+                except OSError as exc:
+                    logger.warning("Failed appending backfilled water event: %s", exc)
+        target = old_tgt
 
     now_utc = datetime.now(timezone.utc)
     now_ms = int(now_utc.timestamp() * 1000)
@@ -167,7 +173,7 @@ def load_water_state(data_dir: Path, cycle_key: str, *, target: int = WATER_TARG
                         updated_at_ms = int(dt.timestamp() * 1000)
                 if not cycle_key and raw.get("cycleKey"):
                     cycle_key = str(raw["cycleKey"])
-        except Exception:
+        except (OSError, json.JSONDecodeError, ValueError, TypeError):
             count = 0
     return {
         "cycleKey": str(cycle_key),
@@ -246,7 +252,7 @@ def load_water_events(data_dir: Path, *, since_ms: int = 0, limit: int = 200) ->
             ts = int(obj.get("tsMs") or 0)
             if ts > since_ms:
                 rows.append(obj)
-        except Exception:
+        except (json.JSONDecodeError, ValueError, TypeError, AttributeError):
             continue
     rows.sort(key=lambda x: int(x.get("tsMs") or 0))
     return rows[-limit:] if len(rows) > limit else rows
@@ -283,15 +289,7 @@ def load_water_daily_summary(
 
     # Fallback: if today (or updatedAt date) has water clicks recorded before water_events.jsonl existed,
     # inspect raw water_state.json directly so biological-cycle key shifts never drop today's hydration.
-    raw_ws: dict[str, Any] | None = None
-    ws_path = _water_state_path(data_dir)
-    if ws_path.is_file():
-        try:
-            parsed_ws = json.loads(ws_path.read_text(encoding="utf-8"))
-            if isinstance(parsed_ws, dict):
-                raw_ws = parsed_ws
-        except Exception:
-            raw_ws = None
+    raw_ws = _read_json_dict(_water_state_path(data_dir))
     cand_ws = raw_ws if (raw_ws and int(raw_ws.get("count") or 0) > 0) else (
         water_state if isinstance(water_state, dict) else None
     )
@@ -338,15 +336,9 @@ def load_water_daily_summary(
 
 
 def _load_saved_sleep_cycle(data_dir: Path) -> dict[str, Any] | None:
-    path = _sleep_cycle_state_path(data_dir)
-    if not path.is_file():
-        return None
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(raw, dict) and raw.get("key") and raw.get("resetCalendarDate"):
-            return raw
-    except Exception:
-        return None
+    raw = _read_json_dict(_sleep_cycle_state_path(data_dir))
+    if raw is not None and raw.get("key") and raw.get("resetCalendarDate"):
+        return raw
     return None
 
 

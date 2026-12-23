@@ -57,7 +57,7 @@ def list_family_members(data_dir: Path) -> list[dict[str, Any]]:
                     total_records = int(meta.get("total_xml_records") or 0)
             finally:
                 conn.close()
-        except Exception:
+        except (sqlite3.Error, OSError, ValueError, TypeError):
             continue
         members.append(
             {

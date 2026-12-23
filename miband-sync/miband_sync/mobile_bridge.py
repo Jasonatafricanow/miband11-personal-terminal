@@ -18,8 +18,11 @@ import json
 import logging
 import os
 import shutil
+import sqlite3
+import struct
 import threading
 import time
+import urllib.error
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -79,7 +82,7 @@ def _sanitize_url_for_log(raw_url: str) -> str:
             port_s = f":{u.port}" if u.port else ""
             clean_path = (u.path or "").split(";", 1)[0]
             return f"{u.scheme}://{host}{port_s}{clean_path}"
-    except Exception:
+    except (ValueError, TypeError):
         pass
     return "<configured>"
 
@@ -118,7 +121,7 @@ def pop_mobile_outbox_commands(data_dir: Path, *, app_version: str = "") -> list
         return []
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
+    except (OSError, json.JSONDecodeError):
         return []
     items = raw if isinstance(raw, list) else (raw.get("commands") if isinstance(raw, dict) else None)
     if not isinstance(items, list) or not items:
@@ -142,7 +145,7 @@ def pop_mobile_outbox_commands(data_dir: Path, *, app_version: str = "") -> list
         else:
             try:
                 path.unlink(missing_ok=True)
-            except Exception:
+            except OSError:
                 _atomic_write_json(path, {"commands": []})
     return dispatch
 
@@ -204,7 +207,7 @@ def _read_json(path: Path) -> dict[str, Any]:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
         return raw if isinstance(raw, dict) else {}
-    except Exception:
+    except (OSError, json.JSONDecodeError):
         return {}
 
 
@@ -268,7 +271,7 @@ def resolve_personal_hrr_baseline(
                 ).fetchone()
                 if row_max and row_max[0]:
                     obs_max_hr = int(row_max[0])
-        except Exception as exc:
+        except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
             logger.warning("resolve_personal_hrr_baseline query failed: %s", exc)
     if rhr_vals:
         rhr_vals.sort()
@@ -636,7 +639,7 @@ def _load_workouts_for_export(
                         "source": str(sw.get("source") or "band_sport"),
                     }
                 )
-        except Exception as exc:
+        except (sqlite3.Error, OSError, ValueError, TypeError, KeyError) as exc:
             logger.debug("Skipping native sport_workouts export: %s", exc)
 
     # 1. Kettlebell strength sessions from focus_state.json
@@ -708,7 +711,7 @@ def _load_workouts_for_export(
                         "source": str(m.get("source") or "football_store"),
                     }
                 )
-        except Exception as exc:
+        except (sqlite3.Error, OSError, ValueError, TypeError, KeyError) as exc:
             logger.debug("Skipping football workouts export: %s", exc)
 
     # 3. Settled backend %HRR auto-detected workouts (strictly deduplicated against native/manual workouts,
@@ -765,7 +768,7 @@ def _load_workouts_for_export(
                 ):
                     if int(aw["endTsMs"]) > auto_since_ms:
                         out.append(aw)
-        except Exception as exc:
+        except (sqlite3.Error, OSError, ValueError, TypeError, KeyError) as exc:
             logger.warning("Skipping auto-detected workouts export: %s", exc)
 
     out.sort(key=lambda x: x["startTsMs"])
@@ -1292,7 +1295,7 @@ def ingest_mobile_raw_bins(
                         workout_exercise_type=ov_ex or store.get_workout_exercise_type(config.device_id, gps_fid.ts_sec * 1000),
                     )
                 )
-            except Exception as exc:
+            except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, struct.error) as exc:
                 logger.warning("Companion GPS re-denoise skipped for %s: %s", comp_gps.name, exc)
 
     counts = commit_parsed_files(store, parsed_files, source="mobile_spp") if parsed_files else {
@@ -1330,7 +1333,7 @@ def ingest_mobile_raw_bins(
                     src_bytes = Path(gp).read_bytes()
                     if not dest.exists() or dest.read_bytes() != src_bytes:
                         shutil.copy2(gp, dest)
-        except Exception as exc:
+        except OSError as exc:
             logger.debug("Soccer GPX auto-copy skipped: %s", exc)
     # Upgrade any pending HR-less or 1-min-fallback matches (e.g. FR935 `.fit` uploaded before Mi Band `00_v9` sync)
     if counts.get("sport_workouts") or counts.get("sport_workout_samples") or counts.get("activity_minutes"):
@@ -1368,7 +1371,7 @@ def ingest_mobile_raw_bins(
                     hr_rest=rhr_bf,
                     hr_max=hrmax_bf,
                 )
-        except Exception as exc:
+        except (sqlite3.Error, OSError, ValueError, KeyError, TypeError) as exc:
             logger.debug("Pending football match HR backfill skipped: %s", exc)
     affected = list(counts.get("affected_dates") or [])
     # Automatically optimize/calibrate any newly settled raw firmware sleep sessions using our
@@ -1393,7 +1396,7 @@ def ingest_mobile_raw_bins(
                     len(calibrated_sleeps),
                     [c.get("recordId") for c in calibrated_sleeps],
                 )
-        except Exception as exc:
+        except (sqlite3.Error, OSError, ValueError, KeyError, TypeError) as exc:
             logger.warning("Auto sleep calibration after raw-bin ingest skipped: %s", exc)
 
     pushed_ok = 0
@@ -1401,7 +1404,7 @@ def ingest_mobile_raw_bins(
         try:
             ps = push_days_to_nutrition(store, config, dates=affected)
             pushed_ok = int(ps.pushed_ok)
-        except Exception as exc:
+        except (OSError, urllib.error.URLError, ValueError, TypeError, RuntimeError) as exc:
             logger.warning("Mobile raw-bin nutrition push skipped: %s", exc)
 
     return {
@@ -1509,7 +1512,7 @@ def _read_last_jsonl_entry(path: Path) -> dict[str, Any] | None:
                 obj = json.loads(s)
                 if isinstance(obj, dict):
                     return obj
-    except Exception:
+    except (OSError, json.JSONDecodeError):
         return None
     return None
 
@@ -1584,7 +1587,7 @@ def _append_battery_history_if_needed(
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
-    except Exception as exc:
+    except (OSError, TypeError, ValueError) as exc:
         logger.warning("Failed to append battery_history.jsonl: %s", exc)
         return None
     return entry
@@ -1604,7 +1607,7 @@ def summarize_battery_history(data_dir: Path, *, lookback_hours: float = 48.0, n
             continue
         try:
             obj = json.loads(s)
-        except Exception:
+        except (json.JSONDecodeError, TypeError):
             continue
         if isinstance(obj, dict) and float(obj.get("ts") or 0.0) >= cutoff and isinstance(obj.get("battery"), int):
             pts.append(obj)
@@ -1739,7 +1742,7 @@ def record_mobile_heartbeat_and_poll_outbox(
                 now_ts=now_ts,
             )
             commands.extend(spo2_cmds)
-        except Exception as exc:
+        except (OSError, sqlite3.Error, json.JSONDecodeError, ValueError, KeyError, TypeError) as exc:
             logger.warning("Mobile SmartSpO2 check error: %s", exc)
 
         # 2.5 Evaluate live circadian guardrails (02:30 focus cutoff + post-allnighter anti-noon lock-in)
@@ -1760,7 +1763,7 @@ def record_mobile_heartbeat_and_poll_outbox(
                 )
                 if circ_cmd is not None:
                     commands.append(circ_cmd)
-            except Exception as exc:
+            except (OSError, sqlite3.Error, json.JSONDecodeError, ValueError, KeyError, TypeError) as exc:
                 logger.warning("Circadian guardrail check error: %s", exc)
 
         # 3. Change-driven silent WatchFace sync via `launch_rpk` + persisted one-shot autoClose.
@@ -1790,7 +1793,7 @@ def record_mobile_heartbeat_and_poll_outbox(
                             }
                         )
                         launched_sync_pkg = True
-            except Exception as exc:
+            except (OSError, sqlite3.Error, json.JSONDecodeError, ValueError, KeyError, TypeError) as exc:
                 logger.debug("Mobile outbox health check skipped: %s", exc)
 
             if not launched_sync_pkg:
@@ -1809,7 +1812,7 @@ def record_mobile_heartbeat_and_poll_outbox(
                                     "reason": "changed",
                                 }
                             )
-                except Exception as exc:
+                except (OSError, json.JSONDecodeError, ValueError, KeyError, TypeError) as exc:
                     logger.debug("Mobile outbox workbench check skipped: %s", exc)
 
         # 4. Pop any queued one-shot OTA / raw protobuf commands (version-gated for v1.4.4+)
@@ -1817,7 +1820,7 @@ def record_mobile_heartbeat_and_poll_outbox(
             queued = pop_mobile_outbox_commands(config.data_dir, app_version=rec["appVersion"])
             if queued:
                 commands.extend(queued)
-        except Exception as exc:
+        except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
             logger.warning("Mobile outbox pop failed: %s", exc)
 
     out_hb: dict[str, Any] = {
@@ -1844,7 +1847,7 @@ def append_mobile_timeline_events(config: Config, events: list[dict[str, Any]]) 
             try:
                 obj = json.loads(line)
                 seen_keys.add((int(obj.get("tsMs") or 0), str(obj.get("kind") or "")))
-            except Exception:
+            except (json.JSONDecodeError, ValueError, TypeError, AttributeError):
                 continue
 
     accepted = 0
@@ -1872,7 +1875,7 @@ def append_mobile_timeline_events(config: Config, events: list[dict[str, Any]]) 
                 hit = lookup_calibrated_place(config.archive_dir, lat_v, lon_v)
                 if hit and hit.get("name"):
                     place_v = str(hit["name"])[:48]
-            except Exception:
+            except (sqlite3.Error, OSError, ValueError, TypeError):
                 pass
         rec = {
             "tsMs": ts_ms,
@@ -1912,7 +1915,7 @@ def _load_mobile_events_window(data_dir: Path, start_ms: int, end_ms: int) -> li
                     continue
                 seen.add(key)
                 out.append(obj)
-        except Exception:
+        except (json.JSONDecodeError, ValueError, TypeError, AttributeError):
             continue
     out.sort(key=lambda x: int(x.get("tsMs") or 0))
     return out
@@ -1965,7 +1968,7 @@ def _load_hr_alerts_window(data_dir: Path, start_ms: int, end_ms: int) -> list[d
     for p in sorted(raw_dir.glob("*_00_09_00_*.bin")):
         try:
             rec = parse_hr_alert_file(p.read_bytes())
-        except Exception:
+        except (OSError, ValueError, struct.error):
             continue
         if not rec:
             continue
@@ -2122,7 +2125,7 @@ def build_day_activity_timeline(
     try:
         nut_bundle = fetch_health_connect_nutrition_bundle(config, days=3)
         meal_clusters = _cluster_meals_for_day(list(nut_bundle.get("meals") or []), s_ms, e_ms)
-    except Exception as exc:
+    except (OSError, urllib.error.URLError, json.JSONDecodeError, ValueError, KeyError, TypeError) as exc:
         logger.debug("Skipping nutrition fetch for timeline %s: %s", day_str, exc)
     consumed_meal_idx: set[int] = set()
 
@@ -2980,7 +2983,7 @@ def build_day_activity_timeline(
             ).fetchone()
             if drow and drow["steps"] is not None:
                 band_steps = max(total_steps, int(drow["steps"]))
-    except Exception as exc:
+    except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
         logger.debug("Skipping daily_summaries step lookup for %s: %s", day_str, exc)
 
     today_str = now_local.strftime("%Y-%m-%d")
@@ -3013,7 +3016,7 @@ def build_day_activity_timeline(
                 water_target = int(ws["target"])
             water_cnt = water_daily_cnt
             water_ml = water_daily_ml
-    except Exception as exc:
+    except (OSError, json.JSONDecodeError, ValueError, TypeError, KeyError) as exc:
         logger.debug("Skipping hydration enrichment in timeline for %s: %s", day_str, exc)
 
     latest_hr: int | None = None
@@ -3032,7 +3035,7 @@ def build_day_activity_timeline(
     if sleep_hrv is None:
         try:
             sleep_hrv = store.get_day_sleep_hrv_avg(config.device_id, day_str)
-        except Exception as exc:
+        except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
             logger.debug("Skipping sleep HRV lookup in timeline for %s: %s", day_str, exc)
     mob_host = load_mobile_host_state(config.data_dir) or {}
 
@@ -3177,7 +3180,7 @@ def ingest_garmin_fit_upload(
                         band_hr_map[int(row["ts_ms"]) // 1000] = int(row["heart_rate"])
                     for row in s_hr_rows:
                         band_hr_map[int(row["ts_sec"])] = int(row["heart_rate"])
-        except Exception:
+        except (sqlite3.Error, OSError, ValueError, TypeError):
             band_hr_map = {}
 
     def _lookup_band_hr(ts_s: int) -> int | None:
@@ -3234,7 +3237,7 @@ def ingest_garmin_fit_upload(
             pitch_detect = det if isinstance(det, dict) else None
             if isinstance(det, dict) and det.get("isFootball"):
                 is_football = True
-        except Exception:
+        except (ValueError, TypeError, KeyError, ZeroDivisionError):
             pitch_detect = None
 
     ex_type = "soccer" if is_football else (
@@ -3303,7 +3306,7 @@ def ingest_garmin_fit_upload(
                 "cyclingPower": pro_full.get("cyclingPower"),
                 "hrr60": pro_full.get("hrr60"),
             }
-        except Exception as exc:
+        except (ValueError, TypeError, KeyError, ZeroDivisionError) as exc:
             logger.debug("Skipping pro_sports enrichment on FIT upload: %s", exc)
 
     meta_blob: dict[str, Any] = {

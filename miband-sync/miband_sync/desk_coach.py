@@ -26,6 +26,16 @@ PC_PRESENCE_HISTORY_FILE = "pc_presence_history.jsonl"
 DESK_COACH_STATE_FILE = "desk_coach_state.json"
 
 
+def _read_json_dict(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
 def _atomic_write_json(path: Path, obj: dict[str, Any]) -> None:
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
@@ -36,7 +46,7 @@ def _atomic_write_json(path: Path, obj: dict[str, Any]) -> None:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, path)
-    except Exception as exc:
+    except (OSError, TypeError, ValueError) as exc:
         logger.warning("Failed atomic JSON write %s: %s", path, exc)
         try:
             tmp.unlink(missing_ok=True)
@@ -79,7 +89,7 @@ def _append_pc_presence_history(path: Path, record: dict[str, Any]) -> None:
             tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
             tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
             os.replace(tmp, path)
-    except Exception as exc:
+    except (OSError, TypeError, ValueError) as exc:
         logger.debug("Failed appending PC presence history %s: %s", path, exc)
 
 
@@ -99,9 +109,9 @@ def load_pc_presence_window(data_dir: Path, start_ts: float, end_ts: float) -> l
                 ts = float(obj.get("ts") or 0.0)
                 if start_ts - 60 <= ts <= end_ts + 60:
                     out.append(obj)
-            except Exception:
+            except (json.JSONDecodeError, ValueError, TypeError, AttributeError):
                 continue
-    except Exception:
+    except (OSError, UnicodeDecodeError):
         return []
     return out
 
@@ -204,33 +214,26 @@ def load_pc_presence(data_dir: Path, *, now_ts: float | None = None, max_age_sec
         out = dict(raw)
         out["ageSec"] = round(max(0.0, age), 1)
         return out
-    except Exception:
+    except (OSError, json.JSONDecodeError, ValueError, TypeError):
         return None
 
 
 def _load_water_state(data_dir: Path) -> dict[str, Any]:
-    path = Path(data_dir) / "water_state.json"
-    if not path.is_file():
-        return {}
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict):
-            return {}
-    except Exception:
+    raw = _read_json_dict(Path(data_dir) / "water_state.json")
+    if raw is None:
         return {}
 
     # Cross-check persisted biological sleep cycle so stale water_state.json from a prior
     # sleep cycle never leaks outdated cup counts into DeskCoach alerts.
-    cyc_path = Path(data_dir) / "sleep_cycle_state.json"
-    if cyc_path.is_file():
+    cyc = _read_json_dict(Path(data_dir) / "sleep_cycle_state.json")
+    if cyc is not None:
         try:
-            cyc = json.loads(cyc_path.read_text(encoding="utf-8"))
-            active_key = str((cyc or {}).get("key") or "").strip() if isinstance(cyc, dict) else ""
+            active_key = str(cyc.get("key") or "").strip()
             raw_key = str(raw.get("cycleKey") or "").strip()
             if active_key and raw_key and raw_key != active_key:
                 tgt = max(1, int(raw.get("target") or 8))
                 return {"cycleKey": active_key, "count": 0, "target": tgt, "remaining": tgt}
-        except Exception:
+        except (ValueError, TypeError):
             pass
     return raw
 
@@ -268,13 +271,9 @@ class DeskCoach:
         self._state = self._load_state()
 
     def _load_state(self) -> dict[str, Any]:
-        if self.state_path.is_file():
-            try:
-                raw = json.loads(self.state_path.read_text(encoding="utf-8"))
-                if isinstance(raw, dict):
-                    return raw
-            except Exception:
-                pass
+        raw = _read_json_dict(self.state_path)
+        if raw is not None:
+            return raw
         return {
             "sedentaryStartTs": None,
             "lastAlertTs": None,
@@ -772,13 +771,9 @@ class FocusSessionStore:
         self._state = self._load()
 
     def _load(self) -> dict[str, Any]:
-        if self.path.is_file():
-            try:
-                raw = json.loads(self.path.read_text(encoding="utf-8"))
-                if isinstance(raw, dict):
-                    return raw
-            except Exception:
-                pass
+        raw = _read_json_dict(self.path)
+        if raw is not None:
+            return raw
         return {
             "active": None,
             "todayDate": "",

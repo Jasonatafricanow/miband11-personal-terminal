@@ -1229,7 +1229,7 @@ def save_raw_activity_bin(raw_dir: Path, fid: ActivityFileId, data: bytes) -> Pa
             try:
                 old_row = parse_daily_summary(fid, existing, device_id="_chk", tz=timezone.utc, source="chk")
                 new_row = parse_daily_summary(fid, data, device_id="_chk", tz=timezone.utc, source="chk")
-            except Exception:
+            except (ValueError, struct.error, IndexError, TypeError, OverflowError):
                 # Fail closed: preserve existing valid archive if incoming bytes cannot be parsed safely
                 return target
             if old_row is not None:
@@ -1281,7 +1281,7 @@ def reparse_raw_bin_dir(
                     raw_dir=Path(raw_dir),
                 )
             )
-        except Exception as exc:
+        except (OSError, ValueError, struct.error, IndexError, KeyError, TypeError, zlib.error) as exc:
             logger.warning("Skip reparse %s: %s", p.name, exc)
     if not parsed:
         return {"files": 0, "hrv_samples": 0, "manual_samples": 0}

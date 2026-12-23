@@ -9,6 +9,7 @@ import math
 import re
 import sqlite3
 import statistics
+import struct
 import threading
 import xml.etree.ElementTree as ET
 from bisect import bisect_left
@@ -439,7 +440,7 @@ def _resolve_match_source_path(data_dir: Path | None, source_path: str | None) -
         cand = (base / sp).resolve()
         cand.relative_to(base)
         return cand if cand.is_file() else None
-    except Exception:
+    except (OSError, ValueError):
         return None
 
 
@@ -574,7 +575,7 @@ def _recompute_pitch_mode_for_match(
             try:
                 src_bytes = sp.read_bytes()
                 src_name = sp.name
-            except Exception as exc:
+            except OSError as exc:
                 logger.warning("Could not read archived track %s for cross-52m recalibration: %s", sp, exc)
                 src_bytes = None
 
@@ -652,7 +653,7 @@ def _recompute_pitch_mode_for_match(
             out["metabolic"] = met
             out["summary"] = new_summary
             return out
-        except Exception as exc:
+        except (OSError, ValueError, KeyError, TypeError, ET.ParseError, struct.error) as exc:
             logger.warning("Cross-52m mechanical recomputation failed, keeping computed thresholds intact: %s", exc)
 
     met, new_summary = _apply_pitch_calibration_metadata(
@@ -1444,8 +1445,10 @@ class FootballStore:
                                     device_id=device_id,
                                 )
                             )
-                    except Exception as exc:
-                        logger.warning("Pending HR re-analysis skipped for %s (%s): %s", cur["session_id"], sp.name, exc)
+                    except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, ET.ParseError, struct.error) as exc:
+                        logger.warning(
+                            "Pending HR re-analysis skipped for %s (%s): %s", cur["session_id"], sp.name, exc
+                        )
                     # Never fall through into raw unfiltered fallback when an archived track file exists
                     continue
 
@@ -1551,7 +1554,7 @@ class FootballStore:
                             up_r = conn.execute("SELECT * FROM matches WHERE id = ?", (int(cur["id"]),)).fetchone()
                         if up_r is not None:
                             upgraded.append(self._match_row_to_dict(up_r))
-                except Exception as exc:
+                except (sqlite3.Error, OSError, ValueError, KeyError, TypeError) as exc:
                     logger.warning("Direct band HR backfill skipped for %s: %s", cur["session_id"], exc)
             return upgraded
 
@@ -1714,7 +1717,7 @@ def _fuse_band_hr_into_points(
                 band_hr_pts = sorted(merged_hr.items())
                 if band_hr_pts:
                     res_tag = "1min_band"
-    except Exception as exc:
+    except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
         logger.warning("Failed to query Mi Band HR for GPX/FIT fusion: %s", exc)
         band_hr_pts = []
     if not band_hr_pts:
@@ -2862,7 +2865,7 @@ def _band_hr_watermark(
                 ).fetchone()[0]
             )
             return (c1, c2)
-    except Exception:
+    except (sqlite3.Error, OSError, ValueError, TypeError):
         return (-1, -1)
 
 
@@ -2960,7 +2963,7 @@ def scan_football_inbox(
                 rec_geo = dict(rec.get("geo") or {})
                 rec_geo["source_path"] = rel_sp
                 rec["geo"] = rec_geo
-            except Exception:
+            except (OSError, ValueError):
                 pass
             saved = fb_store.upsert_match(rec, raw_bytes=raw, filename=p.name, raw_store=raw_store, device_id=device_id)
             if saved.get("session_id") == rec["session_id"]:
@@ -2988,7 +2991,7 @@ def scan_football_inbox(
                         has_raw,
                         wm,
                     )
-        except Exception as exc:
+        except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, ET.ParseError, struct.error) as exc:
             logger.warning("Failed to ingest football inbox file %s: %s", p.name, exc)
             continue
     return imported

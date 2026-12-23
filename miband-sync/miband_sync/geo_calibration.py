@@ -398,7 +398,7 @@ def snap_points_osrm(
                 err_body = ""
                 try:
                     err_body = exc.read().decode("utf-8", errors="ignore")
-                except Exception:
+                except (OSError, UnicodeDecodeError):
                     pass
                 if exc.code == 400 and any(k in err_body for k in ("NoMatch", "NoSegment", "InvalidValue", "TooBig")):
                     data = {"code": "NoMatch", "tracepoints": None}
@@ -581,7 +581,7 @@ def calibrate_coord_gemini_maps(
         obj = json.loads(clean)
         if isinstance(obj, dict):
             parsed = obj
-    except Exception:
+    except (json.JSONDecodeError, TypeError):
         parsed = {"place_name": clean[:60], "place_type": "other", "summary": clean[:120]}
 
     # Extract Google Maps grounding chunks (URI + official title)
@@ -714,7 +714,7 @@ def enrich_grounded_place_with_gemini(
         obj = json.loads(clean)
         if isinstance(obj, dict):
             parsed = obj
-    except Exception:
+    except (json.JSONDecodeError, TypeError):
         parsed = {}
     place_name = str(parsed.get("place_name") or osm_result.get("placeName") or f"{lat:.4f},{lon:.4f}")[:80]
     place_type = str(parsed.get("place_type") or osm_result.get("placeType") or "place")[:32]
@@ -845,7 +845,15 @@ def batch_calibrate_clusters(
                                 context_hint=hint,
                                 http_post_fn=http_post_fn,
                             )
-                        except Exception as gexc:
+                        except (
+                            OSError,
+                            urllib.error.URLError,
+                            json.JSONDecodeError,
+                            ValueError,
+                            KeyError,
+                            TypeError,
+                            RuntimeError,
+                        ) as gexc:
                             logger.warning("Gemini free enrichment fallback to OSM for cluster %s: %s", cid, gexc)
                             res = osm_res
                     else:
@@ -879,7 +887,16 @@ def batch_calibrate_clusters(
                     updated.append({"clusterId": cid, "region": reg, "visits": r["visit_count"], **res})
                 else:
                     errors.append({"clusterId": cid, "error": (res or {}).get("error")})
-            except Exception as exc:
+            except (
+                OSError,
+                sqlite3.Error,
+                urllib.error.URLError,
+                json.JSONDecodeError,
+                ValueError,
+                KeyError,
+                TypeError,
+                RuntimeError,
+            ) as exc:
                 errors.append({"clusterId": cid, "error": str(exc)})
             if idx + 1 < len(rows) and sleep_sec > 0:
                 time.sleep(sleep_sec)
@@ -1543,7 +1560,7 @@ def lookup_calibrated_place(archive_dir: Path, lat: float, lon: float, *, radius
             if d <= radius_m and (best is None or d < best[0]):
                 best = (d, {"name": lbl, "kind": r["site_category"] or r["gemini_place_type"] or "place", "distM": round(d, 1)})
         return best[1] if best is not None else None
-    except Exception:
+    except (sqlite3.Error, OSError, ValueError, TypeError):
         return None
     finally:
         conn.close()
@@ -1888,7 +1905,7 @@ def import_google_timeline_bytes(
         for entry_name, entry_bytes in json_entries:
             try:
                 obj = json.loads(entry_bytes.decode("utf-8-sig"))
-            except Exception:
+            except (UnicodeDecodeError, json.JSONDecodeError):
                 continue
             files_scanned += 1
             tr, vi = _extract_google_timeline_records(obj, Path(entry_name).name)

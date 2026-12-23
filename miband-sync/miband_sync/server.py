@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import shutil
+import sqlite3
 import threading
 import time
 import urllib.parse
+import zipfile
 from dataclasses import asdict
 from datetime import datetime, timezone
 from http.server import ThreadingHTTPServer
@@ -108,7 +111,15 @@ class IngestPipeline:
                 self._seen_inbox_hashes[key] = digest
                 results.append(res)
                 logger.info("Ingested inbox file %s: %s", p.name, res["import"]["counts"])
-            except Exception as exc:
+            except (
+                OSError,
+                sqlite3.Error,
+                zipfile.BadZipFile,
+                json.JSONDecodeError,
+                ValueError,
+                KeyError,
+                TypeError,
+            ) as exc:
                 logger.warning("Failed to ingest inbox file %s: %s", p.name, exc)
                 self.store.record_ingest_run(
                     source="gadgetbridge_inbox",

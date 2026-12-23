@@ -956,7 +956,7 @@ def load_companion_sport_meta(
             )
             if is_auth_meta:
                 return str(w_row.exercise_type), str(w_row.title)
-        except Exception as exc:
+        except (OSError, ValueError, struct.error, IndexError, KeyError, TypeError, zlib.error) as exc:
             logger.warning("Failed probing companion summary %s: %s", p.name, exc)
             continue
     return None, None
@@ -981,7 +981,7 @@ def load_companion_workout_extras(
                 hr = dict(parsed.get("hrBySec") or {})
                 stride = dict(parsed.get("strideBySec") or {})
                 return dict(parsed["stepsBySec"]), (cad or None), (hr or None), (stride or None)
-        except Exception as exc:
+        except (OSError, ValueError, struct.error, IndexError, KeyError, TypeError, zlib.error) as exc:
             logger.warning("Failed decoding companion workout details %s: %s", p.name, exc)
             continue
     return None, None, None, None

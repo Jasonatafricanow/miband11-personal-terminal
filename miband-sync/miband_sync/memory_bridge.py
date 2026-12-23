@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import sqlite3
 import time
 import urllib.parse
 from dataclasses import dataclass
@@ -450,7 +451,7 @@ def build_daily_memory_episode(
             hrv_max = max(hrv_rows)
             if hrv_avg is None:
                 hrv_avg = int(round(sum(hrv_rows) / len(hrv_rows)))
-    except Exception as exc:
+    except (sqlite3.Error, ValueError, TypeError) as exc:
         logger.debug("Skipping per-day HRV min/max enrichment for %s: %s", day_date, exc)
 
     metrics: dict[str, Any] = {}
@@ -834,7 +835,7 @@ def _parse_iso_to_local(ts_raw: str, tz: Any) -> datetime | None:
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         return dt.astimezone(tz)
-    except Exception:
+    except (ValueError, TypeError):
         return None
 
 

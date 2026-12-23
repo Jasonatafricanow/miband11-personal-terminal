@@ -18,6 +18,7 @@ import json
 import logging
 import math
 import os
+import sqlite3
 import urllib.parse
 from dataclasses import asdict
 from functools import lru_cache
@@ -359,7 +360,7 @@ def make_console_handler(config: Config, store: HealthRawStore):
                 dash["illnessRecovery"] = det.get("illnessRecovery")
                 dash["circadianRisk"] = det.get("circadianRisk")
                 dash["hrMotionResiduals"] = det.get("hrMotionResiduals")
-            except Exception as exc:
+            except (sqlite3.Error, OSError, ValueError, KeyError, TypeError) as exc:
                 logger.debug("Skipping illness/circadian enrichment on owner physio: %s", exc)
             bstate = store.classify_band_activity_state(config.device_id)
             spo2_snap: dict[str, Any] | None = None
@@ -367,12 +368,12 @@ def make_console_handler(config: Config, store: HealthRawStore):
                 from .smart_spo2 import get_spo2_scheduler_readonly_summary
 
                 spo2_snap = get_spo2_scheduler_readonly_summary(config)
-            except Exception as exc:
+            except (OSError, json.JSONDecodeError, sqlite3.Error, ValueError, KeyError, TypeError) as exc:
                 logger.debug("Skipping spo2Scheduler on owner physio: %s", exc)
             timeline_day: dict[str, Any] | None = None
             try:
                 timeline_day = build_day_activity_timeline(store, config, date_str=date_str)
-            except Exception as exc:
+            except (OSError, sqlite3.Error, json.JSONDecodeError, ValueError, KeyError, TypeError) as exc:
                 logger.debug("Skipping timelineDay on owner physio: %s", exc)
             return {
                 "ok": True,
@@ -618,7 +619,7 @@ def make_console_handler(config: Config, store: HealthRawStore):
                                     "sleepHrEpisodes": len(sleep_eps),
                                 }
                             )
-                        except Exception as exc:
+                        except (OSError, sqlite3.Error, json.JSONDecodeError, ValueError, KeyError, TypeError) as exc:
                             member_alerts.append({"memberId": m.member_id, "name": m.name, "error": str(exc)})
                     elif m.family_vault_id:
                         ov = build_family_member_overview(config.data_dir, member_id=m.family_vault_id, days=14)
@@ -722,7 +723,7 @@ def make_console_handler(config: Config, store: HealthRawStore):
                     dash["illnessRecovery"] = det.get("illnessRecovery")
                     dash["circadianRisk"] = det.get("circadianRisk")
                     dash["hrMotionResiduals"] = det.get("hrMotionResiduals")
-                except Exception as exc:
+                except (sqlite3.Error, OSError, ValueError, KeyError, TypeError) as exc:
                     logger.debug("Skipping illness/circadian enrichment on /api/data: %s", exc)
                 self._send_json(200, dash)
                 return
@@ -738,7 +739,7 @@ def make_console_handler(config: Config, store: HealthRawStore):
                     from .smart_spo2 import get_spo2_scheduler_readonly_summary
 
                     spo2_snap = get_spo2_scheduler_readonly_summary(config)
-                except Exception as exc:
+                except (OSError, json.JSONDecodeError, sqlite3.Error, ValueError, KeyError, TypeError) as exc:
                     logger.debug("Skipping spo2Scheduler on /api/desk-status: %s", exc)
                 self._send_json(
                     200,
@@ -903,7 +904,15 @@ def make_console_handler(config: Config, store: HealthRawStore):
                             min_force_gap_sec=30.0 if force_r else 0.0,
                         ),
                     )
-                except Exception as exc:
+                except (
+                    OSError,
+                    sqlite3.Error,
+                    json.JSONDecodeError,
+                    ValueError,
+                    KeyError,
+                    TypeError,
+                    RuntimeError,
+                ) as exc:
                     logger.warning("GET /api/mobile/spo2/status error: %s", exc)
                     self._send_json(500, {"ok": False, "error": "internal_error"})
                 return
@@ -982,7 +991,7 @@ def make_console_handler(config: Config, store: HealthRawStore):
                             rec_geo = dict(rec.get("geo") or {})
                             rec_geo["source_path"] = rel_sp
                             rec["geo"] = rec_geo
-                        except Exception as exc:
+                        except OSError as exc:
                             logger.debug("GPX archive skipped for %s: %s", fname, exc)
                         saved = fb.upsert_match(
                             rec,
@@ -1040,7 +1049,7 @@ def make_console_handler(config: Config, store: HealthRawStore):
                             rec_geo = dict(rec.get("geo") or {})
                             rec_geo["source_path"] = rel_sp
                             rec["geo"] = rec_geo
-                        except Exception as exc:
+                        except OSError as exc:
                             logger.debug("Mobile GPX archive skipped for %s: %s", fname, exc)
                         saved = fb.upsert_match(
                             rec,
@@ -1130,7 +1139,7 @@ def make_console_handler(config: Config, store: HealthRawStore):
                         rec_geo = dict(rec.get("geo") or {})
                         rec_geo["source_path"] = rel_sp
                         rec["geo"] = rec_geo
-                    except Exception as exc:
+                    except OSError as exc:
                         logger.debug("Demo GPX archive skipped: %s", exc)
                     saved = fb.upsert_match(
                         rec,

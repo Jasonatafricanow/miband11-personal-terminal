@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import json
 import logging
+import sqlite3
 import statistics
+import struct
 import time
 from datetime import datetime
 from pathlib import Path
@@ -205,7 +207,7 @@ def _load_rr_cache(data_dir: Path) -> dict[str, dict[str, Any]]:
             raw = json.loads(p.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
                 return {str(k): dict(v) for k, v in raw.items() if isinstance(v, dict)}
-        except Exception:
+        except (OSError, json.JSONDecodeError):
             pass
         return {}
 
@@ -220,7 +222,7 @@ def _save_rr_cache(data_dir: Path, cache: dict[str, dict[str, Any]]) -> None:
                 raw = json.loads(p.read_text(encoding="utf-8"))
                 if isinstance(raw, dict):
                     disk_cur = {str(k): dict(v) for k, v in raw.items() if isinstance(v, dict)}
-            except Exception:
+            except (OSError, json.JSONDecodeError):
                 disk_cur = {}
         disk_cur.update(cache)
         items = sorted(
@@ -432,7 +434,7 @@ def _compute_nocturnal_signals(
                                 continue
                             if float(v.get("sqi") or 0.0) >= 0.50 and 6.0 <= float(v.get("respRateBpm") or 0.0) <= 35.0:
                                 rrs.append(float(v["respRateBpm"]))
-                    except Exception as exc:
+                    except (OSError, ValueError, KeyError, TypeError, struct.error) as exc:
                         logger.debug("v6 RR load skipped for %s: %s", ckey, exc)
                         rrs = []
                     vmin = len(rrs)
@@ -501,7 +503,7 @@ def _compute_brage_signal(
     try:
         local_day = datetime.fromtimestamp(now_ts, tz=config.tzinfo).strftime("%Y-%m-%d")
         br = evaluate_hr_motion_residuals(store, config, as_of_date=local_day, lookback_days=14)
-    except Exception as exc:
+    except (sqlite3.Error, OSError, ValueError, KeyError, TypeError) as exc:
         logger.debug("Brage HR residual check skipped: %s", exc)
         return {"triggered": False, "status": "error"}
 
@@ -607,7 +609,7 @@ def evaluate_physiological_vigilance(
             ).fetchone()
             if row and row["wk"] is not None:
                 latest_sleep_wk = int(row["wk"])
-    except Exception:
+    except (sqlite3.Error, OSError, ValueError, TypeError):
         latest_sleep_wk = 0
 
     prev_spo2 = sched.last_signals.get("spo2") if isinstance(sched.last_signals, dict) else None

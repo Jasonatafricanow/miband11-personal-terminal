@@ -16,7 +16,9 @@ All calibrations remain strictly transparent (`source='manual_calibrated'` on `s
 from __future__ import annotations
 
 import json
+import logging
 import math
+import sqlite3
 import statistics
 from datetime import datetime, timezone
 from pathlib import Path
@@ -25,6 +27,8 @@ from zoneinfo import ZoneInfo
 
 from .raw_store import HealthRawStore, SleepStageRow
 from .v6_highfreq import load_v6_highfreq_for_window
+
+logger = logging.getLogger("miband_sync.sleep_calibrator")
 
 STAGE_CODE_DEEP = 2
 STAGE_CODE_LIGHT = 3
@@ -69,7 +73,7 @@ def _last_phone_screen_off_before(data_dir: Path, lo_ms: int, hi_ms: int) -> int
             if not isinstance(obj, dict) or str(obj.get("kind") or "") != "phone_screen_off":
                 continue
             ts = int(obj.get("tsMs") or 0)
-        except Exception:
+        except (json.JSONDecodeError, ValueError, TypeError):
             continue
         if lo_ms <= ts <= hi_ms and (best is None or ts > best):
             best = ts
@@ -107,7 +111,7 @@ def _first_phone_screen_on_after(data_dir: Path, lo_ms: int, hi_ms: int) -> int 
                 continue
             kind = str(obj.get("kind") or "")
             ts = int(obj.get("tsMs") or 0)
-        except Exception:
+        except (json.JSONDecodeError, ValueError, TypeError):
             continue
         if kind == "phone_screen_on":
             if pre_lo_ms <= ts < lo_ms and (last_pre_on is None or ts > last_pre_on):
@@ -1515,6 +1519,7 @@ def auto_calibrate_recent_sleep_sessions(
                 prefer_self_algorithm=True,
             )
             results.append(res)
-        except Exception:
+        except (sqlite3.Error, OSError, ValueError, KeyError, TypeError) as exc:
+            logger.debug("Skipping sleep calibration session: %s", exc)
             continue
     return results

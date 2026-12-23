@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import json
 import logging
+import sqlite3
 import sys
 from dataclasses import asdict
 from pathlib import Path
@@ -44,6 +45,32 @@ from .workbench_bridge import build_workbench_summary
 from .xiaomi_health import ActivityFileId, commit_parsed_files, parse_activity_file
 from .xiaomi_proto import SPO2_MODE_ALL_DAY, SPO2_MODE_OFF
 from .xiaomi_v2 import XiaomiBleV2Client, build_health_calendar_events
+
+_DAEMON_OP_ERRORS = (
+    OSError,
+    sqlite3.Error,
+    json.JSONDecodeError,
+    ValueError,
+    KeyError,
+    TypeError,
+    RuntimeError,
+    TimeoutError,
+    asyncio.TimeoutError,
+)
+
+
+def _run_cli_async(coro, *, check_ok: bool = False) -> int:
+    try:
+        out = asyncio.run(coro)
+    except Exception as exc:
+        msg = str(exc) or type(exc).__name__
+        print(
+            json.dumps({"ok": False, "error": f"{type(exc).__name__}: {msg}"}, ensure_ascii=False, indent=2),
+            file=sys.stderr,
+        )
+        return 1
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0 if (not check_ok or out.get("ok")) else 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -377,14 +404,7 @@ def main(argv: list[str] | None = None) -> int:
             finally:
                 await client.disconnect()
 
-        try:
-            out = asyncio.run(_run_hs())
-        except Exception as exc:
-            msg = str(exc) or type(exc).__name__
-            print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {msg}"}, ensure_ascii=False, indent=2), file=sys.stderr)
-            return 1
-        print(json.dumps(out, ensure_ascii=False, indent=2))
-        return 0
+        return _run_cli_async(_run_hs())
 
     if args.cmd == "sync-band":
         mac = (args.mac or config.ble_mac).strip()
@@ -452,14 +472,7 @@ def main(argv: list[str] | None = None) -> int:
             finally:
                 await client.disconnect()
 
-        try:
-            out = asyncio.run(_run_sync())
-        except Exception as exc:
-            msg = str(exc) or type(exc).__name__
-            print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {msg}"}, ensure_ascii=False, indent=2), file=sys.stderr)
-            return 1
-        print(json.dumps(out, ensure_ascii=False, indent=2))
-        return 0
+        return _run_cli_async(_run_sync())
 
     if args.cmd == "ble-daemon":
         import time
@@ -541,8 +554,8 @@ def main(argv: list[str] | None = None) -> int:
                             log.info("Notified band: %s companion status = CONNECTED", pkg)
                     try:
                         await client.set_notification_screen_on(True)
-                    except Exception:
-                        pass
+                    except _DAEMON_OP_ERRORS as exc:
+                        log.debug("set_notification_screen_on skipped: %s", exc)
                     # Reload persisted state fresh from disk on failover/reconnect so phone-bridge
                     # updates (windowOpen, manualSick, hashes) are never lost or clobbered!
                     coordinator.reload_state()
@@ -552,7 +565,7 @@ def main(argv: list[str] | None = None) -> int:
                             if await client.set_spo2_mode(SPO2_MODE_OFF):
                                 spo2_sched.mark_closed(count_as_done=False)
                                 log.info("SmartSpO2: closed dangling open window on reconnect -> mode=OFF")
-                        except Exception as exc:
+                        except _DAEMON_OP_ERRORS as exc:
                             log.warning("SmartSpO2 recovery close error: %s", exc)
                     log.info("Daemon online with %s (battery=%s%%)", mac, bat.level if bat else "?")
 
@@ -648,7 +661,7 @@ def main(argv: list[str] | None = None) -> int:
                                     )
                                 last_health_ts = time.monotonic()
                                 coordinator.note_health_sync()
-                            except Exception as exc:
+                            except _DAEMON_OP_ERRORS as exc:
                                 log.warning("Health sync cycle error: %s", exc)
                                 last_health_ts = time.monotonic()
 
@@ -658,7 +671,7 @@ def main(argv: list[str] | None = None) -> int:
                                 bat_now = await client.fetch_battery()
                                 if bat_now:
                                     log.info("Battery check: %s%% (state=%s)", bat_now.level, bat_now.state)
-                            except Exception as exc:
+                            except _DAEMON_OP_ERRORS as exc:
                                 log.debug("Hourly battery check error: %s", exc)
                             last_battery_ts = time.monotonic()
 
@@ -673,7 +686,7 @@ def main(argv: list[str] | None = None) -> int:
                                     last_cal_hash = cal_hash
                                     log.info("Refreshed native Calendar widget (%d cards)", len(events))
                                 last_ui_ts = time.monotonic()
-                            except Exception as exc:
+                            except _DAEMON_OP_ERRORS as exc:
                                 log.warning("Calendar widget refresh error: %s", exc)
                                 last_ui_ts = time.monotonic()
 
@@ -696,7 +709,7 @@ def main(argv: list[str] | None = None) -> int:
                                     idle_mode=band_idle,
                                 )
                                 follow_up_push = more_pending
-                            except Exception as exc:
+                            except _DAEMON_OP_ERRORS as exc:
                                 log.warning("Auto-push check error: %s", exc)
 
                             # 2c. Desk Coach: 4-state wrist + PC heartbeat + WorkBench/Water native alert
@@ -753,7 +766,7 @@ def main(argv: list[str] | None = None) -> int:
                                             alert.title,
                                             alert.body,
                                         )
-                                except Exception as exc:
+                                except _DAEMON_OP_ERRORS as exc:
                                     log.warning("DeskCoach check error: %s", exc)
 
                             # 2c2. Adaptive dual-tier SmartSpO2 rest-window scheduler (opens mode=2 for ~4m only when stationary)
@@ -826,7 +839,7 @@ def main(argv: list[str] | None = None) -> int:
                                             )
                                     else:
                                         log.debug("SmartSpO2 skip: %s", reason)
-                                except Exception as exc:
+                                except _DAEMON_OP_ERRORS as exc:
                                     log.warning("SmartSpO2 open check error: %s", exc)
 
                         # 2c3. Close active SpO2 rest window promptly once window_sec elapses (<=2s precision)
@@ -838,7 +851,7 @@ def main(argv: list[str] | None = None) -> int:
                                         "SmartSpO2: closed rest window after %ds -> mode=OFF",
                                         int(spo2_sched.window_sec),
                                     )
-                            except Exception as exc:
+                            except _DAEMON_OP_ERRORS as exc:
                                 log.warning("SmartSpO2 close error: %s", exc)
 
                         # 2d. Check due NAS-backed Focus Pomodoro completion every loop (<=2s precision, screen OFF)
@@ -863,7 +876,7 @@ def main(argv: list[str] | None = None) -> int:
                                         for fid, data in raw_f
                                     ]
                                     commit_parsed_files(store, parsed_f, source="nas_ble")
-                                except Exception as sync_exc:
+                                except _DAEMON_OP_ERRORS as sync_exc:
                                     log.debug("Pre-score activity pull skipped: %s", sync_exc)
                                 st_ms = int(float(due_act.get("startTs") or (time.time() - 1500)) * 1000)
                                 en_ms = int(time.time() * 1000)
@@ -891,7 +904,7 @@ def main(argv: list[str] | None = None) -> int:
                                     if "com.jason.focus" in installed_pkgs:
                                         await client.launch_rpk("com.jason.focus")
                                     log.info("Focus Pomodoro due alert sent + launched com.jason.focus: %s | %s", f_alert.title, f_alert.body)
-                        except Exception as exc:
+                        except _DAEMON_OP_ERRORS as exc:
                             log.warning("Focus Pomodoro check error: %s", exc)
 
                         # 3. Wait briefly for incoming RPK messages or disconnect
@@ -922,8 +935,8 @@ def main(argv: list[str] | None = None) -> int:
                             if await client.set_spo2_mode(SPO2_MODE_OFF, timeout=3.0):
                                 spo2_sched.mark_closed(count_as_done=False)
                                 log.info("SmartSpO2: closed active window on shutdown -> mode=OFF")
-                        except Exception:
-                            pass
+                        except _DAEMON_OP_ERRORS as exc:
+                            log.debug("SmartSpO2 shutdown close skipped: %s", exc)
                     await client.disconnect()
                 await asyncio.sleep(backoff)
                 backoff = min(120, backoff * 2)
@@ -949,13 +962,7 @@ def main(argv: list[str] | None = None) -> int:
             finally:
                 await client.disconnect()
 
-        try:
-            out = asyncio.run(_run_install())
-        except Exception as exc:
-            print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False, indent=2), file=sys.stderr)
-            return 1
-        print(json.dumps(out, ensure_ascii=False, indent=2))
-        return 0 if out.get("ok") else 1
+        return _run_cli_async(_run_install(), check_ok=True)
 
     if args.cmd == "watchface-list":
         mac = (args.mac or config.ble_mac).strip()
@@ -973,13 +980,7 @@ def main(argv: list[str] | None = None) -> int:
             finally:
                 await client.disconnect()
 
-        try:
-            out = asyncio.run(_run_wf())
-        except Exception as exc:
-            print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False, indent=2), file=sys.stderr)
-            return 1
-        print(json.dumps(out, ensure_ascii=False, indent=2))
-        return 0
+        return _run_cli_async(_run_wf())
 
     if args.cmd == "install-watchface":
         mac = (args.mac or config.ble_mac).strip()
@@ -996,13 +997,7 @@ def main(argv: list[str] | None = None) -> int:
             finally:
                 await client.disconnect()
 
-        try:
-            out = asyncio.run(_run_wfi())
-        except Exception as exc:
-            print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False, indent=2), file=sys.stderr)
-            return 1
-        print(json.dumps(out, ensure_ascii=False, indent=2))
-        return 0 if out.get("ok") else 1
+        return _run_cli_async(_run_wfi(), check_ok=True)
 
     if args.cmd == "build-watchface":
         health_s = build_band_summary(store, config)
@@ -1054,13 +1049,7 @@ def main(argv: list[str] | None = None) -> int:
             finally:
                 await client.disconnect()
 
-        try:
-            out = asyncio.run(_run_notify())
-        except Exception as exc:
-            print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False, indent=2), file=sys.stderr)
-            return 1
-        print(json.dumps(out, ensure_ascii=False, indent=2))
-        return 0
+        return _run_cli_async(_run_notify())
 
     if args.cmd == "backfill-raw":
         raw_dir = config.data_dir / "raw_bin"
