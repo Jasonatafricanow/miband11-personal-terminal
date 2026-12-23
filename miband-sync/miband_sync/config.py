@@ -5,9 +5,22 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import dataclass
+from datetime import timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+
+def load_timezone(name: str = "Asia/Shanghai") -> tzinfo:
+    """Resolve an IANA timezone with safe fixed-offset fallback when tzdata is absent."""
+    try:
+        return ZoneInfo(name)
+    except ZoneInfoNotFoundError:  # pragma: no cover - minimal environments without tzdata
+        if name == "Asia/Shanghai":
+            return timezone(timedelta(hours=8))
+        if name.upper() in {"UTC", "ETC/UTC", "GMT"}:
+            return timezone.utc
+        raise
 
 
 def read_json_dict(path: Path) -> dict[str, Any]:
@@ -134,8 +147,8 @@ class Config:
     household_config_path: Path | None = None
 
     @property
-    def tzinfo(self) -> ZoneInfo:
-        return ZoneInfo(self.timezone)
+    def tzinfo(self) -> tzinfo:
+        return load_timezone(self.timezone)
 
     @classmethod
     def from_env(cls, base_dir: Path | None = None) -> Config:

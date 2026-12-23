@@ -28,12 +28,13 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from .config import load_timezone
 from .xiaomi_sports import analyze_workout_telemetry
 
 GRAVITY_MPS2 = 9.80665
 MINETTI_FLAT_RUN_COST = 3.6
 MINETTI_FLAT_WALK_COST = 2.5
-_DEFAULT_TZ = ZoneInfo("Asia/Shanghai")
+_DEFAULT_TZ = load_timezone("Asia/Shanghai")
 
 
 # ---------------------------------------------------------------------------

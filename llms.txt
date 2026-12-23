@@ -1,40 +1,61 @@
-# miband11-personal-terminal (`v2.5.1`)
+# miband11-personal-terminal
 
-> Cloud-free Xiaomi Smart Band 11 (`miwear.watch.q66cn`, stock firmware `4.100.161`) modular personal terminal, physiological telemetry pipeline, and governed 3-tool MCP server — zero vendor cloud, zero firmware flashing, 100% reversible, with all raw data stored in local SQLite on your own NAS.
+> Cloud-free Xiaomi Smart Band 11 (`miwear.watch.q66cn`, stock firmware `4.100.161`) modular personal terminal (`v2.5.1`), physiological telemetry & sleep calibration pipeline, built-in Lua watchface + 4 Vela wrist apps, and governed 3-tool MCP server backed by local SQLite.
 
-Every module in this repository works **standalone without any external private app**: external users can run the complete cloud-free loop directly between Mi Band 11 and a Linux/NAS host (`miband-ble-daemon` + `web-console` + `miband-mcp` + built-in Lua watchface & 4 Vela wrist apps), or reuse the pure-Kotlin `android-bridge/` protocol library, Sleep v2.1 calibrator, adaptive SpO2 scheduler, 8-year vault merger, or sports science engine independently. The companion Android HCI host app (`HomeHub-Android`) is currently in a private repo while iterating toward a release-ready state and is planned to be open-sourced once stabilized.
+In the `Jasonatafricanow` 5-layer local-first personal AI stack (`L0`–`L4`), this repository is the **L1 Physical Edge & Wearable Sovereignty** layer. Every component runs **standalone without any private app** (direct Linux/NAS Bluetooth via `miband-ble-daemon` + `web-console` + `miband-mcp` + wrist apps, or reusable pure-Kotlin `android-bridge/`), and composes with L2 (`MR-Mem`, `Statebar-mcp`) and the now **public open-source** Android companion hub [HomeHub-Android](https://github.com/Jasonatafricanow/HomeHub-Android) (`v1.5.21`, Phone ⇄ NAS 20-min auto-failover).
+**Non-Goals**: Zero firmware flashing/rooting (100% stock-firmware reversible), no vendor cloud sync, not a clinical PSG or medical diagnostic device, and not an external third-party clinical audit.
 
-## Key Capabilities (`v2.5.1`)
+## Core Capabilities & Contract Surface
 
-- **Direct Cloud-Free Bluetooth (`SPPv2`) & Auto-Failover**: Zero-dependency Python daemon (`miband-sync/`, standalone NAS Bluetooth direct-connect + automatic 20-min Phone ⇄ NAS standby failover) and pure-Kotlin protocol library (`android-bridge/`) speaking BT Classic SPP Channel 5 (`SPPv2 0xA5A5 + CRC-16`, `HKDF-SHA256 + AES-128-CCM/CTR`) with your locally extracted 16-byte AuthKey.
-- **Hidden High-Frequency Sleep Extraction & Sleep Staging v2.1 (`v6_highfreq.py`, `sleep_calibrator.py`)**: Decodes `SleepDetails v6` (`type=0x01` 40ms-quantized beat-to-beat IBI with 3-stage leave-one-out optical slippage filtering + per-minute `sqi` + cross-file clock alignment, and `type=0x00` 1 Hz 2-bit wrist motion). Eliminates stock `<3h` blank naps and `113m → 6m` fake wakefulness lag with 1-command lossless `--revert`.
-  - **Strict PSG Metric Distinction (49 recordings / 305.4 h: PhysioNet Walch N=31 + SLPDB N=18)**:
-    - Offline LOSO-trained `GBDT+PV` (*hardware signal ceiling, not shipped on NAS*): Walch `κ₄ = 0.399` (1Hz 2-bit matches 50Hz), SLPDB `κ₄ = 0.315` (10ms IBI matches 4ms ECG within LOSO variance and doubles cardiac-only κ over ~0.2Hz HR).
-    - Shipped zero-training `sleep_calibrator.py` v2.1 (intentionally zero-training to avoid lab-to-free-living covariate shift): under single-modality amputated PSG tests, scores Walch (no IBI) `κ₄ = 0.135` / `κ₂ = 0.346` (`>90%` sleep/wake) and SLPDB (no wrist motion, 40ms) sleep-only `L/D/R κ = 0.167` (`3×` over v1, `0` `DEEP↔REM` cross-errors).
-- **Dual-Tier Adaptive Blood Oxygen & Zero-Drain Illness Vigilance (`smart_spo2.py`, `daemon.py`)**: Normal power-saving tier (`3 h` awake / `2.5 h` sleep, `<1%/day` drain) + zero-extra-drain 4-signal early illness auto-escalation (`60 m` awake / `45 m` sleep triggered by nocturnal HR `+5.5 bpm`, HRV `LnRMSSD` suppression, v6 nocturnal breathing rate `+2.0 breaths/min`, or Brage non-mechanical resting/sleep HR residuals) + deduplicated 15-min low-SpO2 confirmation retest + `GET/POST /api/mobile/spo2/{status,mode}` + reentrant POSIX `flock` & field-scoped atomic state persistence.
-- **Governed 3-Tool MCP Server (`miband-mcp`)**: Standard JSON-RPC 2.0 (`2024-11-05`) with 3 orthogonal tools (`miband.query`, `miband.memory`, `miband.intervene`), owner-token-gated memory admission (blocking agent self-approval), fail-closed `/v1/memory/purge` physical rollback, tenant-isolated scopes, and 6 non-bypassable post-reasoning safety guardrails.
-- **8-Year 3-Device Vault Merger, Pro Sports Science & Built-In Wrist Suite**: Lossless Garmin / Apple Watch / Mi Band 11 merger (`vault_merger.py`), Garmin `.FIT`/25 Hz IMU decoder (`garmin_fit.py`, `imu_denoiser.py`), cross-sport science engine (`pro_sports.py`, Kalman-RTS/ZUPT, 84-day zero-init ACWR, 3-tier Brage residuals), plus pure-Python WatchFace V2 Lua/LVGL compiler and 4 built-in Vela wrist apps.
+- **Direct cloud-free Bluetooth (`SPPv2`) & failover**: Zero-dep Python daemon (`miband-sync/`) and pure-Kotlin protocol library (`android-bridge/`) speaking BT Classic SPP Ch5 (`SPPv2 0xA5A5 + CRC-16`, `HKDF-SHA256 + AES-128-CCM/CTR`) with locally extracted 16-byte AuthKey; auto-yields to `HomeHub-Android` and fails over after 20 min silence.
+- **Hidden high-frequency sleep (`v6_highfreq.py`, `sleep_calibrator.py` v2.1)**: Decodes `SleepDetails v6` (`0x00` 1 Hz 2-bit wrist motion + `0x01` 40 ms-quantized beat-to-beat IBI with 3-stage optical slippage SQI), pre-wake sustained phone-screen trimming, late-evidence auto-recalibration, and 1-command lossless `--revert`. Eliminates `<3 h` blank naps and `113m → 6m` fake wakefulness lag.
+- **Dual-tier adaptive SpO2 & zero-drain illness vigilance (`smart_spo2.py`, `daemon.py`)**: Normal tier (`3 h` awake / `2.5 h` sleep, `<1%/day` drain) auto-escalates to Elevated/Sick (`60 m / 45 m`) on `>=2` zero-drain signals (nocturnal HR `+5.5 bpm`, HRV `LnRMSSD` drop, v6 breathing rate `+2.0 bpm`, Brage HR residuals) or confirmed SpO2 `<=94%`, guarded by reentrant POSIX `flock`.
+- **Governed 3-tool MCP server (`miband-sync/miband_sync/mcp_server.py`)**: Stdio JSON-RPC 2.0 (`2024-11-05`) exposing **3 orthogonal tools** (`miband.query`, `miband.memory`, `miband.intervene`) plus native resource `health://guide/interpretation` (also via `miband.query(view="guide")`). Enforces owner-token memory admission (`DRAFT → APPROVED → COMMITTED`, blocking agent self-approval), fail-closed `/v1/memory/purge` rollback, tenant-isolated scopes, and 6 non-bypassable post-reasoning guardrails.
+- **8-year 3-device vault, sports science & wrist suite**: Lossless Garmin `.FIT`/25 Hz IMU + Apple Health + Mi Band 11 merger (`vault_merger.py`), `pro_sports.py` (GAP/NGP, VDOT, CS, 84d zero-init ACWR, 3-tier Brage residuals, Kalman-RTS/ZUPT), WatchFace V2 Lua/LVGL compiler, and 4 Vela QuickApps sharing `rpk-shared/` (`<1,750 B` interconnect budget).
+- **Registry & Trust**: Official MCP Registry `io.github.Jasonatafricanow/miband-mcp` (`ghcr.io/jasonatafricanow/miband-mcp:2.5.1`) · [M8ven](https://m8ven.ai/mcp/jasonatafricanow/miband11-personal-terminal) · [Releases](https://github.com/Jasonatafricanow/miband11-personal-terminal/releases).
 
-## Quickstart & Reproducibility
+## Reading Guide (Start Here by Question)
 
-- Run full offline MCP closed-loop demo (zero API keys, zero hardware): `python scripts/demo_agent_closed_loop.py`
-- Run full offline Python test suite (`187 passed`): `cd miband-sync && pip install -e ".[dev]" && pytest -q`
-- Reproduce clinical PSG benchmarks: `python scripts/eval_walch_psg.py` and `python scripts/eval_slpdb_psg.py`
-- Start local NAS web console (`:8788`): `miband-sync web-console --host 127.0.0.1 --port 8788`
+- **Authority Order**: `miband-sync/miband_sync/`, `rpk-shared/`, `android-bridge/` source code → `miband-sync/tests/` & `miband-sync/pyproject.toml` → `AGENTS.md` → `docs/*` specs & reports → `DEV_LOG.md`.
+- Want contributor invariants, untrusted ingress boundaries, shared `rpk-shared/` SSOT, and Ruff ratchets? → Read [AGENTS.md](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/AGENTS.md).
+- Want the 3-tool MCP contract, memory admission/purge governance, and 6-layer guardrails? → Read [docs/AI_AGENT_CLOSED_LOOP.md](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/docs/AI_AGENT_CLOSED_LOOP.md) and [miband-sync/miband_sync/mcp_server.py](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/miband-sync/miband_sync/mcp_server.py).
+- Want the 305.4 h dual clinical PSG methodology and hardware ceiling vs v2.1 metrics? → Read [docs/PSG_VALIDATION_REPORT.md](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/docs/PSG_VALIDATION_REPORT.md).
+- Want battery audit data, SpO2 `mode=2` sticky-LED mitigation, and dual-tier scheduler design? → Read [docs/BATTERY_OPTIMIZATION_REPORT.md](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/docs/BATTERY_OPTIMIZATION_REPORT.md).
+- Want Android bridge / Health Connect v2 contracts or cross-sport formulas? → Read [docs/ANDROID_BRIDGE_SPEC.md](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/docs/ANDROID_BRIDGE_SPEC.md) and [docs/PRO_SPORTS_ALGORITHMS.md](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/docs/PRO_SPORTS_ALGORITHMS.md).
+- **Do-Not-Confuse / Trap Warnings**:
+  - **Offline LOSO `GBDT+PV` ceiling vs shipped `sleep_calibrator.py` v2.1**: Never conflate these two numbers. Offline LOSO `GBDT+PV` (*not shipped on NAS*) proves Mi Band 11 sensor ceilings (Walch N=31 `κ₄=0.399`, SLPDB N=18 `κ₄=0.315`); shipped `sleep_calibrator.py` v2.1 is intentionally **zero-training** (avoiding lab-to-free-living covariate shift), scoring Walch no-IBI `κ₄=0.135`/`κ₂=0.346` (`>90%` sleep/wake) and SLPDB no-motion sleep-only `L/D/R κ=0.167` (`0` `DEEP↔REM` cross-errors).
+  - **`HomeHub-Android` is PUBLIC**: Earlier docs described it as private; it is now open-source at [Jasonatafricanow/HomeHub-Android](https://github.com/Jasonatafricanow/HomeHub-Android).
+  - **Legacy 9-tool names**: Old `v2.1.0` MCP tool names remain silent internal aliases only; `tools/list` exposes strictly the 3 orthogonal tools. Always distinguish Direct / Derived / Proxy metrics per `health://guide/interpretation`.
 
-## Honest Scope & Audit Boundary
+## Quickstart & Verification
 
-- **100% non-destructive & reversible**: Runs on stock Mi Band 11 firmware (`4.100.161`, N=1 longitudinal tuning); future firmware OTAs could change undocumented binary layouts.
-- **Internal engineering verification**: All unit tests (`187 passed`), internal fresh-context AI review cycles, and PhysioNet offline benchmarks are author-run and reproducible from source — **not an external third-party clinical or institutional audit**.
+- Zero-hardware, zero-API-key MCP closed-loop demo: `python scripts/demo_agent_closed_loop.py`
+- Run MCP stdio server / local NAS console (`:8788`): `miband-sync mcp-serve` · `miband-sync web-console --host 127.0.0.1 --port 8788`
+- Offline CI verification (`201` Python pytest tests + Ruff ratchet + 4 kettlebell ESM scenarios):
+  ```bash
+  cd miband-sync && pip install -e ".[dev,ble]" pillow
+  python scripts/check_ruff_baseline.py && python -m pytest -q
+  cd .. && node rpk-shared/kettlebell.test.mjs && python scripts/demo_agent_closed_loop.py
+  ```
+- Reproduce offline PSG benchmarks (PhysioNet datasets): `python scripts/eval_walch_psg.py` and `python scripts/eval_slpdb_psg.py`
 
 ## Documentation
 
 - [README (English)](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/README.md)
-- [README (中文完整版)](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/README.zh-CN.md)
-- [Dual Clinical PSG Validation Report (Walch N=31 + SLPDB N=18)](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/docs/PSG_VALIDATION_REPORT.md)
+- [README (简体中文)](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/README.zh-CN.md)
+- [Agent & Contributor Rules (AGENTS.md)](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/AGENTS.md)
 - [AI Agent Closed Loop & 3-Tool MCP Governance Spec](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/docs/AI_AGENT_CLOSED_LOOP.md)
+- [Dual Clinical PSG Validation Report (Walch N=31 + SLPDB N=18)](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/docs/PSG_VALIDATION_REPORT.md)
 - [Battery Optimization & Dual-Tier Adaptive SpO2 Report](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/docs/BATTERY_OPTIMIZATION_REPORT.md)
 - [Pro Sports Science Algorithms Reference](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/docs/PRO_SPORTS_ALGORITHMS.md)
-- [Real-World Merge & Calibration Casebook (Anonymized)](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/docs/REAL_WORLD_MERGE_AND_CALIBRATION_CASES.md)
 - [Android Bridge & Health Connect v2 Spec](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/docs/ANDROID_BRIDGE_SPEC.md)
-- [Full 22-Stage Development Log (`v1.0 → v2.5.1`)](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/DEV_LOG.md)
+- [Health Panel API Contract](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/docs/HEALTH_PANEL_API_CONTRACT.md)
+
+## Optional
+
+- [Full 23-Stage Development Log (`v1.0 → v2.5.1`)](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/DEV_LOG.md)
+- [Real-World Merge & Calibration Cases (Anonymized)](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/docs/REAL_WORLD_MERGE_AND_CALIBRATION_CASES.md)
+- [8-Year Longitudinal Physiology Case Study](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/docs/LONGITUDINAL_PHYSIOLOGY_CASE_STUDY.md)
+- [Pro Sports Telemetry Roadmap](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/docs/PRO_SPORTS_TELEMETRY_ROADMAP.md)
+- [Football Pod Hardware Spec (Phase 3)](https://github.com/Jasonatafricanow/miband11-personal-terminal/blob/main/docs/FOOTBALL_POD_HARDWARE_SPEC.md)
+- [Portfolio Master Guide (Jasonatafricanow)](https://github.com/Jasonatafricanow/Jasonatafricanow/blob/main/llms.txt)

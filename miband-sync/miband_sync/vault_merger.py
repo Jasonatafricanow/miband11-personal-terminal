@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from .config import load_timezone
 from .raw_store import (
     BodyMetricRow,
     DailySummaryRow,
@@ -36,7 +37,7 @@ from .raw_store import (
     SportWorkoutRow,
 )
 
-_DEFAULT_TZ = ZoneInfo("Asia/Shanghai")
+_DEFAULT_TZ = load_timezone("Asia/Shanghai")
 
 # Normalized sport slug map for Garmin Connect & Apple Health workouts
 _GARMIN_SPORT_MAP: dict[str, tuple[str, str]] = {

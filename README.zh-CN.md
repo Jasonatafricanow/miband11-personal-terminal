@@ -1,11 +1,12 @@
 # miband11-personal-terminal
 
-[English](README.md) | **简体中文**
+[English](README.md) | **简体中文** | [LLM 阅读导览](llms.txt)
 
 [![GitHub Release](https://img.shields.io/github/v/release/Jasonatafricanow/miband11-personal-terminal?style=flat-square&color=0284C7)](https://github.com/Jasonatafricanow/miband11-personal-terminal/releases)
 [![Official MCP Registry](https://img.shields.io/badge/MCP%20Registry-Official-0A66C2?style=flat-square)](https://registry.modelcontextprotocol.io/v0.1/servers/io.github.Jasonatafricanow%2Fmiband-mcp/versions/latest)
 [![M8ven Score](https://m8ven.ai/badge/mcp/jasonatafricanow/miband11-personal-terminal)](https://m8ven.ai/mcp/jasonatafricanow/miband11-personal-terminal?s=readme)
 [![CI](https://img.shields.io/github/actions/workflow/status/Jasonatafricanow/miband11-personal-terminal/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/Jasonatafricanow/miband11-personal-terminal/actions/workflows/ci.yml)
+[![Tests](https://img.shields.io/badge/tests-201%20passed%20%28miband--sync%2Ftests%2F%29-059669?style=flat-square)](miband-sync/tests/)
 [![Device](https://img.shields.io/badge/Mi%20Band%2011-Stock%20FW%204.100.161-334155?style=flat-square)](#验证边界与坦诚限制)
 [![License: MIT](https://img.shields.io/badge/license-MIT-059669?style=flat-square)](LICENSE)
 
@@ -20,6 +21,7 @@
 > - **零破坏、100% 可逆**：不刷机、不改固件、不越狱，全部能力建立在小米手环 11 原厂固件（`4.100.161`）的可逆边界之上。重新安装并配对官方「小米运动健康」App 即可恢复出厂状态。
 > - **每个模块都可独立运行**：无需任何外部私有 App，外部用户开箱即可用本仓全开源的 **NAS 蓝牙直连（`miband-ble-daemon` + `web-console` + `miband-mcp` + 表盘/快应用）** 跑通无云闭环，或单独复用 `android-bridge/` Kotlin 协议库、睡眠校准器、血氧调度器与运动科学引擎。
 > - **伴生手机端（[`HomeHub-Android`](https://github.com/Jasonatafricanow/HomeHub-Android)）**：串联整个个人终端生态的原生 Android 中枢客户端（`v1.5.21`）与统一网关 `nas-gateway` 现已在 [Jasonatafricanow/HomeHub-Android](https://github.com/Jasonatafricanow/HomeHub-Android) 正式开源；其零依赖 Kotlin SPPv2 协议库（`android-bridge/`）亦在本仓同步维护。
+> - **离线测试套件与快速校验**：**`201` 项离线 Python 单元与集成测试** 位于 **[`miband-sync/tests/`](miband-sync/tests/)**（`cd miband-sync && pytest -q`），另含 [`android-bridge/`](android-bridge/) Kotlin 黄金向量、[`rpk-shared/kettlebell.test.mjs`](rpk-shared/kettlebell.test.mjs) 协议校验，以及零硬件一键闭环脚本 `python scripts/demo_agent_closed_loop.py`。
 
 ---
 

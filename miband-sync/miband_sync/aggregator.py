@@ -261,7 +261,9 @@ def aggregate_day(
     tz: ZoneInfo | None = None,
     now_dt: datetime | None = None,
 ) -> DailyHealthRecord:
-    tzinfo = tz or ZoneInfo("Asia/Shanghai")
+    from .config import load_timezone
+
+    tzinfo = tz or load_timezone("Asia/Shanghai")
     raw = store.query_day_raw(day_date, device_id=device_id)
     sleeps = _deduplicate_sleep_sessions(raw["sleep_sessions"])
     summary = raw["daily_summary"]

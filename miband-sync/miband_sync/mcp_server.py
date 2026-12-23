@@ -50,7 +50,7 @@ from .raw_store import HealthRawStore
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "miband-mcp"
-SERVER_VERSION = "2.3.0"
+SERVER_VERSION = "2.5.1"
 GUIDE_RESOURCE_URI = "health://guide/interpretation"
 _GUIDE_PATH = Path(__file__).with_name("web_assets") / "health_interpretation_guide.md"
 

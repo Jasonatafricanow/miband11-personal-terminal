@@ -1,11 +1,12 @@
 # miband11-personal-terminal
 
-**English** | [简体中文完整文档](README.zh-CN.md)
+**English** | [简体中文完整文档](README.zh-CN.md) | [LLM Guide](llms.txt)
 
 [![GitHub Release](https://img.shields.io/github/v/release/Jasonatafricanow/miband11-personal-terminal?style=flat-square&color=0284C7)](https://github.com/Jasonatafricanow/miband11-personal-terminal/releases)
 [![Official MCP Registry](https://img.shields.io/badge/MCP%20Registry-Official-0A66C2?style=flat-square)](https://registry.modelcontextprotocol.io/v0.1/servers/io.github.Jasonatafricanow%2Fmiband-mcp/versions/latest)
 [![M8ven Score](https://m8ven.ai/badge/mcp/jasonatafricanow/miband11-personal-terminal)](https://m8ven.ai/mcp/jasonatafricanow/miband11-personal-terminal?s=readme)
 [![CI](https://img.shields.io/github/actions/workflow/status/Jasonatafricanow/miband11-personal-terminal/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/Jasonatafricanow/miband11-personal-terminal/actions/workflows/ci.yml)
+[![Tests](https://img.shields.io/badge/tests-201%20passed%20%28miband--sync%2Ftests%2F%29-059669?style=flat-square)](miband-sync/tests/)
 [![Device](https://img.shields.io/badge/Mi%20Band%2011-Stock%20FW%204.100.161-334155?style=flat-square)](#verification-and-honest-boundaries)
 [![License: MIT](https://img.shields.io/badge/license-MIT-059669?style=flat-square)](LICENSE)
 
@@ -20,6 +21,7 @@
 > - **100% Non-Destructive & Reversible**: Zero firmware flashing, rooting, or bootloader exploits — runs strictly on stock Mi Band 11 firmware (`4.100.161`). Re-pairing with the official Mi Fitness app restores factory state.
 > - **Modular & Standalone Today**: Every module in this repository works **independently without any external private app** — you can run the complete cloud-free loop directly between Mi Band 11 and a Linux/NAS host (`miband-ble-daemon` + `web-console` + `miband-mcp` + wrist apps), or reuse `android-bridge/`, the watchface compiler, or the sports/sleep engines on their own.
 > - **Companion Mobile Hub ([`HomeHub-Android`](https://github.com/Jasonatafricanow/HomeHub-Android))**: The full Android HCI host app (`v1.5.21`) + unified `nas-gateway` that ties the broader home-hub ecosystem together is now **open-source** at [Jasonatafricanow/HomeHub-Android](https://github.com/Jasonatafricanow/HomeHub-Android). Its zero-dependency Kotlin SPPv2 protocol library (`android-bridge/`) is also maintained directly in this repo.
+> - **Offline Test Suite & Quick Verify**: **`201` offline Python unit & integration tests** live in **[`miband-sync/tests/`](miband-sync/tests/)** (`cd miband-sync && pytest -q`), alongside Kotlin golden vectors in [`android-bridge/`](android-bridge/), ESM checks in [`rpk-shared/kettlebell.test.mjs`](rpk-shared/kettlebell.test.mjs), and the 1-command zero-hardware MCP closed-loop demo (`python scripts/demo_agent_closed_loop.py`).
 
 ---
 

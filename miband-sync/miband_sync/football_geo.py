@@ -9,11 +9,14 @@ from __future__ import annotations
 
 import math
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Any
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-_DEFAULT_TZ = ZoneInfo("Asia/Shanghai")
+try:
+    _DEFAULT_TZ: tzinfo = ZoneInfo("Asia/Shanghai")
+except ZoneInfoNotFoundError:  # pragma: no cover - minimal environments without tzdata
+    _DEFAULT_TZ = timezone(timedelta(hours=8))
 
 MAX_HUMAN_SPEED_MPS = 10.6
 MAX_HUMAN_ACCEL_MPS2 = 5.8
@@ -365,7 +368,7 @@ def _ewma_7_28(daily_series: list[float]) -> tuple[float, float, float]:
     return acute_7d, chronic_28d, ratio
 
 
-def generate_demo_gpx_bytes(*, tz: ZoneInfo = _DEFAULT_TZ) -> bytes:
+def generate_demo_gpx_bytes(*, tz: tzinfo = _DEFAULT_TZ) -> bytes:
     """Generate a realistic 40-minute China-pitch GPX sample (with sprints & launches) for calibration testing."""
     now_local = datetime.now(timezone.utc).astimezone(tz)
     t0 = (now_local - timedelta(hours=2)).astimezone(timezone.utc).replace(microsecond=0)

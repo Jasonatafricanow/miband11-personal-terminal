@@ -215,7 +215,9 @@ def import_gadgetbridge_file(
     if not src_path.is_file():
         raise FileNotFoundError(f"Input file not found: {src_path}")
 
-    tzinfo = tz or ZoneInfo("Asia/Shanghai")
+    from .config import load_timezone
+
+    tzinfo = tz or load_timezone("Asia/Shanghai")
     digest = sha256_file(src_path)
 
     with tempfile.TemporaryDirectory(prefix="gb_import_") as tmp:

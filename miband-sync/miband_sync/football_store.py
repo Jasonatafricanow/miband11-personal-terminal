@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from .config import load_timezone
 from .football_geo import (
     HSR_SPEED_MPS as HSR_SPEED_MPS,
 )
@@ -104,7 +105,7 @@ from .football_geo import (
 from .raw_store import HealthRawStore
 
 logger = logging.getLogger("miband_sync.football_store")
-_DEFAULT_TZ = ZoneInfo("Asia/Shanghai")
+_DEFAULT_TZ = load_timezone("Asia/Shanghai")
 
 SCHEMA_SQL = """
 PRAGMA journal_mode = WAL;
