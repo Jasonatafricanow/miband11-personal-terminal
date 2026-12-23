@@ -9,12 +9,13 @@ from __future__ import annotations
 import json
 import sqlite3
 import statistics
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from itertools import pairwise
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Sequence
-
+from typing import Any
 
 SCHEMA_SQL = """
 PRAGMA journal_mode = WAL;
@@ -433,7 +434,7 @@ class HealthRawStore:
         self._init_db()
 
     @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
+    def connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(str(self.db_path), timeout=30.0)
         conn.row_factory = sqlite3.Row
         try:
@@ -441,6 +442,8 @@ class HealthRawStore:
                 yield conn
         finally:
             conn.close()
+
+    _connect = connect
 
     def _init_db(self) -> None:
         with self._connect() as conn:
@@ -485,7 +488,7 @@ class HealthRawStore:
                         ).fetchall()
                     ]
                     if len(s_ts) >= 2:
-                        cov_g = sum(b - a for a, b in zip(s_ts, s_ts[1:]) if 0 < (b - a) <= 15)
+                        cov_g = sum(b - a for a, b in pairwise(s_ts) if 0 < (b - a) <= 15)
                         cov_g = min(dur_g, cov_g) if dur_g > 0 else cov_g
                     else:
                         any_s = conn.execute(

@@ -104,7 +104,7 @@ def _utc_now_iso() -> str:
 
 
 def ensure_governance_schema(store: HealthRawStore) -> None:
-    with store._connect() as conn:
+    with store.connect() as conn:
         conn.executescript(GOVERNANCE_SCHEMA_SQL)
 
 
@@ -334,7 +334,7 @@ def generate_action_record_proposal(
     narrative = render_action_record_narrative(payload)
     now_iso = _utc_now_iso()
 
-    with store._connect() as conn:
+    with store.connect() as conn:
         if not force_new:
             existing = conn.execute(
                 """
@@ -422,7 +422,7 @@ def list_action_proposals(
         params.append(day_date.strip())
     where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
     lim = max(1, min(100, int(limit)))
-    with store._connect() as conn:
+    with store.connect() as conn:
         rows = conn.execute(
             f"SELECT * FROM memory_proposals {where} ORDER BY day_date DESC, revision DESC LIMIT ?",
             (*params, lim),
@@ -434,7 +434,7 @@ def list_action_proposals(
 def get_action_proposal(store: HealthRawStore, proposal_id: str) -> dict[str, Any]:
     ensure_governance_schema(store)
     pid = str(proposal_id or "").strip()
-    with store._connect() as conn:
+    with store.connect() as conn:
         row = conn.execute("SELECT * FROM memory_proposals WHERE proposal_id = ?", (pid,)).fetchone()
         if row is None:
             return {"ok": False, "error": f"proposal not found: {pid}"}
@@ -526,7 +526,7 @@ def edit_action_proposal(
     if not isinstance(edits, dict) or not edits:
         return {"ok": False, "error": "edits object is required"}
 
-    with store._connect() as conn:
+    with store.connect() as conn:
         row = conn.execute("SELECT * FROM memory_proposals WHERE proposal_id = ?", (pid,)).fetchone()
         if row is None:
             return {"ok": False, "error": f"proposal not found: {pid}"}
@@ -583,7 +583,7 @@ def approve_and_commit_proposal(
     if not who:
         return {"ok": False, "error": "actor is required for approval"}
 
-    with store._connect() as conn:
+    with store.connect() as conn:
         row = conn.execute("SELECT * FROM memory_proposals WHERE proposal_id = ?", (pid,)).fetchone()
         if row is None:
             return {"ok": False, "error": f"proposal not found: {pid}"}
@@ -650,7 +650,7 @@ def approve_and_commit_proposal(
                 ],
             )
             now_commit = _utc_now_iso()
-            with store._connect() as conn:
+            with store.connect() as conn:
                 if commit_result.get("ok"):
                     conn.execute(
                         """
@@ -738,7 +738,7 @@ def reject_action_proposal(
     if not who or not why:
         return {"ok": False, "error": "actor and reason are required"}
 
-    with store._connect() as conn:
+    with store.connect() as conn:
         row = conn.execute("SELECT * FROM memory_proposals WHERE proposal_id = ?", (pid,)).fetchone()
         if row is None:
             return {"ok": False, "error": f"proposal not found: {pid}"}
@@ -775,7 +775,7 @@ def rollback_action_proposal(
     if not who or not why:
         return {"ok": False, "error": "actor and non-empty rollback reason are required"}
 
-    with store._connect() as conn:
+    with store.connect() as conn:
         row = conn.execute("SELECT * FROM memory_proposals WHERE proposal_id = ?", (pid,)).fetchone()
         if row is None:
             return {"ok": False, "error": f"proposal not found: {pid}"}
@@ -809,7 +809,7 @@ def rollback_action_proposal(
 
     now_iso = _utc_now_iso()
     next_status = "ROLLED_BACK" if purged_ok else "ROLLBACK_PENDING"
-    with store._connect() as conn:
+    with store.connect() as conn:
         conn.execute(
             """
             UPDATE memory_proposals
@@ -904,7 +904,7 @@ def amend_action_proposal(
     source_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
     now_iso = _utc_now_iso()
 
-    with store._connect() as conn:
+    with store.connect() as conn:
         conn.execute(
             "UPDATE memory_proposals SET status = 'SUPERSEDED', updated_at = ? WHERE proposal_id = ?",
             (now_iso, pid),

@@ -94,7 +94,8 @@ def test_export_health_connect_delta_cursor_and_sleep_stages(tmp_path: Path, mon
 
 
 def test_mobile_rpk_proxy_and_raw_bin_uplink_and_heartbeat(tmp_path: Path, monkeypatch: Any) -> None:
-    from miband_sync import daemon as _daemon, mobile_bridge as _mb
+    from miband_sync import daemon as _daemon
+    from miband_sync import mobile_bridge as _mb
 
     cfg = _cfg(tmp_path)
     store = HealthRawStore(cfg.raw_db_path)
@@ -210,6 +211,7 @@ def test_day_activity_timeline_fuses_sleep_outing_pc_and_walk(tmp_path: Path) ->
 def test_v6_sleep_hrv_manual_samples_and_schema_v2_alignment(tmp_path: Path, monkeypatch: Any) -> None:
     import zlib
     from zoneinfo import ZoneInfo
+
     from miband_sync.desk_coach import FocusSessionStore
     from miband_sync.raw_store import MindfulnessSessionRow
     from miband_sync.xiaomi_health import (
@@ -386,6 +388,7 @@ def test_day_activity_timeline_7source_fusion_and_non_overlapping_desk_work(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
     import zlib
+
     from miband_sync.desk_coach import FocusSessionStore
     from miband_sync.raw_store import MindfulnessSessionRow
 
@@ -493,7 +496,8 @@ def test_day_activity_timeline_7source_fusion_and_non_overlapping_desk_work(
     tl = build_day_activity_timeline(store, cfg, date_str="2026-12-16")
     assert tl["ok"] is True
     segs = tl["segments"]
-    by_kind = lambda k: [s for s in segs if s["kind"] == k]
+    def by_kind(k: str) -> list[dict]:
+        return [s for s in segs if s["kind"] == k]
 
     # Sleep includes HRV
     assert len(by_kind("sleep_main")) == 1
@@ -566,6 +570,7 @@ def test_day_timeline_car_bt_driving_splits_outing_and_returns_live(tmp_path: Pa
 
 def test_main_sleep_cycle_water_rollover_preserves_daily_hc_and_resets_live(tmp_path: Path) -> None:
     from zoneinfo import ZoneInfo
+
     from miband_sync.band_bridge import load_water_daily_summary, sync_water_state_cycle
     from miband_sync.desk_coach import _load_water_state
 
@@ -605,7 +610,9 @@ def test_main_sleep_cycle_water_rollover_preserves_daily_hc_and_resets_live(tmp_
 
 def test_mobile_heartbeat_launch_rpk_autoclose_and_stuck_spo2_guard(tmp_path: Path, monkeypatch: Any) -> None:
     import time as _time
-    from miband_sync import daemon as _daemon, mobile_bridge as _mb
+
+    from miband_sync import daemon as _daemon
+    from miband_sync import mobile_bridge as _mb
     from miband_sync.daemon import AutoPushCoordinator, AutoPushStateStore, SmartSpo2Scheduler
 
     cfg = _cfg(tmp_path)
@@ -728,6 +735,7 @@ def test_desk_coach_blocks_offline_sleep_and_away_and_caps_focus_launch(tmp_path
 def test_v6_sleep_hdr_len_17_and_v4_is_worn_biometric_reconcile() -> None:
     import zlib
     from zoneinfo import ZoneInfo
+
     from miband_sync.xiaomi_health import ActivityFileId, parse_activity_file
 
     tz = ZoneInfo("Asia/Shanghai")

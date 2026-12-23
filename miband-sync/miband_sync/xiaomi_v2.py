@@ -32,10 +32,11 @@ import struct
 import time
 import zipfile
 import zlib
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from .miwear_ble import (
     UUID_CHAR_V2_5E,
@@ -62,7 +63,6 @@ from .xiaomi_proto import (
     RPK_SUBTYPE_LAUNCHED,
     RPK_SUBTYPE_LIST,
     RPK_SUBTYPE_MESSAGE,
-    RPK_SUBTYPE_SYNC_STATUS,
     RPK_SUBTYPE_WEAR_MESSAGE,
     SYS_SUBTYPE_BATTERY,
     SYS_SUBTYPE_DEVICE_INFO,
@@ -441,7 +441,7 @@ class LinuxLeAttTransport:
         self._sock: socket.socket | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._on_notify: Callable[[Any, bytearray], None] | None = None
-        self._on_close: Callable[[], None] | None = None
+        self.on_close: Callable[[], None] | None = None
         self._mtu_ev = asyncio.Event()
         self._write_rsp_ev = asyncio.Event()
         self._send_lock = asyncio.Lock()
@@ -552,9 +552,9 @@ class LinuxLeAttTransport:
         except OSError as exc:
             logger.debug("LE ATT socket closed: %s", exc)
         finally:
-            if self._on_close:
+            if self.on_close:
                 try:
-                    self._on_close()
+                    self.on_close()
                 except Exception:
                     pass
 
@@ -590,8 +590,7 @@ class LinuxSppRfcommTransport:
         self._sock: socket.socket | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._on_notify: Callable[[Any, bytearray], None] | None = None
-        self._on_close: Callable[[], None] | None = None
-        self._on_close: Callable[[], None] | None = None
+        self.on_close: Callable[[], None] | None = None
         self._send_lock = asyncio.Lock()
         self._pending_v2_bytes = b""
 
@@ -662,9 +661,9 @@ class LinuxSppRfcommTransport:
         except OSError as exc:
             logger.debug("RFCOMM socket closed: %s", exc)
         finally:
-            if self._on_close:
+            if self.on_close:
                 try:
-                    self._on_close()
+                    self.on_close()
                 except Exception:
                     pass
 
@@ -989,7 +988,7 @@ class XiaomiBleV2Client:
 
         if self.transport == "spp" and os.name == "posix" and hasattr(socket, "AF_BLUETOOTH"):
             spp = LinuxSppRfcommTransport(self.address, channel=self.rfcomm_channel)
-            spp._on_close = self._disconnected_ev.set
+            spp.on_close = self._disconnected_ev.set
             self._client = spp
             await self._client.connect(timeout=timeout)
         else:
@@ -1003,7 +1002,7 @@ class XiaomiBleV2Client:
 
             if os.name == "posix" and hasattr(socket, "AF_BLUETOOTH"):
                 le_transport = LinuxLeAttTransport(self.address)
-                le_transport._on_close = self._disconnected_ev.set  # type: ignore[attr-defined]
+                le_transport.on_close = self._disconnected_ev.set
                 self._client = le_transport
                 await self._client.connect(timeout=min(15.0, timeout))
             else:
@@ -1459,17 +1458,24 @@ class XiaomiBleV2Client:
             newest_live_dd_raw = today_dd[-1].raw if today_dd else None
             now_sec = int(time.time())
 
-            def _is_safe_to_ack(fid: ActivityFileId) -> bool:
+            def _is_safe_to_ack(
+                fid: ActivityFileId,
+                *,
+                _now_sec: int = now_sec,
+                _today_raw_ids: set[bytes] = today_raw_ids,
+                _newest_live_dd_raw: bytes | None = newest_live_dd_raw,
+                _today_full: bool = today_full,
+            ) -> bool:
                 if fid.raw in acked_raws or fid.ts_sec <= 0:
                     return False
-                age = now_sec - fid.ts_sec
-                if fid.raw not in today_raw_ids:
+                age = _now_sec - fid.ts_sec
+                if fid.raw not in _today_raw_ids:
                     return age >= 1800
-                if fid.raw == newest_live_dd_raw:
+                if fid.raw == _newest_live_dd_raw:
                     # Only ACK the newest returned chunk when the 10-slot window is saturated
                     # and even this chunk is already >= 20 min old (newer chunks trapped behind it).
-                    return today_full and age >= 1200
-                return age >= (1200 if today_full else 1800)
+                    return _today_full and age >= 1200
+                return age >= (1200 if _today_full else 1800)
 
             seen: set[bytes] = set()
             queue: list[ActivityFileId] = []

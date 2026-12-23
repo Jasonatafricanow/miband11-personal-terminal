@@ -2,19 +2,18 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from miband_sync.daemon import AutoPushCoordinator, AutoPushStateStore
 from miband_sync.config import Config
+from miband_sync.daemon import AutoPushCoordinator, AutoPushStateStore
 from miband_sync.intervention_agent import (
     compute_sleep_regularity_index,
     detect_physiological_anomalies,
     evaluate_circadian_guardrails,
     evaluate_live_circadian_wrist_alert,
     load_intervention_ledger,
-    run_proactive_health_cycle,
 )
 from miband_sync.raw_store import HealthRawStore, SleepSessionRow
 
@@ -182,11 +181,6 @@ def test_14day_sri_regular_vs_chaotic_drift(tmp_path: Path) -> None:
     # Chaotic ping-pong schedule across 8 nights
     cfg_ch = _make_cfg(tmp_path, raw_db_path=tmp_path / "chaos.db")
     st_ch = HealthRawStore(cfg_ch.raw_db_path)
-    chaos_sched = [
-        (11, (1, 30), (8, 30)),
-        (12, (5, 30), (14, 0)),
-        (13, (23, 0), (9, 30)),  # note wake_date is 14 -> put on 13 below cleanly
-    ]
     _insert_sleep(st_ch, cfg_ch.device_id, datetime(2026, 12, 11, 1, 30, tzinfo=TZ), datetime(2026, 12, 11, 8, 30, tzinfo=TZ))
     _insert_sleep(st_ch, cfg_ch.device_id, datetime(2026, 12, 12, 5, 30, tzinfo=TZ), datetime(2026, 12, 12, 14, 0, tzinfo=TZ))
     _insert_sleep(st_ch, cfg_ch.device_id, datetime(2026, 12, 13, 0, 10, tzinfo=TZ), datetime(2026, 12, 13, 10, 0, tzinfo=TZ))

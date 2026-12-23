@@ -233,7 +233,9 @@ def test_focus_pomodoro_due_alert_and_break_resets_desk_coach(tmp_path: Path) ->
 
 
 def test_biometric_focus_score_and_cross_app_water_dirty_flag(tmp_path: Path) -> None:
-    import asyncio, json
+    import asyncio
+    import json
+
     from miband_sync.config import Config
     from miband_sync.daemon import HEALTH_PKG, AutoPushCoordinator, AutoPushStateStore, content_hash, handle_rpk_command
     from miband_sync.desk_coach import compute_focus_score
@@ -393,7 +395,10 @@ def test_fetch_activity_files_paginates_past_10_file_band_cap(tmp_path: Path) ->
     """Regression: Mi Band 11 caps FETCH_TODAY at 10 un-acked IDs. With ack_archived=True,
     archived old chunks must be ACKed so page 2 drains newer live chunks while keeping
     the newest live (<20m) chunk un-acked."""
-    import asyncio, struct, time as _time
+    import asyncio
+    import struct
+    import time as _time
+
     from miband_sync.xiaomi_health import ActivityFileId
     from miband_sync.xiaomi_v2 import XiaomiBleV2Client
 
@@ -754,6 +759,7 @@ def test_desk_coach_survives_reading_pause_and_short_walk_tail_lag(tmp_path: Pat
 def test_timeline_captures_guided_desk_breaks_and_in_desk_standup_bursts(tmp_path: Path) -> None:
     """Desk work timeline must split around guided Focus breaks and deterministic >=20-step stand-up bursts."""
     from datetime import datetime
+
     from miband_sync.config import Config
     from miband_sync.desk_coach import FocusSessionStore
     from miband_sync.mobile_bridge import build_day_activity_timeline

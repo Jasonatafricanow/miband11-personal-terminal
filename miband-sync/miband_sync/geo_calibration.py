@@ -415,7 +415,7 @@ def snap_points_osrm(
                 off_road_pts += 1
                 total_pts += 1
         else:
-            for (raw_ts, raw_lat, raw_lon), tp in zip(chunk, tracepoints):
+            for (_raw_ts, raw_lat, raw_lon), tp in zip(chunk, tracepoints, strict=False):
                 total_pts += 1
                 if tp is None or not isinstance(tp, dict) or not tp.get("location"):
                     # Unmapped off-road segment -> keep exact raw WGS-84!
@@ -1130,7 +1130,7 @@ def import_mine_sites_bytes(
         for s in parsed:
             lat, lon = float(s["lat"]), float(s["lon"])
             reg = guess_region(lat, lon)
-            sid = hashlib.sha256(f"{s['name']}:{lat:.5f}:{lon:.5f}".encode("utf-8")).hexdigest()[:12]
+            sid = hashlib.sha256(f"{s['name']}:{lat:.5f}:{lon:.5f}".encode()).hexdigest()[:12]
             poly_json = json.dumps(s["polygon"]) if s.get("polygon") else None
             conn.execute(
                 """
@@ -1199,7 +1199,7 @@ def upsert_mine_site(
             return {"ok": False, "error": "invalid_site_id"}
         sid = raw_sid
     else:
-        sid = hashlib.sha256(f"{name}:{lat:.5f}:{lon:.5f}".encode("utf-8")).hexdigest()[:12]
+        sid = hashlib.sha256(f"{name}:{lat:.5f}:{lon:.5f}".encode()).hexdigest()[:12]
     conn = sqlite3.connect(db_path)
     try:
         conn.execute(

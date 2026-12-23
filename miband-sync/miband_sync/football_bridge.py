@@ -10,7 +10,6 @@ import json
 import logging
 import statistics
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from typing import Any
 
 from .aggregator import aggregate_day

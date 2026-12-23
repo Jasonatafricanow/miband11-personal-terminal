@@ -37,9 +37,9 @@ from .miwear_ble import load_auth_key, redact_auth_key
 from .raw_store import HealthRawStore
 from .server import IngestPipeline, run_server
 from .sleep_calibrator import apply_sleep_calibration, find_sleep_start_for_date
+from .watchface_builder import build_dashboard_watchface
 from .web_console import run_web_console
 from .webhook_pusher import push_days_to_nutrition
-from .watchface_builder import build_dashboard_watchface
 from .workbench_bridge import build_workbench_summary
 from .xiaomi_health import ActivityFileId, commit_parsed_files, parse_activity_file
 from .xiaomi_proto import SPO2_MODE_ALL_DAY, SPO2_MODE_OFF
@@ -518,9 +518,9 @@ def main(argv: list[str] | None = None) -> int:
                 loop = asyncio.get_running_loop()
                 rpk_queue: asyncio.Queue[tuple] = asyncio.Queue()
 
-                def _on_rpk(ref, payload: bytes) -> None:
+                def _on_rpk(ref, payload: bytes, _loop=loop, _q=rpk_queue) -> None:
                     rx_ts = time.monotonic()
-                    loop.call_soon_threadsafe(rpk_queue.put_nowait, (ref, payload, rx_ts))
+                    _loop.call_soon_threadsafe(_q.put_nowait, (ref, payload, rx_ts))
 
                 client = XiaomiBleV2Client(
                     mac,
@@ -545,8 +545,7 @@ def main(argv: list[str] | None = None) -> int:
                         pass
                     # Reload persisted state fresh from disk on failover/reconnect so phone-bridge
                     # updates (windowOpen, manualSick, hashes) are never lost or clobbered!
-                    coordinator.last_hashes = coordinator.state_store.load()
-                    coordinator._meta = coordinator.state_store.load_meta()
+                    coordinator.reload_state()
                     spo2_sched.reload()
                     if smart_spo2_enabled and spo2_sched.needs_recovery_close():
                         try:
@@ -568,12 +567,12 @@ def main(argv: list[str] | None = None) -> int:
                     band_idle = False
                     coordinator.reset_connection_state()
 
-                    async def _drain_rpk_queue() -> None:
+                    async def _drain_rpk_queue(_q=rpk_queue, _client=client) -> None:
                         nonlocal last_cal_hash
-                        while not rpk_queue.empty():
-                            ref, payload, rx_ts = rpk_queue.get_nowait()
+                        while not _q.empty():
+                            ref, payload, rx_ts = _q.get_nowait()
                             res = await handle_rpk_command(
-                                client,
+                                _client,
                                 store,
                                 config,
                                 coordinator,

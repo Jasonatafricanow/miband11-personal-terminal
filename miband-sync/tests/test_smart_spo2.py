@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from miband_sync.daemon import AutoPushCoordinator, AutoPushStateStore, SmartSpo2Scheduler
 from miband_sync.xiaomi_proto import (
     CMD_TYPE_HEALTH,
@@ -304,6 +306,7 @@ def test_detect_low_spo2_status_anti_artifact_and_confirmation() -> None:
 
 def test_mobile_spo2_step_no_false_stuck_guard_after_15m_retest_and_catches_runaway(tmp_path: Path) -> None:
     from datetime import datetime
+
     from miband_sync.config import Config
     from miband_sync.raw_store import ActivityMinuteRow, HealthRawStore
     from miband_sync.smart_spo2 import evaluate_mobile_spo2_step
@@ -362,6 +365,7 @@ def test_mobile_spo2_step_no_false_stuck_guard_after_15m_retest_and_catches_runa
 
 def test_zero_drain_physiological_vigilance_auto_escalation_and_healthy_recovery(tmp_path: Path) -> None:
     from datetime import datetime, timedelta
+
     from miband_sync.config import Config
     from miband_sync.raw_store import ActivityMinuteRow, HealthRawStore, SleepSessionRow
     from miband_sync.smart_spo2 import evaluate_physiological_vigilance, set_spo2_manual_mode
@@ -491,6 +495,7 @@ def test_zero_drain_physiological_vigilance_auto_escalation_and_healthy_recovery
 
 def test_nocturnal_rr_elevation_and_cache(tmp_path: Path, monkeypatch: object) -> None:
     from datetime import datetime, timedelta
+
     from miband_sync import smart_spo2 as _ss
     from miband_sync.config import Config
     from miband_sync.raw_store import ActivityMinuteRow, HealthRawStore, SleepSessionRow
@@ -561,6 +566,7 @@ def test_nocturnal_rr_elevation_and_cache(tmp_path: Path, monkeypatch: object) -
 
 def test_single_phys_trigger_stays_normal_and_severe_spo2_overrides_snooze(tmp_path: Path) -> None:
     from datetime import datetime, timedelta
+
     from miband_sync.config import Config
     from miband_sync.raw_store import ActivityMinuteRow, HealthRawStore, SleepSessionRow
     from miband_sync.smart_spo2 import evaluate_physiological_vigilance, set_spo2_manual_mode
@@ -647,6 +653,7 @@ def test_web_console_spo2_mode_and_status_endpoints(tmp_path: Path) -> None:
     import urllib.request
     from dataclasses import replace
     from http.server import ThreadingHTTPServer
+
     from miband_sync.config import Config
     from miband_sync.raw_store import HealthRawStore
     from miband_sync.web_console import make_console_handler
@@ -666,11 +673,10 @@ def test_web_console_spo2_mode_and_status_endpoints(tmp_path: Path) -> None:
     try:
         base = f"http://127.0.0.1:{port}"
         # 1. Unauthorized GET must fail 401
-        try:
+        with pytest.raises(urllib.error.HTTPError) as exc_401:
             urllib.request.urlopen(f"{base}/api/mobile/spo2/status", timeout=3)
-            assert False, "expected 401"
-        except urllib.error.HTTPError as e:
-            assert e.code == 401
+        assert exc_401.value.code == 401
+        assert len(exc_401.value.read()) > 0
 
         hdr = {"Authorization": "Bearer tok-spo2-test", "Content-Type": "application/json"}
         # 2. Authorized POST mode=sick
@@ -714,11 +720,10 @@ def test_web_console_spo2_mode_and_status_endpoints(tmp_path: Path) -> None:
                 headers=hdr,
                 method="POST",
             )
-            try:
+            with pytest.raises(urllib.error.HTTPError) as exc_400:
                 urllib.request.urlopen(req_bad, timeout=3)
-                assert False, f"expected 400 for hours={bad_hours}"
-            except urllib.error.HTTPError as e:
-                assert e.code == 400
+            assert exc_400.value.code == 400
+            assert len(exc_400.value.read()) > 0
     finally:
         srv.shutdown()
         srv.server_close()
@@ -726,6 +731,7 @@ def test_web_console_spo2_mode_and_status_endpoints(tmp_path: Path) -> None:
 
 def test_c1_concurrent_coordinator_and_vigilance_never_clobber_window_open_or_sick(tmp_path: Path) -> None:
     import threading
+
     from miband_sync.config import Config
     from miband_sync.smart_spo2 import get_spo2_scheduler_readonly_summary
 
@@ -788,6 +794,7 @@ def test_c1_concurrent_coordinator_and_vigilance_never_clobber_window_open_or_si
 
 def test_m1_m2_m3_m4_adversarial_regressions(tmp_path: Path, monkeypatch: object) -> None:
     from datetime import datetime, timedelta
+
     from miband_sync import smart_spo2 as _ss
     from miband_sync.config import Config
     from miband_sync.raw_store import ActivityMinuteRow, HealthRawStore, SleepSessionRow
@@ -994,6 +1001,7 @@ def test_m1_m2_m3_m4_adversarial_regressions(tmp_path: Path, monkeypatch: object
 def test_c1_posix_flock_reentrancy_no_self_deadlock(tmp_path: Path, monkeypatch: object) -> None:
     """Simulate strict Linux/BSD per-open-file-description flock(2) to catch reentrant self-deadlock."""
     import os as _os
+
     from miband_sync import daemon as _daemon
     from miband_sync.smart_spo2 import _save_rr_cache
 

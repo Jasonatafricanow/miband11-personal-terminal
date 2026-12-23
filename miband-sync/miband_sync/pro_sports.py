@@ -23,8 +23,9 @@ from __future__ import annotations
 
 import math
 import statistics
+from collections.abc import Sequence
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Sequence
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from .xiaomi_sports import analyze_workout_telemetry
@@ -32,6 +33,7 @@ from .xiaomi_sports import analyze_workout_telemetry
 GRAVITY_MPS2 = 9.80665
 MINETTI_FLAT_RUN_COST = 3.6
 MINETTI_FLAT_WALK_COST = 2.5
+_DEFAULT_TZ = ZoneInfo("Asia/Shanghai")
 
 
 # ---------------------------------------------------------------------------
@@ -235,7 +237,7 @@ def compute_gap_and_elevation(
     climb_time_s = 0.0
     rolling_30s_gap4: list[float] = []
 
-    for i, r in enumerate(norm):
+    for r in norm:
         v = float(r["spd"] or 0.0)
         g = float(r["grade"] or 0.0) if has_alt else 0.0
         gv = grade_adjusted_speed_mps(v, g, mode=mode) if v >= 0.4 else 0.0
@@ -598,13 +600,13 @@ def fit_critical_speed(best_by_dur_sec: dict[int, float]) -> dict[str, Any] | No
     sxx = sum((x - mx) ** 2 for x in xs)
     if sxx <= 1e-6:
         return None
-    sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys, strict=True))
     cs = sxy / sxx
     d_prime = my - cs * mx
     if cs < 1.2 or cs > 7.5 or d_prime < 0.0 or d_prime > 800.0:
         return None
     ss_tot = sum((y - my) ** 2 for y in ys)
-    ss_res = sum((y - (cs * x + d_prime)) ** 2 for x, y in zip(xs, ys))
+    ss_res = sum((y - (cs * x + d_prime)) ** 2 for x, y in zip(xs, ys, strict=True))
     r2 = 1.0 - (ss_res / ss_tot) if ss_tot > 1e-6 else 1.0
     return {
         "csMps": round(cs, 3),
@@ -1036,7 +1038,7 @@ def compute_athlete_performance_profile(
     store: Any,
     device_id: str,
     *,
-    tz: ZoneInfo = ZoneInfo("Asia/Shanghai"),
+    tz: ZoneInfo = _DEFAULT_TZ,
     hr_max_fallback: int = 190,
     body_mass_kg: float = 72.0,
     sex: str = "male",
@@ -1047,7 +1049,7 @@ def compute_athlete_performance_profile(
     today_d = date.fromisoformat(as_of_date) if as_of_date else datetime.now(timezone.utc).astimezone(tz).date()
 
     # 1. Resolve physiological anchors (14d live RHR median + 8-year max observed HR + latest weight)
-    with store._connect() as conn:
+    with store.connect() as conn:
         rhr_rows = conn.execute(
             """
             SELECT hr_resting FROM daily_summaries
@@ -1160,7 +1162,7 @@ def compute_athlete_performance_profile(
                 best_vdot = cand_vdot
 
     # 3. Enrich last 12 workouts that have 1 Hz `sport_workout_samples`
-    with store._connect() as conn:
+    with store.connect() as conn:
         rich_rows = conn.execute(
             """
             SELECT sw.start_ts_ms, sw.exercise_type, sw.title, sw.source, COUNT(s.ts_sec) AS n_pts

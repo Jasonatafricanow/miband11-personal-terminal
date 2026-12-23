@@ -148,6 +148,7 @@ def test_sleep_elapsed_extra_naps_and_miwear_is_awake_1(tmp_path: Path, monkeypa
     after the last main sleep, compact wire payload stays <1750B, content_hash ignores
     lastSleepAgo, and WatchFace format_health_kv emits es1..esN + last_sleep_end_ts."""
     import json
+
     from miband_sync.daemon import content_hash
     from miband_sync.watchface_builder import format_health_kv
 

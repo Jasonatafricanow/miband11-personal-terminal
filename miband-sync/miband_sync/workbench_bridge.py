@@ -448,7 +448,7 @@ def forward_workbench_action(
 
     now_iso = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
     bucket = now_iso[:16]
-    digest = hashlib.sha256(f"{act}:{task_id}:{bucket}".encode("utf-8")).hexdigest()[:12]
+    digest = hashlib.sha256(f"{act}:{task_id}:{bucket}".encode()).hexdigest()[:12]
     body: dict[str, Any] = {
         "action": act,
         "idempotency_key": f"miband11:wb:{digest}",
@@ -492,7 +492,7 @@ def forward_workbench_decision(
         return 400, summary
 
     now_iso = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
-    digest = hashlib.sha256(f"dec:{rid}:{dec}:{now_iso[:16]}".encode("utf-8")).hexdigest()[:12]
+    digest = hashlib.sha256(f"dec:{rid}:{dec}:{now_iso[:16]}".encode()).hexdigest()[:12]
     action_name = "decide_approval" if item_type == "approval" else "respond_human_action"
     approved = dec in {"approve", "approve_rec", "confirm"}
     body: dict[str, Any] = {

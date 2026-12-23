@@ -63,7 +63,7 @@ class MrMemClient:
         self.timeout = float(timeout)
 
     @classmethod
-    def from_config(cls, config: Config, *, timeout: float = 15.0) -> "MrMemClient":
+    def from_config(cls, config: Config, *, timeout: float = 15.0) -> MrMemClient:
         return cls(
             base_url=config.mrmem_url,
             token=config.mrmem_token,
@@ -310,7 +310,7 @@ class StatebarClient:
         self.timeout = float(timeout)
 
     @classmethod
-    def from_config(cls, config: Config, *, timeout: float = 8.0) -> "StatebarClient":
+    def from_config(cls, config: Config, *, timeout: float = 8.0) -> StatebarClient:
         return cls(
             observe_url=config.statebar_url,
             token=config.statebar_token,

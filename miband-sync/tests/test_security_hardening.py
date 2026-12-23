@@ -7,13 +7,10 @@ import io
 import json
 import re
 import threading
-import urllib.error
-import urllib.request
 import zipfile
 from dataclasses import replace
 from http.server import ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -313,6 +310,7 @@ def test_p1_30_web_console_fail_closed_non_loopback_and_default_loopback(
 
     # Verify CLI default --host is 127.0.0.1
     import inspect
+
     from miband_sync import cli, web_console
 
     assert inspect.signature(web_console.run_web_console).parameters["host"].default == "127.0.0.1"

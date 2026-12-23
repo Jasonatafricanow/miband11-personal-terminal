@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from bisect import bisect_left
 import hashlib
 import json
 import logging
@@ -12,15 +11,18 @@ import sqlite3
 import statistics
 import threading
 import xml.etree.ElementTree as ET
+from bisect import bisect_left
+from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from .raw_store import HealthRawStore
 
 logger = logging.getLogger("miband_sync.football_store")
+_DEFAULT_TZ = ZoneInfo("Asia/Shanghai")
 
 SCHEMA_SQL = """
 PRAGMA journal_mode = WAL;
@@ -1455,7 +1457,7 @@ class FootballStore:
                 try:
                     hr_pairs: list[tuple[float, float]] = []
                     new_res = ""
-                    with raw_store._connect() as rconn:
+                    with raw_store.connect() as rconn:
                         s_rows = rconn.execute(
                             """SELECT ts_sec, CAST(ROUND(AVG(heart_rate)) AS INTEGER) AS heart_rate
                                FROM sport_workout_samples
@@ -1680,7 +1682,7 @@ def _fuse_band_hr_into_points(
     min_dense = max(5, int(span_sec * 0.25))
     res_tag = ""
     try:
-        with raw_store._connect() as conn:
+        with raw_store.connect() as conn:
             s_rows = conn.execute(
                 """
                 SELECT ts_sec, CAST(ROUND(AVG(heart_rate)) AS INTEGER) AS heart_rate
@@ -1752,7 +1754,7 @@ def analyze_gpx_bytes(
     *,
     filename: str = "match.gpx",
     title: str = "",
-    tz: ZoneInfo = ZoneInfo("Asia/Shanghai"),
+    tz: ZoneInfo = _DEFAULT_TZ,
     hr_rest: float = 57.0,
     hr_max: float = 188.0,
     body_mass_kg: float = 75.0,
@@ -1830,7 +1832,7 @@ def analyze_fit_bytes(
     *,
     filename: str = "match.fit",
     title: str = "",
-    tz: ZoneInfo = ZoneInfo("Asia/Shanghai"),
+    tz: ZoneInfo = _DEFAULT_TZ,
     hr_rest: float = 57.0,
     hr_max: float = 188.0,
     body_mass_kg: float = 75.0,
@@ -1897,7 +1899,7 @@ def analyze_track_points(
     title: str = "",
     source: str = "gpx_upload",
     sid_prefix: str = "gpx_",
-    tz: ZoneInfo = ZoneInfo("Asia/Shanghai"),
+    tz: ZoneInfo = _DEFAULT_TZ,
     hr_rest: float = 57.0,
     hr_max: float = 188.0,
     body_mass_kg: float = 75.0,
@@ -2474,7 +2476,7 @@ def build_quick_match_from_band_hr(
     # Pull real Mi Band 11 activity_minutes HR & steps during the match window
     hr_pairs: list[tuple[float, float]] = []
     steps_sum = 0
-    with raw_store._connect() as conn:
+    with raw_store.connect() as conn:
         rows = conn.execute(
             """SELECT ts_ms, heart_rate, steps FROM activity_minutes
                WHERE device_id = ? AND ts_ms >= ? AND ts_ms <= ?
@@ -2840,7 +2842,7 @@ def _band_hr_watermark(
     st_s = max(0, int(start_ts_ms // 1000) - 120)
     en_s = int(end_ts_ms // 1000) + 120
     try:
-        with raw_store._connect() as conn:
+        with raw_store.connect() as conn:
             c1 = int(
                 conn.execute(
                     """
@@ -2992,7 +2994,7 @@ def scan_football_inbox(
     return imported
 
 
-def generate_demo_gpx_bytes(*, tz: ZoneInfo = ZoneInfo("Asia/Shanghai")) -> bytes:
+def generate_demo_gpx_bytes(*, tz: ZoneInfo = _DEFAULT_TZ) -> bytes:
     """Generate a realistic 40-minute China-pitch GPX sample (with sprints & launches) for satellite calibration testing."""
     now_local = datetime.now(timezone.utc).astimezone(tz)
     t0 = (now_local - timedelta(hours=2)).astimezone(timezone.utc).replace(microsecond=0)

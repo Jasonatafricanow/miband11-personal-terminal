@@ -625,7 +625,7 @@ def _compute_detrended_hr_baseline(
             elif diff < -max_step:
                 bwd[k] = bwd[k + 1] - max_step
 
-        anchor_vals = [0.5 * (f + b) for f, b in zip(fwd, bwd)]
+        anchor_vals = [0.5 * (f + b) for f, b in zip(fwd, bwd, strict=True)]
 
         # Linearly interpolate anchors across every minute
         baseline = [0.0] * total_mins
@@ -752,7 +752,7 @@ def compute_cohen_kappa(
     k = len(labels)
     mat = [[0] * k for _ in range(k)]
     valid = 0
-    for p, t in zip(pred[:n], truth[:n]):
+    for p, t in zip(pred[:n], truth[:n], strict=True):
         if p in idx_map and t in idx_map:
             mat[idx_map[t]][idx_map[p]] += 1
             valid += 1
@@ -1240,7 +1240,7 @@ def apply_sleep_calibration(
     - `"reconstruct"`: infer full 4-stage architecture from HR/motion/HRV.
     - `"boundaries_only"`: only adjust start/wakeup without touching stages.
     """
-    with store._connect() as conn:
+    with store.connect() as conn:
         row = conn.execute(
             "SELECT * FROM sleep_sessions WHERE device_id = ? AND start_ts_ms = ?",
             (device_id, int(raw_start_ts_ms)),
@@ -1462,7 +1462,7 @@ def auto_calibrate_recent_sleep_sessions(
     since_ms = cur_ms - int(float(lookback_hours) * 3600_000)
     settle_cutoff_ms = cur_ms - max(0, int(settle_min)) * 60_000
 
-    with store._connect() as conn:
+    with store.connect() as conn:
         candidates = [
             dict(r)
             for r in conn.execute(

@@ -16,6 +16,7 @@ import statistics
 import struct
 import zlib
 from datetime import datetime, timezone
+from itertools import pairwise
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -986,21 +987,6 @@ def load_companion_workout_extras(
     return None, None, None, None
 
 
-def load_companion_workout_telemetry(
-    raw_dir: Path | None,
-    file_id: Any,
-) -> tuple[dict[int, int] | None, dict[int, int] | None]:
-    """Locate & decode a companion `*_01_<sub:02X>_00_v*.bin` 1 Hz details file -> (steps_by_sec, cadence_by_sec)."""
-    steps, cad, _hr, _stride = load_companion_workout_extras(raw_dir, file_id)
-    return steps, cad
-
-
-def load_companion_workout_steps(raw_dir: Path | None, file_id: Any) -> dict[int, int] | None:
-    """Locate & decode a companion `*_01_<sub:02X>_00_v*.bin` 1 Hz details file for GPS denoising."""
-    steps, _cad = load_companion_workout_telemetry(raw_dir, file_id)
-    return steps
-
-
 def workout_details_to_sample_rows(
     details: dict[str, Any],
     *,
@@ -1070,7 +1056,7 @@ def _mean_heading_jitter_deg(pts: list[dict[str, Any]]) -> float:
         if math.hypot(dx, dy) >= 0.6:
             bearings.append((idx, math.degrees(math.atan2(dy, dx))))
     diffs: list[float] = []
-    for (i1, b1), (i2, b2) in zip(bearings, bearings[1:]):
+    for (i1, b1), (i2, b2) in pairwise(bearings):
         if i2 == i1 + 1:
             d = abs(((b2 - b1 + 180.0) % 360.0) - 180.0)
             diffs.append(d)
@@ -1739,7 +1725,7 @@ def denoise_gps_track(
     # Raw telemetry metrics before denoising
     raw_dist = 0.0
     raw_max_mps = 0.0
-    for a, b in zip(ordered, ordered[1:]):
+    for a, b in pairwise(ordered):
         dt = int(b["tsSec"]) - int(a["tsSec"])
         seg = _haversine_m(a["lat"], a["lon"], b["lat"], b["lon"])
         if seg < 250.0:
@@ -1771,7 +1757,7 @@ def denoise_gps_track(
     # dropouts contribute 0s (never gifting 15 free seconds per dropout).
     if len(good_acc) >= 2:
         valid_gps_coverage_sec = 0
-        for ga, gb in zip(good_acc, good_acc[1:]):
+        for ga, gb in pairwise(good_acc):
             dt_g = int(gb["tsSec"]) - int(ga["tsSec"])
             if 0 < dt_g <= 15:
                 valid_gps_coverage_sec += dt_g
@@ -2196,7 +2182,7 @@ def parse_workout_gps_with_samples(
         good_raw_pts = [p for p in points if p.get("accM") is None or float(p["accM"]) <= 25.0]
         dist_m = 0.0
         good_max_spd = 0.0
-        for a, b in zip(good_raw_pts, good_raw_pts[1:]):
+        for a, b in pairwise(good_raw_pts):
             seg = _haversine_m(a["lat"], a["lon"], b["lat"], b["lon"])
             if seg < 250.0:
                 dist_m += seg
@@ -2230,7 +2216,7 @@ def parse_workout_gps_with_samples(
         good_raw = [p for p in points if p.get("accM") is None or float(p["accM"]) <= 25.0]
         cov_raw = 0
         if len(good_raw) >= 2:
-            for ga, gb in zip(good_raw, good_raw[1:]):
+            for ga, gb in pairwise(good_raw):
                 dt_g = int(gb["tsSec"]) - int(ga["tsSec"])
                 if 0 < dt_g <= 15:
                     cov_raw += dt_g
@@ -2258,41 +2244,6 @@ def parse_workout_gps_with_samples(
         source=source,
     )
     return row, points, sample_rows, stats
-
-
-def parse_workout_gps(
-    file_id: Any,
-    data: bytes,
-    *,
-    device_id: str,
-    gpx_dir: Path | None = None,
-    source: str = "band_sport",
-    steps_by_sec: dict[int, int] | None = None,
-    cadence_spm_by_sec: dict[int, int] | None = None,
-    hr_by_sec: dict[int, int] | None = None,
-    stride_cm_by_sec: dict[int, int] | None = None,
-    raw_dir: Path | None = None,
-    denoise: bool = True,
-    enable_zupt: bool = True,
-    use_kalman_rts: bool = True,
-) -> tuple[SportWorkoutRow | None, list[dict[str, Any]]]:
-    """Decode `TYPE_SPORTS` `DETAIL_GPS_TRACK (dt=2)` v1(12B) / v2(18B) / v3(26B) into denoised trackpoints + GPX."""
-    row, points, _samples, _stats = parse_workout_gps_with_samples(
-        file_id,
-        data,
-        device_id=device_id,
-        gpx_dir=gpx_dir,
-        source=source,
-        steps_by_sec=steps_by_sec,
-        cadence_spm_by_sec=cadence_spm_by_sec,
-        hr_by_sec=hr_by_sec,
-        stride_cm_by_sec=stride_cm_by_sec,
-        raw_dir=raw_dir,
-        denoise=denoise,
-        enable_zupt=enable_zupt,
-        use_kalman_rts=use_kalman_rts,
-    )
-    return row, points
 
 
 def build_workout_track_payload(

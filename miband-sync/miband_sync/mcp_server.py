@@ -14,10 +14,11 @@ from __future__ import annotations
 import hmac
 import json
 import sys
+from collections.abc import Callable
 from dataclasses import asdict
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Callable, TextIO
+from typing import Any, TextIO
 
 from .config import Config
 from .intervention_agent import (

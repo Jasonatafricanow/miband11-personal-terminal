@@ -274,7 +274,9 @@ def test_mobile_heartbeat_warns_rate_limited_on_workbench_auth_failure(
     tmp_path: Path, monkeypatch: Any, caplog: Any
 ) -> None:
     from dataclasses import replace
-    from miband_sync import band_bridge, mobile_bridge as mb
+
+    from miband_sync import band_bridge
+    from miband_sync import mobile_bridge as mb
     from miband_sync.raw_store import HealthRawStore
 
     cfg = replace(

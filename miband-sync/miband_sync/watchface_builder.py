@@ -17,7 +17,6 @@ import time
 import zlib
 from pathlib import Path
 
-
 MAIN_HEADER_SIZE = 0xA8
 FACE_HEADER_SIZE = 0x58
 DEFINITION_SIZE = 16

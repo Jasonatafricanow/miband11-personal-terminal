@@ -13,10 +13,7 @@ from miband_sync.xiaomi_proto import (
     CMD_TYPE_AUTH,
     CMD_TYPE_CALENDAR,
     CMD_TYPE_RPK,
-    CMD_TYPE_SYSTEM,
     RPK_SUBTYPE_MESSAGE,
-    SYS_SUBTYPE_BATTERY,
-    SYS_SUBTYPE_DEVICE_INFO,
     BandCalendarEvent,
     RpkAppRef,
     decode_auth_device_verify,
@@ -43,7 +40,6 @@ from miband_sync.xiaomi_v2 import (
     V2StreamDecoder,
     build_health_calendar_events,
     crc16_arc,
-    decrypt_v2_payload,
     encode_ack_frame,
     encode_data_frame,
     encode_session_config_start,
@@ -207,15 +203,11 @@ def test_v2_stream_decoder_split_preamble_corrupt_crc_and_false_len() -> None:
 
 def test_v2_client_seq_wraparound_and_upload_nack_retry() -> None:
     import asyncio
+
     from miband_sync.xiaomi_v2 import (
         PACKET_TYPE_NACK,
         XiaomiBleV2Client,
         encode_v2_frame,
-    )
-    from miband_sync.xiaomi_proto import (
-        CMD_TYPE_DATA_UPLOAD,
-        UPLOAD_SUBTYPE_START,
-        encode_command,
     )
 
     async def _run() -> None:

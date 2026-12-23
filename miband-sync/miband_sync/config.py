@@ -112,7 +112,7 @@ class Config:
         return ZoneInfo(self.timezone)
 
     @classmethod
-    def from_env(cls, base_dir: Path | None = None) -> "Config":
+    def from_env(cls, base_dir: Path | None = None) -> Config:
         data_dir = Path(os.getenv("MIBAND_DATA_DIR") or (base_dir or Path("./data")))
         raw_db_path = Path(os.getenv("MIBAND_RAW_DB") or (data_dir / "health_raw.db"))
         inbox_dir = Path(os.getenv("MIBAND_INBOX_DIR") or (data_dir / "inbox"))

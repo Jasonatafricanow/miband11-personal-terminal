@@ -9,7 +9,6 @@ from datetime import timezone
 import pytest
 
 from miband_sync.garmin_fit import (
-    FIT_EPOCH_UNIX,
     GRAVITY_MPS2,
     MESG_ACCELEROMETER_DATA,
     MESG_GYROSCOPE_DATA,
@@ -23,8 +22,6 @@ from miband_sync.garmin_fit import (
 from miband_sync.imu_denoiser import (
     clean_arm_swing_imu,
     compute_player_load,
-    estimate_arm_swing_freq,
-    estimate_lag_samples,
     evaluate_against_torso,
     fuse_dual_arm_antiphase,
     lever_arm_compensate,
@@ -289,12 +286,18 @@ def test_upper_arm_lever_arm_compensation_recovers_sprint_surge() -> None:
 
     # Compare uncompensated vs rigid-body lever-arm compensated upper-arm 6-axis IMU (beta=0.01 sports AHRS)
     wx_u, wy_u, _, _ = madgwick_world_linear_accel(ax, ay, az, gx, gy, gz, fs, beta=0.01)
-    horiz_u = [math.hypot(x, y) for x, y in zip(zero_phase_lowpass(wx_u, fs, 1.15), zero_phase_lowpass(wy_u, fs, 1.15))]
+    horiz_u = [
+        math.hypot(x, y)
+        for x, y in zip(zero_phase_lowpass(wx_u, fs, 1.15), zero_phase_lowpass(wy_u, fs, 1.15), strict=True)
+    ]
     ev_u = evaluate_against_torso(horiz_u[150:-100], true_surge[150:-100], fs)
 
     cx, cy, cz = lever_arm_compensate(ax, ay, az, gx, gy, gz, fs, lever_arm_m=(0.0, 0.0, -r_true))
     wx, wy, _, _ = madgwick_world_linear_accel(cx, cy, cz, gx, gy, gz, fs, beta=0.01)
-    horiz = [math.hypot(x, y) for x, y in zip(zero_phase_lowpass(wx, fs, 1.15), zero_phase_lowpass(wy, fs, 1.15))]
+    horiz = [
+        math.hypot(x, y)
+        for x, y in zip(zero_phase_lowpass(wx, fs, 1.15), zero_phase_lowpass(wy, fs, 1.15), strict=True)
+    ]
     ev = evaluate_against_torso(horiz[150:-100], true_surge[150:-100], fs)
     assert ev["lowFreqR"] > 0.96
     assert ev["rmseMps2"] < 0.30

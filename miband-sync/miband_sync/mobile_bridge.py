@@ -27,7 +27,6 @@ from urllib.parse import urlsplit
 
 from .band_bridge import (
     build_band_summary,
-    compact_summary_for_rpk,
     fetch_health_connect_nutrition_bundle,
     load_water_daily_summary,
     load_water_events,
@@ -37,11 +36,10 @@ from .band_bridge import (
 )
 from .config import Config
 from .daemon import (
-    AutoPushCoordinator,
-    AutoPushStateStore,
     HEALTH_PKG,
     WORKBENCH_PKG,
-    SmartSpo2Scheduler,
+    AutoPushCoordinator,
+    AutoPushStateStore,
     content_hash,
     handle_rpk_command,
 )
@@ -241,7 +239,7 @@ def resolve_personal_hrr_baseline(
     obs_max_hr = 0
     if store is not None and device_id:
         try:
-            with store._connect() as conn:
+            with store.connect() as conn:
                 rows = conn.execute(
                     """
                     SELECT hr_resting FROM daily_summaries
@@ -802,7 +800,7 @@ def export_health_connect_delta(
     h_since = max(0, int(hrv_since_ms)) if hrv_since_ms is not None else max(0, min_ts - 48 * 3600 * 1000)
     hr_bucket_ms = 15 * 60_000
 
-    with store._connect() as conn:
+    with store.connect() as conn:
         act_rows = conn.execute(
             """
             SELECT ts_ms, local_date, steps, heart_rate, spo2, stress,
@@ -2962,7 +2960,7 @@ def build_day_activity_timeline(
         if len(major_spans) >= 2 and any(sp[2] for sp in major_spans) and any(not sp[2] for sp in major_spans):
             # Merge any short trailing/leading transitional sliver into its neighboring major span
             merged_bounds: list[tuple[int, int]] = []
-            for idx_m, (sa, sb, _st) in enumerate(major_spans):
+            for idx_m, (sa, _sb, _st) in enumerate(major_spans):
                 lo = 0 if idx_m == 0 else sa
                 hi = n_f if idx_m == len(major_spans) - 1 else major_spans[idx_m + 1][0]
                 merged_bounds.append((lo, hi))
@@ -2975,7 +2973,7 @@ def build_day_activity_timeline(
     total_steps = sum(int(r.get("steps") or 0) for r in act_rows)
     band_steps = total_steps
     try:
-        with store._connect() as conn:
+        with store.connect() as conn:
             drow = conn.execute(
                 "SELECT steps FROM daily_summaries WHERE device_id = ? AND day_date = ?",
                 (config.device_id, day_str),
@@ -3149,7 +3147,7 @@ def ingest_garmin_fit_upload(
     if len(hr_from_fit) < max(5, len(parsed.records) // 5):
         min_1hz_samples = max(5, int(dur_sec * 0.25))
         try:
-            with store._connect() as conn:
+            with store.connect() as conn:
                 s_hr_rows = conn.execute(
                     """
                     SELECT ts_sec, CAST(ROUND(AVG(heart_rate)) AS INTEGER) AS heart_rate
@@ -3286,7 +3284,7 @@ def ingest_garmin_fit_upload(
                         "alt_m": sr.alt_m,
                         "speed_mps": sr.speed_mps,
                     }
-                    for sr, hr_eff in zip(sample_rows, pro_sample_hrs)
+                    for sr, hr_eff in zip(sample_rows, pro_sample_hrs, strict=False)
                 ],
                 exercise_type=ex_type,
                 rhr_bpm=rhr_p,
@@ -3321,7 +3319,7 @@ def ingest_garmin_fit_upload(
     fit_gps_valid_sec = (
         sum(
             b[0] - a[0]
-            for a, b in zip(gps_pts, gps_pts[1:])
+            for a, b in zip(gps_pts, gps_pts[1:], strict=False)
             if 0 < (b[0] - a[0]) <= 15
         )
         if len(gps_pts) >= 5

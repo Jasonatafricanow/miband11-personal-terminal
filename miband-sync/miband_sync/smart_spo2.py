@@ -69,7 +69,7 @@ def query_recent_spo2_samples(
     """Return newest-first valid SpO2 rows (`50..100`) from `activity_minutes`."""
     cur_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
     cutoff_ms = cur_ms - int(max(0.1, float(hours)) * 3_600_000)
-    with store._connect() as conn:
+    with store.connect() as conn:
         rows = conn.execute(
             """
             SELECT ts_ms, local_date, spo2, steps, raw_intensity, heart_rate, is_worn
@@ -246,7 +246,7 @@ def _compute_nocturnal_signals(
     cutoff_ms = now_ms - int(max(7, lookback_days)) * 86_400_000
     recency_cutoff_ms = now_ms - int(SLEEP_RECENCY_MAX_SEC * 1000)
 
-    with store._connect() as conn:
+    with store.connect() as conn:
         sl_rows = [
             dict(r)
             for r in conn.execute(
@@ -591,7 +591,7 @@ def evaluate_physiological_vigilance(
     # Lightweight check whether a new settled sleep finished since last eval
     latest_sleep_wk = 0
     try:
-        with store._connect() as conn:
+        with store.connect() as conn:
             row = conn.execute(
                 """
                 SELECT MAX(wakeup_ts_ms) AS wk

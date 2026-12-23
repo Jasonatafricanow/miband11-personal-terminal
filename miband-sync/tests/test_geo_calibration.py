@@ -23,7 +23,6 @@ from miband_sync.geo_calibration import (
     parse_coord_value,
     resolve_vault_dir,
     snap_points_osrm,
-    update_cluster_label,
     upsert_mine_site,
     wgs84_to_gcj02,
 )
@@ -214,7 +213,7 @@ def test_mine_site_import_cross_match_and_live_timeline_lookup(tmp_path: Path) -
     csv_data = (
         "矿点名称,纬度,经度,矿种,证号,品位备注\n"
         "示例野外点A,15°00'00.7\"S,35°00'00.4\"E,测试矿种,DEMO-001,合成测试点位\n"
-    ).encode("utf-8")
+    ).encode()
     imp = import_mine_sites_bytes(vault, "prospects.csv", csv_data)
     assert imp["ok"] is True
     assert imp["imported"] == 1
@@ -369,7 +368,7 @@ def test_classify_pitch_football_vs_running_track() -> None:
         (-0.00010, -0.00012),
         (0.00000, 0.00000),
     ]
-    for rep in range(10):
+    for _rep in range(10):
         for dy, dx in waypoints:
             fb_poly.append([base_lat + dy, base_lon + dx])
     res_fb = classify_pitch_football_track(fb_poly, distance_km=2.6, sport="running")

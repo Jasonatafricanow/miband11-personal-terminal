@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import json
-import math
 import threading
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -14,16 +13,11 @@ from zoneinfo import ZoneInfo
 from miband_sync.config import Config
 from miband_sync.pro_sports import (
     analyze_pro_workout,
-    compute_aerobic_decoupling,
     compute_athlete_performance_profile,
     compute_daniels_vdot,
     compute_hr_tss,
-    compute_mean_maximal_speed_curve,
-    compute_metabolic_power_profile,
     compute_pmc_and_foster,
     compute_seiler_tid,
-    estimate_cycling_power,
-    estimate_vo2max_submax_running,
     estimate_vo2max_uth,
     fit_critical_speed,
     grade_adjusted_speed_mps,

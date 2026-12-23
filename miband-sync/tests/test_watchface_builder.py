@@ -93,15 +93,15 @@ def test_build_dashboard_watchface_with_live_seeds(tmp_path: Path) -> None:
     d = out.read_bytes()
     assert d[:4] == b"\x5a\xa5\x34\x12"
     assert d[0x28:0x68].split(b"\x00", 1)[0] == b"167299106"
-    assert d[0x68:0xA8].split(b"\x00", 1)[0] == "个人中枢".encode("utf-8")
+    assert d[0x68:0xA8].split(b"\x00", 1)[0] == "个人中枢".encode()
     # 9 section-5 files: main.lua + 2 seeds + 3 porcelain PNG backgrounds + 3 battery arc overlays
     assert struct.unpack_from("<II", d, 0xD8) == (9, 0x110)
-    assert "rem_kcal=3186".encode("utf-8") in d
-    assert "meal_count=1".encode("utf-8") in d
-    assert "m1=晚餐|清炖羊肉|120|242|24|28|52".encode("utf-8") in d
-    assert "消耗这份热量约需".encode("utf-8") in d
-    assert "s1=一水肌酸|5g|0|一水肌酸 (Creatine)".encode("utf-8") in d
-    assert "nm1=拍板|收回暴露端口|确认 8791 取舍|推荐：留 8791|hum-1|human_action".encode("utf-8") in d
+    assert b"rem_kcal=3186" in d
+    assert b"meal_count=1" in d
+    assert "m1=晚餐|清炖羊肉|120|242|24|28|52".encode() in d
+    assert "消耗这份热量约需".encode() in d
+    assert "s1=一水肌酸|5g|0|一水肌酸 (Creatine)".encode() in d
+    assert "nm1=拍板|收回暴露端口|确认 8791 取舍|推荐：留 8791|hum-1|human_action".encode() in d
     assert b"lua/bg_home_calm.png" in d
     assert b"lua/bg_home_alert.png" in d
     assert b"lua/bg_detail.png" in d
@@ -110,6 +110,7 @@ def test_build_dashboard_watchface_with_live_seeds(tmp_path: Path) -> None:
 
 def test_dashboard_lua_stays_under_lua_200_local_limit() -> None:
     import re
+
     from miband_sync.watchface_builder import DASHBOARD_LUA_SOURCE
 
     top_locals = [

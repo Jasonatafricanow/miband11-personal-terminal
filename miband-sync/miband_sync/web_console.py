@@ -29,7 +29,6 @@ from .desk_coach import DeskCoach, load_pc_presence, save_pc_presence
 from .family_vault import build_family_member_overview, list_family_members
 from .football_bridge import build_football_dashboard_data, get_football_store
 from .football_store import (
-    analyze_fit_bytes,
     analyze_gpx_bytes,
     archive_raw_track_file,
     build_quick_match_from_band_hr,
@@ -183,7 +182,7 @@ def make_console_handler(config: Config, store: HealthRawStore):
             ".card{max-width:420px;background:#FFF;border:1px solid #E2DED3;border-radius:12px;padding:24px}"
             "h1{margin:0 0 8px;font-size:18px}p{margin:0;font-size:14px;color:#4A4A47;line-height:1.6}</style>"
             f"</head><body><main class='card'><h1>访问受限 ({status})</h1><p>{safe_msg}</p></main></body></html>"
-        ).encode("utf-8")
+        ).encode()
 
     class Handler(JsonHttpHandlerMixin):
         server_version = "miband-web-console/2.2"

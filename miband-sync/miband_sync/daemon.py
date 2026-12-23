@@ -16,8 +16,9 @@ import os
 import tempfile
 import threading
 import time
+from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any
 
 try:
     import fcntl as _fcntl  # type: ignore[import-not-found]
@@ -319,8 +320,9 @@ class AutoPushCoordinator:
         # Maps pkg -> (armed_at, deadline)
         self._pending_auto_close: dict[str, tuple[float, float]] = {}
 
-    def _persist_meta(self) -> None:
-        self.state_store.save(self.last_hashes, meta=self._meta)
+    def reload_state(self) -> None:
+        self.last_hashes = self.state_store.load()
+        self._meta = self.state_store.load_meta()
 
     def get_meta_section(self, key: str) -> dict[str, Any]:
         disk_meta = self.state_store.load_meta()

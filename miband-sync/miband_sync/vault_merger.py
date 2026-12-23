@@ -36,6 +36,8 @@ from .raw_store import (
     SportWorkoutRow,
 )
 
+_DEFAULT_TZ = ZoneInfo("Asia/Shanghai")
+
 # Normalized sport slug map for Garmin Connect & Apple Health workouts
 _GARMIN_SPORT_MAP: dict[str, tuple[str, str]] = {
     "running": ("running", "户外跑步"),
@@ -183,7 +185,7 @@ def merge_historical_archives_into_master(
     garmin_longitudinal_db: Path | str | None = None,
     garmin_fr935_db: Path | str | None = None,
     apple_health_db: Path | str | None = None,
-    tz: ZoneInfo = ZoneInfo("Asia/Shanghai"),
+    tz: ZoneInfo = _DEFAULT_TZ,
     dry_run: bool = False,
     run_tag: str = "unified_v1",
 ) -> dict[str, Any]:
@@ -205,7 +207,7 @@ def merge_historical_archives_into_master(
             sources_meta[key] = {"path": p.name, "sizeBytes": p.stat().st_size, "sha256_16": _file_sha256_short(p)}
 
     # Snapshot existing LIVE (non-archive) keys in master so we NEVER touch them
-    with store._connect() as conn:
+    with store.connect() as conn:
         live_daily_dates = {
             str(r[0])
             for r in conn.execute(

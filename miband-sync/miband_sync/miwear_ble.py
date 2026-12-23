@@ -21,9 +21,6 @@ import re
 import stat
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
-
-logger = logging.getLogger(__name__)
 
 from .raw_store import (
     ActivityMinuteRow,
@@ -32,6 +29,8 @@ from .raw_store import (
     SleepSessionRow,
     SleepStageRow,
 )
+
+logger = logging.getLogger(__name__)
 
 # Verified Xiaomi BLE UUIDs from Gadgetbridge 2026.11.1 (classes2.dex)
 UUID_SERVICE_FE95 = "0000fe95-0000-1000-8000-00805f9b34fb"
@@ -99,7 +98,7 @@ def redact_auth_key(key: bytes) -> str:
     return f"0x{h[:4]}****{h[-4:]}"
 
 
-def derive_session_keys(secret_key: bytes, app_nonce: bytes, device_nonce: bytes) -> "SessionKeys":
+def derive_session_keys(secret_key: bytes, app_nonce: bytes, device_nonce: bytes) -> SessionKeys:
     """Derive Xiaomi MiWear session keys via HKDF-SHA256 (matching Gadgetbridge XiaomiAuthService).
 
     salt = app_nonce + device_nonce

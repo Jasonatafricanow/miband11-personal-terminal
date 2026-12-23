@@ -13,9 +13,8 @@ Note: Xiaomi requires Proto2 wire semantics (explicitly serializing default 0/fa
 from __future__ import annotations
 
 import struct
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
-
 
 # ---- Low-level Protobuf2 wire primitives ----
 

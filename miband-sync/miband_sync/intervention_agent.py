@@ -14,7 +14,6 @@ Closes the AI Systems Architect loop on top of Mi Band 11 physiological telemetr
 
 from __future__ import annotations
 
-from bisect import bisect_right
 import hashlib
 import json
 import logging
@@ -23,11 +22,14 @@ import os
 import sqlite3
 import statistics
 import time
+from bisect import bisect_right
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from .aggregator import aggregate_day
+from .band_bridge import load_water_state
 from .config import Config
 from .desk_coach import DeskCoach, load_pc_presence
 from .football_bridge import build_football_dashboard_data
@@ -39,7 +41,6 @@ from .memory_bridge import (
     writeback_intervention_episode,
 )
 from .mobile_bridge import _is_phone_away_from_home, enqueue_mobile_outbox_command, load_mobile_host_state
-from .band_bridge import load_water_state
 from .raw_store import HealthRawStore
 
 logger = logging.getLogger("miband_sync.intervention_agent")
@@ -789,7 +790,7 @@ def evaluate_live_circadian_wrist_alert(
     meta["sentKeys"] = sent_keys
     state_coord.set_meta_section("circadianGuard", meta)
 
-    trace_id = hashlib.sha256(f"{dedup_key}:{int(cur_ts)}".encode("utf-8")).hexdigest()[:12]
+    trace_id = hashlib.sha256(f"{dedup_key}:{int(cur_ts)}".encode()).hexdigest()[:12]
     _append_intervention_ledger(
         config.data_dir,
         {
@@ -1115,7 +1116,7 @@ def evaluate_hr_motion_residuals(
     start_dt = end_dt - timedelta(days=max(3, int(lookback_days)))
     start_ms = int(start_dt.timestamp() * 1000)
     end_ms = int(end_dt.timestamp() * 1000)
-    with store._connect() as conn:
+    with store.connect() as conn:
         act_rows = [
             dict(r)
             for r in conn.execute(

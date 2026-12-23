@@ -22,7 +22,6 @@ from miband_sync.football_bridge import (
 from miband_sync.football_store import (
     analyze_gpx_bytes,
     build_quick_match_from_band_hr,
-    generate_demo_gpx_bytes,
     scan_football_inbox,
     wgs84_to_gcj02,
 )
@@ -579,7 +578,7 @@ def test_unified_multisport_acwr_and_hr_motion_residuals(tmp_path: Path) -> None
             )
             idx += 1
     # Inject 8-min non-mechanical elevated HR episode (hot shower / stress: intensity=0, steps=0, HR=132 bpm)
-    for k in range(8):
+    for _k in range(8):
         act_rows.append(
             {
                 "ts_ms": base_ms + idx * 60_000,
@@ -659,7 +658,7 @@ def test_unified_multisport_acwr_and_hr_motion_residuals(tmp_path: Path) -> None
     # Interval workout rest pauses separated by active runs MUST NOT chain into a fake NON_MECH_HR_ELEV episode
     int_rows = list(act_rows[:210])  # calibrated baseline only
     t_iv = base_ms + 300 * 60_000
-    for rep in range(3):
+    for _rep in range(3):
         int_rows.append({"ts_ms": t_iv, "local_date": "2026-12-18", "heart_rate": 132, "raw_intensity": 0, "steps": 0, "is_worn": 1})
         t_iv += 60_000
         for _ in range(2):
@@ -700,7 +699,6 @@ def test_audit_v2_football_acwr_and_brage_fixes(tmp_path: Path) -> None:
     # Constant 3.67 m/s (13.2 km/h) jog sampled every 0.995s, floored to integer seconds -> collision at k=15
     pos_m = 0.0
     for k in range(35):
-        true_t = k * 0.995
         # Force an exact integer-second floor collision at k=15 and k=16 (same second, 3.67m apart)
         ts_sec = k if k <= 15 else (k - 1)
         t_iso = (t0 + timedelta(seconds=ts_sec)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -715,7 +713,7 @@ def test_audit_v2_football_acwr_and_brage_fixes(tmp_path: Path) -> None:
         '<?xml version="1.0" encoding="UTF-8"?>'
         '<gpx version="1.1" xmlns="http://www.topografix.com/GPX/1/1">'
         f'<trk><name>NoDopplerCollision</name><trkseg>{"".join(trkpts)}</trkseg></trk></gpx>'
-    ).encode("utf-8")
+    ).encode()
     rec_nd = analyze_gpx_bytes(gpx_nodop, filename="nodop.gpx", tz=tz)
     assert rec_nd["metabolic"]["dup_ts_dropped"] == 1
     assert rec_nd["metabolic"]["velocity_alignment"] == "midpoint"
@@ -1006,6 +1004,7 @@ def test_v3_dual_watch_merge_backfill_cross52m_and_brage_windows(tmp_path: Path)
     """v3 regressions: Major-1 (Path A/B + out-of-order FIT HR backfill + back-to-back guard), Major-3 (all 4 sites),
     Minor-1 (Brage football/KB windows), Minor-3 (sleep_hr_elevation deterministic policy)."""
     from zoneinfo import ZoneInfo
+
     from miband_sync.football_store import FootballStore, compute_28d_load_trend, scan_football_inbox
     from miband_sync.intervention_agent import _deterministic_policy_decision, evaluate_hr_motion_residuals
     from miband_sync.raw_store import ActivityMinuteRow, SportWorkoutSampleRow
@@ -1179,6 +1178,7 @@ def test_v3_dual_watch_merge_backfill_cross52m_and_brage_windows(tmp_path: Path)
     import base64 as _b64
     import struct as _st
     import zlib as _zl
+
     from miband_sync.mobile_bridge import ingest_mobile_raw_bins
 
     cfg_v9 = Config.from_env(tmp_path / "v9_only_bf")

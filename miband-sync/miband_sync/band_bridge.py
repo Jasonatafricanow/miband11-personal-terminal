@@ -1532,7 +1532,7 @@ def fetch_health_connect_nutrition_bundle(
             cdt = _parse_iso_ts(m.get("created_at"))
             c_ms = int(cdt.timestamp() * 1000) if cdt is not None else 0
             if not mid:
-                h = hashlib.sha256(f"{d_str}:{m.get('slot')}:{m.get('name')}:{c_ms}:{idx}".encode("utf-8")).hexdigest()[:12]
+                h = hashlib.sha256(f"{d_str}:{m.get('slot')}:{m.get('name')}:{c_ms}:{idx}".encode()).hexdigest()[:12]
                 mid = f"anon_{h}"
             rev = int(m.get("revision") or 0)
             raw_meals_by_id[mid] = {

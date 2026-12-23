@@ -388,7 +388,7 @@ def test_hmm_viterbi_transition_constraints_and_cohen_kappa() -> None:
     assert STAGE_CODE_DEEP in decoded
     assert STAGE_CODE_REM in decoded
     # Verify zero physiologically impossible direct DEEP -> REM or AWAKE -> REM transitions
-    for a, b in zip(decoded, decoded[1:]):
+    for a, b in zip(decoded, decoded[1:], strict=False):
         assert not (a == STAGE_CODE_DEEP and b == STAGE_CODE_REM)
         assert not (a == STAGE_CODE_AWAKE and b == STAGE_CODE_REM)
 
@@ -682,6 +682,7 @@ def test_web_console_sleep_calibrate_and_revert_endpoint(tmp_path: Path) -> None
 
 def test_cli_utf8_no_bom_and_calibrate_rollback_args(tmp_path: Path, capsys) -> None:
     import json
+
     from miband_sync import cli
 
     # Regression guard: cli.py must never have a UTF-8 BOM or mojibake default Chinese names

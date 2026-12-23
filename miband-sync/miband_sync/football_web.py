@@ -10,7 +10,11 @@ from __future__ import annotations
 
 from .web_console import (
     load_console_html,
+)
+from .web_console import (
     make_console_handler as make_football_handler,
+)
+from .web_console import (
     run_web_console as run_football_web,
 )
 

@@ -318,6 +318,7 @@ def test_band_summary_falls_back_to_last_meal_when_today_empty(tmp_path: Path) -
 
 def test_long_sleep_cycle_resets_supplements_and_water_overflow(tmp_path: Path) -> None:
     from datetime import timedelta, timezone
+
     from miband_sync.band_bridge import load_water_state, record_water_drink, resolve_sleep_cycle
 
     store = HealthRawStore(tmp_path / "health_raw.db")
@@ -476,7 +477,9 @@ def test_long_sleep_cycle_resets_supplements_and_water_overflow(tmp_path: Path) 
 
 def test_sqlite_connect_context_managers_close_handles_and_dose_idempotency(tmp_path: Path) -> None:
     import sqlite3
+
     import pytest
+
     from miband_sync.football_store import FootballStore
 
     raw_store = HealthRawStore(tmp_path / "health_raw.db")
