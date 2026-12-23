@@ -30,10 +30,10 @@ Stock wearable apps lock raw sensor files behind vendor clouds, omit sleep stage
 | Real-World Problem on Stock Mi Fitness | What This Pipeline Delivers (`v2.5.1`) | Reproducible Result |
 | :--- | :--- | :--- |
 | **Vendor cloud lock-in & fragmented 8-year history** | Direct local Bluetooth (`SPPv2`) → NAS raw `.bin` vault + SQLite (`health_raw.db`), plus a lossless multi-device merger (Garmin / Apple Watch / Mi Band 11) | 8 years merged losslessly (`2,108` days, `1,726` sleeps, `475` workouts, zero cloud dependency) |
-| **`<3 h` naps output zero stages; micro-arousals over-count wake** | Unlocks hidden stock `SleepDetails v6` **1 Hz 2-bit wrist motion** + **beat-to-beat IBI** at zero extra battery drain (`sleep_calibrator.py` v2.1 + 1-command `--revert`) | Recovers `<3 h` blank naps (`150m → 195m`), cuts fake wakefulness (`113m → 6m`), converges v1 over-inflated deep sleep (`40.8% → 19.2%`) |
+| **`<3 h` naps output zero stages; micro-arousals & bed phone use skew boundaries** | Unlocks hidden stock `SleepDetails v6` **1 Hz 2-bit wrist motion** + **beat-to-beat IBI** at zero extra battery drain (`sleep_calibrator.py` v2.1 with sustained pre-wake phone-screen trimming, late-evidence auto-recalibration & 1-command `--revert`) | Recovers `<3 h` blank naps (`150m → 195m`), cuts fake wakefulness (`113m → 6m`), converges v1 over-inflated deep sleep (`40.8% → 19.2%`), trims sustained bed-scrolling wakeup (`05:38 → 04:32`) |
 | **Blood oxygen burns battery (`mode=2`) or misses illness** | Dual-tier adaptive `SmartSpo2Scheduler` (`smart_spo2.py`): power-saving normal tier (`3 h` awake / `2.5 h` sleep) + **zero-drain 4-signal early illness auto-escalation** (`60 m / 45 m`) + 15-min low-SpO2 retest | `< 1%/day` normal SpO2 cost; extracts nocturnal breathing rate (`~0.8 breaths/min` MAE) from existing sleep IBI at zero extra LED drain |
 | **No safe local interface for AI health agents** | Zero-dependency **3-tool MCP server (`miband-mcp`)** with owner-token-gated memory admission, physical rollback (`/v1/memory/purge`), and 6-layer safety guardrails | 1-command offline closed-loop demo proves sleep-block → memory-grounded alert → cooldown → writeback |
-| **Closed wrist UI & weak outdoor workout analytics** | Pure-Python Lua/LVGL WatchFace V2 compiler + 4 built-in Vela wrist apps + Kalman-RTS/ZUPT GPS denoising + peer-reviewed sports science engine (`pro_sports.py`) | `< 1,750 B` interconnect budget enforced; `198` offline Python unit tests + Kotlin/ESM protocol suites |
+| **Closed wrist UI & weak outdoor workout analytics** | Pure-Python Lua/LVGL WatchFace V2 compiler + 4 built-in Vela wrist apps + Kalman-RTS/ZUPT GPS denoising + peer-reviewed sports science engine (`pro_sports.py`) | `< 1,750 B` interconnect budget enforced; `201` offline Python unit tests + Kotlin/ESM protocol suites |
 
 ---
 
@@ -52,7 +52,7 @@ python scripts/demo_agent_closed_loop.py
 
 The script synthesizes a 14-day baseline + HRV-drop stress day, boots local protocol-compatible stubs for MR-Mem TrueSpan and Statebar-MCP, and executes real **MCP JSON-RPC 2.0** calls proving: **sleep guardrail block → awake desk-stress alert using recalled memory → cooldown suppression → receipt writeback & recall** (plus `agentSelfApproveBlocked=True`).
 
-Run the full offline Python test suite (`198 passed`):
+Run the full offline Python test suite (`201 passed`):
 
 ```bash
 cd miband-sync
@@ -80,7 +80,7 @@ flowchart LR
    - Speaks Mi Band 11 BT Classic SPP Channel 5 (`SPPv2`, `HKDF-SHA256 + AES-128-CCM/CTR`) using your locally extracted 16-byte AuthKey (no reset required).
    - Works out-of-the-box via **`miband-ble-daemon`** on Linux/NAS; when paired with an Android host built on `android-bridge/` (such as our upcoming open-source `HomeHub-Android`), `miband-ble-daemon` automatically yields into silent `STANDBY` and fails over after 20 min of phone silence.
 2. **Sleep Calibration v2.1 & Clinical PSG Validation (`v6_highfreq.py`, `sleep_calibrator.py`)**
-   - Extracts hidden `SleepDetails v6` **1 Hz 2-bit wrist motion (`0x00`)** and **beat-to-beat PPG intervals (`0x01`)** — applying 3-stage leave-one-out optical slippage filtering for Mi Band 11's 40 ms optical quantization, cross-file block deduplication & clock alignment, rate-limited HR detrending, and stillness + vagal hard gates — with full snapshots and 1-command lossless rollback (`calibrate-sleep --revert <id>`).
+   - Extracts hidden `SleepDetails v6` **1 Hz 2-bit wrist motion (`0x00`)** and **beat-to-beat PPG intervals (`0x01`)** — applying 3-stage leave-one-out optical slippage filtering for Mi Band 11's 40 ms optical quantization, cross-file block deduplication & clock alignment, rate-limited HR detrending, stillness + vagal hard gates, sustained pre-wake phone-screen wakeup trimming (with missed-`SCREEN_OFF` deep-sleep guards), and idempotent auto-recalibration when `phone_screen_*` or `v6.bin` telemetry arrives late — with full snapshots and 1-command lossless rollback (`calibrate-sleep --revert <id>`).
    - **Two Distinct Numbers — Kept Strictly Separate** (see [docs/PSG_VALIDATION_REPORT.md](docs/PSG_VALIDATION_REPORT.md)):
      - *Hardware signal ceiling (offline LOSO `GBDT+PV`, **not shipped on NAS**)*: across **305.4 h of clinical PSG** (PhysioNet Walch N=31 + SLPDB N=18 sleep apnea), proves Mi Band 11's 1 Hz 2-bit motion (`κ₄ = 0.399`, matching 50 Hz) and 10 ms IBI (`κ₄ = 0.315`, matching 4 ms ECG within LOSO variance and doubling cardiac-only κ over coarse ~0.2 Hz HR) preserve sleep-staging signal without meaningful quantization loss, and identifies `tw = 0.25–0.50` as the anti-over-smoothing sweet spot.
      - *Why we ship a zero-training physiological engine instead of lab GBDT weights*: applying 8-hour lab Apple Watch weights directly to real 3.5–6 h free-living Mi Band 11 nights suffers severe covariate shift (collapsing a 354 m night to `Deep=6m / REM=0m`). We therefore transfer only the domain-invariant PSG transition matrix + `tw = 0.50` + 1 Hz wake criteria into `sleep_calibrator.py` v2.1.
@@ -109,7 +109,7 @@ flowchart LR
 
 | Dimension | Verified Evidence | Explicit Limitations |
 | :--- | :--- | :--- |
-| **Automated Tests** | **`198 passed`** (`miband-sync/tests/`) + Kotlin `android-bridge/` golden vectors + `rpk-shared/` ESM checks | Author-run CI & internal fresh-context AI self-review cycles; **not an external third-party audit** |
+| **Automated Tests** | **`201 passed`** (`miband-sync/tests/`) + Kotlin `android-bridge/` golden vectors + `rpk-shared/` ESM checks | Author-run CI & internal fresh-context AI self-review cycles; **not an external third-party audit** |
 | **Clinical PSG Benchmarks** | Reproducible offline LOSO scripts on **49 clinical PSG recordings (305.4 h)** ([Walch](scripts/eval_walch_psg.py) + [SLPDB](scripts/eval_slpdb_psg.py)) | Offline public datasets lack simultaneous wrist motion + beat-to-beat IBI; zero-training `sleep_calibrator.py` is not a clinical PSG replacement |
 | **Hardware Scope** | Verified live on physical **Mi Band 11 (`4.100.161`)** + Linux NAS + Android 15 phone | Calibrated specifically for Mi Band 11 (`4.100.161`, N=1 longitudinal tuning); future stock OTA updates could alter undocumented binary layouts |
 | **Physical Hardware Limits** | No built-in GNSS/gyro (on-demand phone GPS or planned 10 Hz pod); SpO2 `mode=2` sticky red LED mitigated by dual-side close + `stuck_all_day_guard`; `2 KB` interconnect cap enforced `< 1,750 B` | Clean 48–72 h OTA-free phone-master battery baseline under `v2.5.0` is scheduled next; `HomeHub-Android` app repo remains private until release-ready |
