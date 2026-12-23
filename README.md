@@ -112,13 +112,13 @@ flowchart LR
 | **Automated Tests** | **`201 passed`** (`miband-sync/tests/`) + Kotlin `android-bridge/` golden vectors + `rpk-shared/` ESM checks | Author-run CI & internal fresh-context AI self-review cycles; **not an external third-party audit** |
 | **Clinical PSG Benchmarks** | Reproducible offline LOSO scripts on **49 clinical PSG recordings (305.4 h)** ([Walch](scripts/eval_walch_psg.py) + [SLPDB](scripts/eval_slpdb_psg.py)) | Offline public datasets lack simultaneous wrist motion + beat-to-beat IBI; zero-training `sleep_calibrator.py` is not a clinical PSG replacement |
 | **Hardware Scope** | Verified live on physical **Mi Band 11 (`4.100.161`)** + Linux NAS + Android 15 phone | Calibrated specifically for Mi Band 11 (`4.100.161`, N=1 longitudinal tuning); future stock OTA updates could alter undocumented binary layouts |
-| **Physical Hardware Limits** | No built-in GNSS/gyro (on-demand phone GPS or planned 10 Hz pod); SpO2 `mode=2` sticky red LED mitigated by dual-side close + `stuck_all_day_guard`; `2 KB` interconnect cap enforced `< 1,750 B` | Clean 48–72 h OTA-free phone-master battery baseline under `v2.5.0` is scheduled next; `HomeHub-Android` app repo remains private until release-ready |
+| **Physical Hardware Limits** | No built-in GNSS/gyro (on-demand phone GPS or planned 10 Hz pod); SpO2 `mode=2` sticky red LED mitigated by dual-side close + `stuck_all_day_guard`; `2 KB` interconnect cap enforced `< 1,750 B` | Clean 48–72 h OTA-free phone-master battery baseline under `v2.5.1` is scheduled next; full mobile HCI companion is open-sourced separately at [`HomeHub-Android`](https://github.com/Jasonatafricanow/HomeHub-Android) |
 
 ---
 
 ## Repository Map & Deep-Dive Docs
 
-- `miband-sync/` — Python backend (SPPv2 daemon & failover, Sleep v2.1 calibrator, `smart_spo2.py` adaptive blood oxygen, `miband-mcp` 3-tool server & memory governance, 8-year vault merger, `pro_sports.py`, WatchFace V2 compiler, NAS web console `:8788`, `198` pytest tests)
+- `miband-sync/` — Python backend (SPPv2 daemon & failover, Sleep v2.1 calibrator, `smart_spo2.py` adaptive blood oxygen, `miband-mcp` 3-tool server & memory governance, 8-year vault merger, `pro_sports.py`, WatchFace V2 compiler, NAS web console `:8788`, `201` pytest tests)
 - `android-bridge/` — Zero-dependency pure-Kotlin SPPv2 protocol library (reusable in any Android app)
 - `band-{health,workbench,focus,football}-rpk/` & `rpk-shared/` — 4 built-in Vela wrist apps & shared interconnect library
 - `scripts/` — `demo_agent_closed_loop.py` · `eval_walch_psg.py` · `eval_slpdb_psg.py` · `render_showcase.py`
