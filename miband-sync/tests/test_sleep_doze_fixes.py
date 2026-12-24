@@ -481,3 +481,72 @@ def test_open_screen_on_deep_sleep_guard_and_manual_protection_and_late_v6_recal
     assert len(final_s) == 1
     assert final_s[0]["wakeup_ts_ms"] == _ms(5, 10)
     assert final_s[0]["source"] == "manual_calibrated"
+
+
+def test_orphaned_pre_wake_screen_on_does_not_forge_paired_sleep_amputation(tmp_path: Path) -> None:
+    """Missed SCREEN_OFF before a later ON->OFF must never merge into a forged paired pre-wake trim."""
+    from zoneinfo import ZoneInfo
+
+    from miband_sync.sleep_calibrator import apply_sleep_calibration
+
+    tz_sh = ZoneInfo("Asia/Shanghai")
+    db_path = tmp_path / "health_raw.db"
+    store = HealthRawStore(db_path)
+    dev = "miband11-test"
+
+    def _ms(hh: int, mm: int, ss: int = 0) -> int:
+        return int(datetime(2026, 12, 23, hh, mm, ss, tzinfo=tz_sh).timestamp() * 1000)
+
+    t0 = _ms(0, 0)
+    store.upsert_activity_minutes(
+        [
+            ActivityMinuteRow(
+                device_id=dev,
+                ts_ms=t0 + i * 60_000,
+                local_date="2026-12-23",
+                steps=0,
+                heart_rate=62 if i <= 318 else 88,
+                spo2=None,
+                stress=18,
+                distance_cm=0,
+                active_calories=0,
+                energy=None,
+                raw_intensity=0 if i <= 318 else 2,
+                raw_kind=7 if i <= 318 else 0,
+                source="mobile_spp",
+                is_worn=1,
+            )
+            for i in range(360)
+        ]
+    )
+    store.upsert_sleep_sessions(
+        [
+            SleepSessionRow(
+                device_id=dev,
+                start_ts_ms=_ms(0, 30),
+                wakeup_ts_ms=_ms(5, 18),
+                into_bed_ts_ms=_ms(0, 30),
+                wake_date="2026-12-23",
+                is_awake=1,
+                total_min=288,
+                deep_min=40,
+                light_min=200,
+                rem_min=48,
+                awake_min=0,
+                source="mobile_spp",
+            )
+        ]
+    )
+
+    # 04:00 brief clock-check loses SCREEN_OFF -> user sleeps 45m -> wakes & scrolls 04:45..05:30!
+    evs = [
+        {"tsMs": _ms(4, 0, 0), "kind": "phone_screen_on"},
+        {"tsMs": _ms(4, 45, 0), "kind": "phone_screen_on"},
+        {"tsMs": _ms(5, 30, 0), "kind": "phone_screen_off"},
+    ]
+    (tmp_path / "mobile_timeline.jsonl").write_text("\n".join(json.dumps(e) for e in evs) + "\n", encoding="utf-8")
+
+    cal = apply_sleep_calibration(store, dev, tz=tz_sh, raw_start_ts_ms=_ms(0, 30), mode="auto")
+    # Must trim to real wakeup 04:45, NOT amputate 04:00..04:45 sleep!
+    assert cal["after"]["wakeupTsMs"] == _ms(4, 45)
+

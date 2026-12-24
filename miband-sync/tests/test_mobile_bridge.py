@@ -930,7 +930,10 @@ def test_timeline_bed_rest_adaptive_hr_and_phone_screen_split(tmp_path: Path, mo
 
     cfg = Config.from_env(tmp_path)
     store = HealthRawStore(tmp_path / "health_raw.db")
-    monkeypatch.setattr("miband_sync.mobile_bridge.fetch_health_connect_nutrition_bundle", lambda _c, days=3: {"meals": []})
+    monkeypatch.setattr(
+        "miband_sync.mobile_bridge.fetch_health_connect_nutrition_bundle",
+        lambda _c, days=3: {"meals": []},
+    )
 
     day = "2026-12-17"
     t0 = int(datetime.fromisoformat(f"{day}T00:00:00+08:00").timestamp() * 1000)
@@ -1021,6 +1024,354 @@ def test_timeline_bed_rest_adaptive_hr_and_phone_screen_split(tmp_path: Path, mo
     assert beds2[1]["phoneScreenMin"] == 0
     assert tl2["summary"]["bedRestMin"] == 60
     assert tl2["summary"]["bedPhoneMin"] == 30
+
+
+def test_timeline_bed_phone_anti_false_positive_guards(tmp_path: Path, monkeypatch) -> None:
+    """Guard against missed screen_off ghost spans, high-HR nap ceiling blowup, sparse PC use, and walk bridging."""
+    from miband_sync.desk_coach import PC_PRESENCE_HISTORY_FILE
+    from miband_sync.mobile_bridge import append_mobile_timeline_events, build_day_activity_timeline
+    from miband_sync.raw_store import ActivityMinuteRow, DailySummaryRow, SleepSessionRow
+
+    cfg = Config.from_env(tmp_path)
+    store = HealthRawStore(tmp_path / "health_raw.db")
+    monkeypatch.setattr(
+        "miband_sync.mobile_bridge.fetch_health_connect_nutrition_bundle",
+        lambda _c, days=3: {"meals": []},
+    )
+
+    day = "2026-12-22"
+    t0 = int(datetime.fromisoformat(f"{day}T00:00:00+08:00").timestamp() * 1000)
+
+    # Multi-day personal RHR baseline = 58 bpm
+    store.upsert_daily_summaries(
+        [
+            DailySummaryRow(
+                device_id=cfg.device_id,
+                day_date=f"2026-12-{d:02d}",
+                ts_ms=t0 - (22 - d) * 86_400_000,
+                steps=2000,
+                hr_resting=58,
+                hr_avg=76,
+                hr_min=55,
+                hr_max=120,
+                spo2_avg=96,
+                spo2_min=95,
+                spo2_max=99,
+                stress_avg=28,
+                stress_min=15,
+                stress_max=45,
+                calories=1900,
+                active_calories=250,
+                standing=8,
+                recovery_hours=0,
+                vitality_current=0,
+                source="mobile_spp",
+            )
+            for d in range(16, 22)
+        ]
+    )
+
+    def _act(m: int, *, hr: int, steps: int = 0, raw_intensity: int = 0, raw_kind: int = 1) -> ActivityMinuteRow:
+        return ActivityMinuteRow(
+            device_id=cfg.device_id,
+            ts_ms=t0 + m * 60_000,
+            local_date=day,
+            steps=steps,
+            heart_rate=hr,
+            spo2=None,
+            stress=24,
+            distance_cm=0,
+            active_calories=0,
+            energy=0,
+            raw_intensity=raw_intensity,
+            raw_kind=raw_kind,
+            source="mobile_spp",
+            is_worn=1,
+        )
+
+    rows: list[ActivityMinuteRow] = []
+    # 1) 07:00..08:20 anomalous high-HR nap (HR 78) — must NOT inflate bed_hr_ceil to 90 bpm
+    for m in range(420, 500):
+        rows.append(_act(m, hr=78, raw_kind=7))
+    store.upsert_sleep_sessions(
+        [
+            SleepSessionRow(
+                device_id=cfg.device_id,
+                start_ts_ms=t0 + 420 * 60_000,
+                wakeup_ts_ms=t0 + 500 * 60_000,
+                into_bed_ts_ms=t0 + 420 * 60_000,
+                wake_date=day,
+                total_min=80,
+                deep_min=12,
+                light_min=60,
+                rem_min=8,
+                awake_min=0,
+                is_awake=0,
+                source="algo_calibrated",
+            )
+        ]
+    )
+
+    # 2) 12:00..13:00 quiet supine rest (HR 68) during an orphaned screen_on (11:00 ON -> 15:00 ON -> 15:05 OFF)
+    for m in range(720, 780):
+        rows.append(_act(m, hr=68))
+
+    # 3) 16:00..17:00 genuine bed_phone (HR 70) split by a 25-step walking burst at 16:30
+    for m in range(960, 1020):
+        rows.append(_act(m, hr=70, steps=25 if m == 990 else 0, raw_intensity=2 if m == 990 else 0))
+
+    # 4) 20:00..21:00 upright sitting with phone (HR 82) + sparse PC heartbeats (every 9 min, below 10m desk block)
+    pc_lines = []
+    for m in range(1200, 1260):
+        rows.append(_act(m, hr=82))
+        if m % 9 == 0:
+            pc_lines.append(
+                json.dumps({"ts": (t0 + m * 60_000) / 1000.0, "active": True, "locked": False, "idleSec": 5})
+            )
+    # Also add sparse PC heartbeats inside a low-HR 22:00..22:30 window to prove PC presence blocks bed_rest directly
+    for m in range(1320, 1350):
+        rows.append(_act(m, hr=70))
+        if m in (1325, 1335, 1345):
+            pc_lines.append(
+                json.dumps({"ts": (t0 + m * 60_000) / 1000.0, "active": True, "locked": False, "idleSec": 5})
+            )
+    (tmp_path / PC_PRESENCE_HISTORY_FILE).write_text("\n".join(pc_lines) + "\n", encoding="utf-8")
+
+    store.upsert_activity_minutes(rows)
+
+    append_mobile_timeline_events(
+        cfg,
+        [
+            # Missed screen_off at 11:00 -> fresh ON at 15:00 must NOT smear screen-on across 12:00..13:00
+            {"tsMs": t0 + 660 * 60_000, "kind": "phone_screen_on", "label": "screen"},
+            {"tsMs": t0 + 900 * 60_000, "kind": "phone_screen_on", "label": "screen"},
+            {"tsMs": t0 + 905 * 60_000, "kind": "phone_screen_off", "label": "screen"},
+            # Real paired screen-on across 16:00..17:00
+            {"tsMs": t0 + 960 * 60_000, "kind": "phone_screen_on", "label": "screen"},
+            {"tsMs": t0 + 1020 * 60_000, "kind": "phone_screen_off", "label": "screen"},
+            # Real paired screen-on during upright PC/chair sitting 20:00..21:00
+            {"tsMs": t0 + 1200 * 60_000, "kind": "phone_screen_on", "label": "screen"},
+            {"tsMs": t0 + 1260 * 60_000, "kind": "phone_screen_off", "label": "screen"},
+        ],
+    )
+
+    tl = build_day_activity_timeline(store, cfg, date_str=day)
+    beds = [s for s in tl["segments"] if s["kind"] == "bed_rest"]
+
+    # 12:00..13:00 must be bed_quiet with 0 ghost screen minutes (NOT bed_phone!)
+    noon_beds = [s for s in beds if s["start"] == "12:00"]
+    assert len(noon_beds) == 1
+    assert noon_beds[0]["restSubKind"] == "bed_quiet"
+    assert noon_beds[0]["phoneScreenMin"] == 0
+
+    # 16:00..17:00 must be split cleanly into 2 segments around the 16:30 25-step walk (steps=0 each)
+    pm_beds = [s for s in beds if s["start"] >= "16:00" and s["end"] <= "17:00"]
+    assert len(pm_beds) == 2
+    assert all(s["restSubKind"] == "bed_phone" and s["steps"] == 0 for s in pm_beds)
+
+    # 20:00..21:00 (HR 82 despite HR=78 nap) and 22:00..22:30 (sparse PC active every 10m) must NOT be bed_rest
+    assert not any(s["start"] >= "20:00" for s in beds)
+
+
+def test_timeline_audit_edge_cases_cross_midnight_walk_pc_and_rhr(tmp_path: Path, monkeypatch) -> None:
+    """Cover cross-midnight screen pairing, 2m split walk, PC idleSec anchor, high-RHR cap, and 120d PC archive."""
+    from miband_sync.desk_coach import (
+        PC_PRESENCE_BLOCKS_FILE,
+        PC_PRESENCE_HISTORY_FILE,
+        _archive_pruned_pc_spans,
+        load_pc_presence_window,
+    )
+    from miband_sync.mobile_bridge import append_mobile_timeline_events, build_day_activity_timeline
+    from miband_sync.raw_store import ActivityMinuteRow, DailySummaryRow, SleepSessionRow
+
+    cfg = Config.from_env(tmp_path)
+    store = HealthRawStore(tmp_path / "health_raw.db")
+    monkeypatch.setattr(
+        "miband_sync.mobile_bridge.fetch_health_connect_nutrition_bundle",
+        lambda _c, days=3: {"meals": []},
+    )
+
+    day = "2026-12-22"
+    t0 = int(datetime.fromisoformat(f"{day}T00:00:00+08:00").timestamp() * 1000)
+
+    def _act(m: int, *, hr: int, steps: int = 0, raw_kind: int = 1) -> ActivityMinuteRow:
+        return ActivityMinuteRow(
+            device_id=cfg.device_id,
+            ts_ms=t0 + m * 60_000,
+            local_date=day if m < 1440 else "2026-12-23",
+            steps=steps,
+            heart_rate=hr,
+            spo2=None,
+            stress=22,
+            distance_cm=0,
+            active_calories=0,
+            energy=0,
+            raw_intensity=1 if steps > 0 else 0,
+            raw_kind=raw_kind,
+            source="mobile_spp",
+            is_worn=1,
+        )
+
+    rows: list[ActivityMinuteRow] = []
+    # Main sleep 01:00..04:30 (HR 64)
+    for m in range(60, 270):
+        rows.append(_act(m, hr=64, raw_kind=7))
+    store.upsert_sleep_sessions(
+        [
+            SleepSessionRow(
+                device_id=cfg.device_id,
+                start_ts_ms=t0 + 60 * 60_000,
+                wakeup_ts_ms=t0 + 270 * 60_000,
+                into_bed_ts_ms=t0 + 60 * 60_000,
+                wake_date=day,
+                total_min=210,
+                deep_min=40,
+                light_min=140,
+                rem_min=30,
+                awake_min=0,
+                is_awake=0,
+                source="algo_calibrated",
+            )
+        ]
+    )
+
+    # 1) 12:00..12:52 bed_phone split by 2-minute 14+14=28 step walk at 12:25..12:26 -> must emit 2 clean segments!
+    for m in range(720, 772):
+        rows.append(_act(m, hr=69, steps=14 if m in (745, 746) else 0))
+
+    # 2) PC unlocked walk-away at 17:19 (heartbeat polled at 17:23 with idleSec=240 -> last input 17:19)
+    #    followed by genuine bed_phone 17:21..17:50 -> onset must NOT be delayed to 17:25!
+    for m in range(1041, 1070):
+        rows.append(_act(m, hr=69))
+    (tmp_path / PC_PRESENCE_HISTORY_FILE).write_text(
+        json.dumps({"ts": (t0 + 1043 * 60_000) / 1000.0, "active": True, "locked": False, "idleSec": 240}) + "\n",
+        encoding="utf-8",
+    )
+
+    # 3) Cross-midnight bed_phone 23:05..24:00 (+ extra 00:00 row on next day!) paired with 00:08 OFF next day
+    for m in range(1385, 1441):
+        rows.append(_act(m, hr=68))
+    store.upsert_activity_minutes(rows)
+
+    append_mobile_timeline_events(
+        cfg,
+        [
+            {"tsMs": t0 + 720 * 60_000, "kind": "phone_screen_on", "label": "screen"},
+            {"tsMs": t0 + 772 * 60_000, "kind": "phone_screen_off", "label": "screen"},
+            {"tsMs": t0 + 1041 * 60_000, "kind": "phone_screen_on", "label": "screen"},
+            {"tsMs": t0 + 1070 * 60_000, "kind": "phone_screen_off", "label": "screen"},
+            # Cross-midnight paired screen session: 23:02 ON -> next day 00:08 OFF
+            {"tsMs": t0 + 1382 * 60_000, "kind": "phone_screen_on", "label": "screen"},
+            {"tsMs": t0 + 1448 * 60_000, "kind": "phone_screen_off", "label": "screen"},
+        ],
+    )
+
+    tl = build_day_activity_timeline(store, cfg, date_str=day)
+    beds = [s for s in tl["segments"] if s["kind"] == "bed_rest"]
+
+    # 2-minute 14+14 walk split into two valid bed_phone segments (neither dropped!)
+    noon_beds = [s for s in beds if "12:00" <= s["start"] < "13:00"]
+    assert len(noon_beds) == 2
+    assert all(s["restSubKind"] == "bed_phone" and s["steps"] == 0 for s in noon_beds)
+
+    # PC walk-away anchored to ts - idleSec (17:19 + 2m = 17:21) -> starts at 17:21, not 17:25!
+    pm_beds = [s for s in beds if s["start"] == "17:21"]
+    assert len(pm_beds) == 1
+    assert pm_beds[0]["phoneScreenMin"] <= pm_beds[0]["durationMin"]
+
+    # Cross-midnight session stays bed_phone with full ~55m screen time & ends at 00:00 (not 00:01!)
+    late_beds = [s for s in beds if s["start"] == "23:05"]
+    assert len(late_beds) == 1
+    assert late_beds[0]["end"] == "00:00"
+    assert late_beds[0]["restSubKind"] == "bed_phone"
+    assert late_beds[0]["phoneScreenMin"] == 55
+    assert late_beds[0]["phoneScreenMin"] <= late_beds[0]["durationMin"]
+
+    # 4) Durable PC archive survives raw ring-buffer pruning
+    old_t0 = t0 - 10 * 86_400_000
+    dropped = [
+        json.dumps({"ts": (old_t0 + (600 + i) * 60_000) / 1000.0, "active": True, "locked": False, "idleSec": 10})
+        for i in range(25)
+    ]
+    _archive_pruned_pc_spans(tmp_path, dropped)
+    assert (tmp_path / PC_PRESENCE_BLOCKS_FILE).is_file()
+    restored = load_pc_presence_window(tmp_path, old_t0 / 1000.0, (old_t0 + 86_400_000) / 1000.0)
+    assert len(restored) >= 10
+
+    # 5) High-RHR user (RHR=75, sleep HR=76) still detects genuine supine rest at HR=83 (not blinded by 80 cap)
+    hi_dir = tmp_path / "hi_rhr"
+    hi_dir.mkdir()
+    hi_cfg = Config.from_env(hi_dir)
+    hi_store = HealthRawStore(hi_dir / "health_raw.db")
+    hi_store.upsert_daily_summaries(
+        [
+            DailySummaryRow(
+                device_id=hi_cfg.device_id,
+                day_date=f"2026-12-{d:02d}",
+                ts_ms=t0 - (22 - d) * 86_400_000,
+                steps=1500,
+                hr_resting=75,
+                hr_avg=86,
+                hr_min=72,
+                hr_max=130,
+                spo2_avg=97,
+                spo2_min=96,
+                spo2_max=99,
+                stress_avg=25,
+                stress_min=15,
+                stress_max=40,
+                calories=1900,
+                active_calories=200,
+                standing=8,
+                recovery_hours=0,
+                vitality_current=0,
+                source="mobile_spp",
+            )
+            for d in range(16, 22)
+        ]
+    )
+    hi_rows = [
+        ActivityMinuteRow(
+            device_id=hi_cfg.device_id,
+            ts_ms=t0 + m * 60_000,
+            local_date=day,
+            steps=0,
+            heart_rate=76 if 60 <= m < 270 else 83,
+            spo2=None,
+            stress=20,
+            distance_cm=0,
+            active_calories=0,
+            energy=0,
+            raw_intensity=0,
+            raw_kind=7 if 60 <= m < 270 else 1,
+            source="mobile_spp",
+            is_worn=1,
+        )
+        for m in list(range(60, 270)) + list(range(800, 845))
+    ]
+    hi_store.upsert_sleep_sessions(
+        [
+            SleepSessionRow(
+                device_id=hi_cfg.device_id,
+                start_ts_ms=t0 + 60 * 60_000,
+                wakeup_ts_ms=t0 + 270 * 60_000,
+                into_bed_ts_ms=t0 + 60 * 60_000,
+                wake_date=day,
+                total_min=210,
+                deep_min=40,
+                light_min=140,
+                rem_min=30,
+                awake_min=0,
+                is_awake=0,
+                source="algo_calibrated",
+            )
+        ]
+    )
+    hi_store.upsert_activity_minutes(hi_rows)
+    hi_tl = build_day_activity_timeline(hi_store, hi_cfg, date_str=day)
+    assert any(s["kind"] == "bed_rest" and s["start"] == "13:20" for s in hi_tl["segments"])
+
+
 
 
 

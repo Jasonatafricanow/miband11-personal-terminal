@@ -281,10 +281,14 @@ def _iter_step_bursts(
     return bursts
 
 
-def _collect_pc_blocks(data_dir: Path, s_ms: int, e_ms: int) -> list[tuple[int, int]]:
+def _collect_pc_presence(data_dir: Path, s_ms: int, e_ms: int) -> tuple[list[tuple[int, int]], list[int]]:
     pc_rows = load_pc_presence_window(data_dir, s_ms / 1000.0, e_ms / 1000.0)
     active_pc = [p for p in pc_rows if p.get("active") and not p.get("locked") and int(p.get("idleSec", 999)) < 300]
     active_pc.sort(key=lambda p: float(p.get("ts") or 0.0))
+    # Anchor bed-rest PC blockers to actual last input (`ts - idleSec`) to avoid ~5-7m walk-away lag
+    active_ts_ms = sorted(
+        {int((float(p.get("ts") or 0.0) - max(0, int(p.get("idleSec") or 0))) * 1000) for p in active_pc}
+    )
 
     blocks: list[tuple[int, int]] = []
     blk_start: float | None = None
@@ -301,33 +305,42 @@ def _collect_pc_blocks(data_dir: Path, s_ms: int, e_ms: int) -> list[tuple[int, 
             blk_start = blk_end = ts
     if blk_start is not None and blk_end is not None and (blk_end - blk_start) >= 10 * 60.0:
         blocks.append((max(s_ms, int(blk_start * 1000)), min(e_ms, int(float(blk_end) * 1000))))
-    return blocks
+    return blocks, active_ts_ms
 
 
 def _extract_screen_intervals(
     mob_events: list[dict[str, Any]], s_ms: int, e_ms: int, now_ms: int
 ) -> tuple[list[tuple[int, int]], bool]:
+    screen_evs = [
+        (int(ev.get("tsMs") or 0), str(ev.get("kind") or ""))
+        for ev in mob_events
+        if str(ev.get("kind") or "") in ("phone_screen_on", "phone_screen_off")
+    ]
     intervals: list[tuple[int, int]] = []
-    has_telemetry = False
     open_ms: int | None = None
-    for ev in mob_events:
-        k = str(ev.get("kind") or "")
-        ts_e = int(ev.get("tsMs") or 0)
-        if k == "phone_screen_on":
-            has_telemetry = True
-            if open_ms is None:
-                open_ms = ts_e
-        elif k == "phone_screen_off":
-            has_telemetry = True
-            if open_ms is not None and ts_e > open_ms:
-                a_c, b_c = max(s_ms, open_ms), min(e_ms, ts_e)
-                if b_c > a_c:
-                    intervals.append((a_c, b_c))
-            open_ms = None
-    if open_ms is not None:
-        a_c, b_c = max(s_ms, open_ms), min(e_ms, now_ms, open_ms + 3 * 3600_000)
+
+    def _push(a_raw: int, b_raw: int) -> None:
+        a_c, b_c = max(s_ms, a_raw), min(e_ms, b_raw)
         if b_c > a_c:
             intervals.append((a_c, b_c))
+
+    for ts_e, k in screen_evs:
+        if k == "phone_screen_on":
+            if open_ms is None:
+                open_ms = ts_e
+            elif ts_e - open_ms > 2 * 60_000:
+                # Missing `phone_screen_off`: cap orphaned ON conservatively and restart from fresh ON
+                _push(open_ms, min(ts_e, open_ms + 3 * 60_000))
+                open_ms = ts_e
+        else:
+            if open_ms is not None and ts_e > open_ms:
+                _push(open_ms, min(ts_e, open_ms + 3 * 3600_000))
+            open_ms = None
+    if open_ms is not None:
+        is_live_today = s_ms <= now_ms <= e_ms and open_ms <= now_ms
+        tail_cap = 60 * 60_000 if (is_live_today and (now_ms - open_ms) <= 90 * 60_000) else 10 * 60_000
+        _push(open_ms, min(now_ms, open_ms + tail_cap))
+    has_telemetry = bool(intervals) or any(s_ms <= ts_e <= e_ms for ts_e, _ in screen_evs)
     return intervals, has_telemetry
 
 
@@ -387,7 +400,8 @@ class _DayTimelineBuilder:
         self.now_ms = int(now_local.timestamp() * 1000)
         self.s_ms = s_ms
         self.e_ms = e_ms
-        self.act_rows, self.rhr_raw = store.get_activity_window(config.device_id, s_ms, e_ms)
+        raw_act, self.rhr_raw = store.get_activity_window(config.device_id, s_ms, e_ms)
+        self.act_rows = [r for r in raw_act if s_ms <= int(r.get("ts_ms") or 0) < e_ms]
         self.segments: list[dict[str, Any]] = []
         self.meal_clusters: list[dict[str, Any]] = []
         self.consumed_meal_idx: set[int] = set()
@@ -398,14 +412,16 @@ class _DayTimelineBuilder:
         self.timeline_workout_ends_ms: list[int] = []
         self.pre_day_workout_blocks: list[tuple[int, int]] = []
         self.mob_events = _load_mobile_events_window(config.data_dir, s_ms - 12 * 3600_000, e_ms)
-        self.raw_pc_blocks = _collect_pc_blocks(config.data_dir, s_ms, e_ms)
+        self.raw_pc_blocks, self.active_pc_ts_ms = _collect_pc_presence(config.data_dir, s_ms, e_ms)
         self.rhr_base = 60
 
     def _ranges_for(self, *kinds: str) -> list[tuple[int, int]]:
         return [(seg["startTsMs"], seg["endTsMs"]) for seg in self.segments if seg["kind"] in kinds]
 
     def window_stats(self, a_ms: int, b_ms: int) -> dict[str, Any]:
-        sub = [r for r in self.act_rows if a_ms <= int(r.get("ts_ms") or 0) <= b_ms]
+        sub = [r for r in self.act_rows if a_ms <= int(r.get("ts_ms") or 0) < b_ms]
+        if not sub:
+            sub = [r for r in self.act_rows if a_ms <= int(r.get("ts_ms") or 0) <= b_ms]
         steps = sum(int(r.get("steps") or 0) for r in sub)
         hrs = [int(r["heart_rate"]) for r in sub if r.get("heart_rate") and int(r["heart_rate"]) > 0]
         sts = [int(r["stress"]) for r in sub if r.get("stress") and 0 < int(r["stress"]) < 100]
@@ -931,34 +947,38 @@ class _DayTimelineBuilder:
             for sl_a, sl_b in _subtract_intervals((b_a, b_b), higher_priority, min_len_ms=5 * 60_000):
                 self.add_seg(sl_a, sl_b, "desk_work", "书房办公", place="书房", source="pc_heartbeat+band")
 
+    def _hr_values_in(self, ranges: list[tuple[int, int]], *, zero_steps_only: bool = False) -> list[float]:
+        if not ranges:
+            return []
+        return [
+            float(r["heart_rate"])
+            for r in self.act_rows
+            if r.get("heart_rate")
+            and int(r["heart_rate"]) > 0
+            and (not zero_steps_only or int(r.get("steps") or 0) == 0)
+            and int(r.get("is_worn") if r.get("is_worn") is not None else 1) != 0
+            and any(a <= int(r.get("ts_ms") or 0) < b for a, b in ranges)
+        ]
+
     def _compute_bed_hr_ceilings(self) -> tuple[float, float, float]:
-        sleep_ref_ranges = self._ranges_for("sleep_main", "sleep_nap")
-        desk_ref_ranges = self._ranges_for("desk_work")
-        sleep_hrs = [
-            float(r["heart_rate"])
-            for r in self.act_rows
-            if r.get("heart_rate")
-            and int(r["heart_rate"]) > 0
-            and int(r.get("is_worn") if r.get("is_worn") is not None else 1) != 0
-            and any(a <= int(r.get("ts_ms") or 0) <= b for a, b in sleep_ref_ranges)
-        ]
-        desk_hrs = [
-            float(r["heart_rate"])
-            for r in self.act_rows
-            if r.get("heart_rate")
-            and int(r["heart_rate"]) > 0
-            and int(r.get("steps") or 0) == 0
-            and int(r.get("is_worn") if r.get("is_worn") is not None else 1) != 0
-            and any(a <= int(r.get("ts_ms") or 0) <= b for a, b in desk_ref_ranges)
-        ]
-        sleep_hr_ref = _median_float(sleep_hrs) if len(sleep_hrs) >= 15 else float(self.rhr_base)
-        desk_hr_ref = _median_float(desk_hrs) if len(desk_hrs) >= 10 else None
-        if desk_hr_ref is not None and desk_hr_ref >= sleep_hr_ref + 12.0:
-            bed_hr_ceil = min(desk_hr_ref - 4.0, sleep_hr_ref + 0.72 * (desk_hr_ref - sleep_hr_ref))
+        main_sleep_ranges = self._ranges_for("sleep_main")
+        sleep_hrs = self._hr_values_in(main_sleep_ranges or self._ranges_for("sleep_nap"))
+        desk_hrs = self._hr_values_in(self._ranges_for("desk_work"), zero_steps_only=True)
+        rhr_anchor = float(self.rhr_base)
+        if len(sleep_hrs) >= 15:
+            max_sleep_ref = rhr_anchor + (10.0 if main_sleep_ranges else 8.0)
+            sleep_hr_ref = min(_median_float(sleep_hrs), max_sleep_ref)
         else:
-            bed_hr_ceil = sleep_hr_ref + 14.0
-        bed_hr_ceil = max(62.0, min(90.0, bed_hr_ceil))
-        elevated_ceil = max(bed_hr_ceil, min(84.0, sleep_hr_ref + 15.0))
+            sleep_hr_ref = rhr_anchor + 4.0
+        desk_hr_ref = _median_float(desk_hrs) if len(desk_hrs) >= 10 else None
+        upper_cap = min(88.0, max(80.0, rhr_anchor + 22.0))
+        if desk_hr_ref is not None:
+            desk_ceil = min(desk_hr_ref - 5.0, sleep_hr_ref + 0.60 * (desk_hr_ref - sleep_hr_ref))
+            bed_hr_ceil = max(sleep_hr_ref + 4.0, desk_ceil)
+        else:
+            bed_hr_ceil = sleep_hr_ref + 9.5
+        bed_hr_ceil = max(62.0, min(upper_cap, bed_hr_ceil))
+        elevated_ceil = max(bed_hr_ceil, min(upper_cap, sleep_hr_ref + 13.0))
         return sleep_hr_ref, bed_hr_ceil, elevated_ceil
 
     def _collect_bed_runs(
@@ -966,35 +986,39 @@ class _DayTimelineBuilder:
     ) -> list[list[dict[str, Any]]]:
         bed_runs: list[list[dict[str, Any]]] = []
         cur_bed: list[dict[str, Any]] = []
+        gap_steps = 0
         for r in self.act_rows:
             ts_m = int(r.get("ts_ms") or 0)
             if any(a <= ts_m < b for a, b in bed_blockers):
                 if cur_bed:
                     bed_runs.append(cur_bed)
                     cur_bed = []
+                gap_steps = 0
                 continue
             worn_m = int(r.get("is_worn") if r.get("is_worn") is not None else 1)
             hr_m = int(r.get("heart_rate") or 0)
+            st_m = int(r.get("steps") or 0)
             is_cand = (
                 worn_m != 0
                 and 35 <= hr_m <= (elevated_bed_hr_ceil + 4.0)
-                and int(r.get("steps") or 0) <= 5
+                and st_m <= 5
                 and int(r.get("raw_intensity") or 0) <= 2
             )
             if is_cand:
-                if not cur_bed:
-                    cur_bed = [r]
-                else:
+                if cur_bed:
                     prev_ts = int(cur_bed[-1]["ts_ms"])
                     blocked_gap = any(ba < ts_m and bb > prev_ts + 60_000 for ba, bb in bed_blockers)
-                    if (ts_m - prev_ts) <= 3 * 60_000 and not blocked_gap:
-                        cur_bed.append(r)
-                    else:
+                    if (ts_m - prev_ts) > 3 * 60_000 or blocked_gap or gap_steps >= 15:
                         bed_runs.append(cur_bed)
-                        cur_bed = [r]
-            elif cur_bed and (ts_m - int(cur_bed[-1]["ts_ms"])) > 3 * 60_000:
-                bed_runs.append(cur_bed)
-                cur_bed = []
+                        cur_bed = []
+                cur_bed.append(r)
+                gap_steps = 0
+            elif cur_bed:
+                gap_steps += st_m
+                if gap_steps >= 15 or (ts_m - int(cur_bed[-1]["ts_ms"])) > 3 * 60_000:
+                    bed_runs.append(cur_bed)
+                    cur_bed = []
+                    gap_steps = 0
         if cur_bed:
             bed_runs.append(cur_bed)
         return bed_runs
@@ -1006,11 +1030,12 @@ class _DayTimelineBuilder:
         int_pos_ratio: float,
         sleep_hr_ref: float,
         screen_flags: list[bool] | None,
+        dur_m: int,
     ) -> tuple[str, str, dict[str, Any]]:
         if screen_flags is not None:
-            scr_min = sum(1 for f in screen_flags if f)
+            scr_min = min(dur_m, sum(1 for f in screen_flags if f))
             scr_ratio = scr_min / float(max(1, len(screen_flags)))
-            if scr_ratio >= 0.35:
+            if scr_ratio >= 0.35 and scr_min >= 8:
                 sub_kind, title = "bed_phone", f"卧床刷手机 (均心率 {avg_hr_i} · 亮屏 {scr_min}分)"
             elif scr_ratio <= 0.15 and int_pos_ratio <= 0.20:
                 sub_kind, title = "bed_quiet", f"闭目静休 (均心率 {avg_hr_i})"
@@ -1043,6 +1068,7 @@ class _DayTimelineBuilder:
         screen_flags: list[bool] | None,
         bed_blockers: list[tuple[int, int]],
         sleep_and_breath_ranges: list[tuple[int, int]],
+        awake_anchor_ranges: list[tuple[int, int]],
         sleep_hr_ref: float,
         bed_hr_ceil: float,
         elevated_bed_hr_ceil: float,
@@ -1050,10 +1076,12 @@ class _DayTimelineBuilder:
         if len(sub_rows) < 12:
             return
         a_ms = int(sub_rows[0]["ts_ms"])
-        b_ms = int(sub_rows[-1]["ts_ms"]) + 60_000
+        b_ms = min(self.e_ms, int(sub_rows[-1]["ts_ms"]) + 60_000)
         for ba, _bb in bed_blockers:
             if a_ms < ba < b_ms:
                 b_ms = ba
+        if screen_flags is not None:
+            screen_flags = [f for r, f in zip(sub_rows, screen_flags, strict=True) if int(r.get("ts_ms") or 0) < b_ms]
         dur_m = max(1, int(round((b_ms - a_ms) / 60_000.0)))
         full_win = [x for x in self.act_rows if a_ms <= int(x.get("ts_ms") or 0) < b_ms]
         if dur_m < 12 or not full_win:
@@ -1066,27 +1094,35 @@ class _DayTimelineBuilder:
         zero_ratio = sum(1 for x in full_win if int(x.get("steps") or 0) == 0) / float(len(full_win))
         intens = [int(x.get("raw_intensity") or 0) for x in full_win]
         mean_int = sum(intens) / float(len(intens))
-        if zero_ratio < 0.85 or tot_steps > max(25, dur_m) or mean_int > 0.65:
+        step_cap = min(40, max(15, dur_m // 3))
+        if zero_ratio < 0.88 or tot_steps > step_cap or mean_int > 0.55:
             return
-        scr_ratio_pre = (sum(1 for f in screen_flags if f) / float(max(1, len(screen_flags)))) if screen_flags else 0.0
         a_loc = datetime.fromtimestamp(a_ms / 1000.0, tz=self.tz)
         near_sleep = any(
             (a_ms - 30 * 60_000) <= bb and (b_ms + 30 * 60_000) >= ba for ba, bb in sleep_and_breath_ranges
         )
-        strong_still = dur_m >= 20 and zero_ratio >= 0.92 and tot_steps <= 10 and mean_int <= 0.35
-        corroborated = strong_still and (scr_ratio_pre >= 0.35 or a_loc.hour >= 20 or a_loc.hour < 8 or near_sleep)
+        near_awake = any(
+            (a_ms - 15 * 60_000) <= bb and (b_ms + 15 * 60_000) >= ba for ba, bb in awake_anchor_ranges
+        )
+        strong_still = dur_m >= 15 and zero_ratio >= 0.92 and tot_steps <= 10 and mean_int <= 0.35
+        corroborated = strong_still and (near_sleep or ((a_loc.hour >= 20 or a_loc.hour < 7) and not near_awake))
         if med_hr > (elevated_bed_hr_ceil if corroborated else bed_hr_ceil):
             return
         int_pos_ratio = sum(1 for v in intens if v > 0) / float(len(intens))
         avg_hr_i = int(round(sum(hrs) / float(len(hrs))))
-        title, src, extra = self._classify_bed_label(avg_hr_i, med_hr, int_pos_ratio, sleep_hr_ref, screen_flags)
+        title, src, extra = self._classify_bed_label(avg_hr_i, med_hr, int_pos_ratio, sleep_hr_ref, screen_flags, dur_m)
         self.add_seg(a_ms, b_ms, "bed_rest", title, place="家", source=src, extra=extra)
 
     def add_bed_rest_segments(self) -> None:
         sleep_and_breath = self._ranges_for("sleep_main", "sleep_nap", "breathing")
+        awake_anchors = self._ranges_for("desk_work", "meal")
         sleep_hr_ref, bed_hr_ceil, elevated_ceil = self._compute_bed_hr_ceilings()
-        screen_intervals, has_screen = _extract_screen_intervals(self.mob_events, self.s_ms, self.e_ms, self.now_ms)
+        screen_events = _load_mobile_events_window(
+            self.config.data_dir, self.s_ms - 12 * 3600_000, self.e_ms + 4 * 3600_000
+        )
+        screen_intervals, has_screen = _extract_screen_intervals(screen_events, self.s_ms, self.e_ms, self.now_ms)
         bed_blockers = [(seg["startTsMs"], seg["endTsMs"]) for seg in self.segments]
+        bed_blockers.extend((ts - 60_000, ts + 2 * 60_000) for ts in self.active_pc_ts_ms)
         bed_runs = self._collect_bed_runs(bed_blockers, elevated_ceil)
 
         for run in bed_runs:
@@ -1095,6 +1131,7 @@ class _DayTimelineBuilder:
             emit_kw = {
                 "bed_blockers": bed_blockers,
                 "sleep_and_breath_ranges": sleep_and_breath,
+                "awake_anchor_ranges": awake_anchors,
                 "sleep_hr_ref": sleep_hr_ref,
                 "bed_hr_ceil": bed_hr_ceil,
                 "elevated_bed_hr_ceil": elevated_ceil,

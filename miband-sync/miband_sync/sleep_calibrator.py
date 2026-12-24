@@ -84,48 +84,24 @@ def _last_phone_screen_off_before(data_dir: Path, lo_ms: int, hi_ms: int) -> int
 def _first_phone_screen_on_after(data_dir: Path, lo_ms: int, hi_ms: int) -> int | None:
     """Return earliest active `phone_screen_on` guarding wakeup extension.
 
-    Checks both:
-    - Whether the phone screen was ALREADY turned ON shortly before `lo_ms` (within 90 min) with no
-      subsequent `phone_screen_off` before `lo_ms` — in which case returns that pre-wake `screen_on`
-      timestamp so wakeup will NOT extend into motionless bed phone scrolling.
-    - Otherwise returns the earliest `phone_screen_on` timestamp inside `[lo_ms, hi_ms]`.
+    Uses `_merge_phone_screen_spans` so an orphaned pre-wake `ON` followed by a missed `OFF`
+    cannot fabricate a multi-hour active span blocking wakeup extension:
+    - A pre-wake span covering `lo_ms` guards extension when paired (`seg_end >= lo_ms`) or
+      when still fresh (`lo_ms - seg_start <= 30 min`).
+    - Otherwise returns the earliest `phone_screen_on` start inside `[lo_ms, hi_ms]`.
     """
-    path = Path(data_dir) / "mobile_timeline.jsonl"
-    if not path.is_file():
-        return None
-    try:
-        lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()[-4000:]
-    except OSError:
-        return None
-
     pre_lo_ms = lo_ms - 90 * 60_000
-    last_pre_on: int | None = None
-    last_pre_off: int | None = None
-    earliest_post_on: int | None = None
-
-    for line in lines:
-        if "phone_screen_" not in line:
-            continue
-        try:
-            obj = json.loads(line)
-            if not isinstance(obj, dict):
-                continue
-            kind = str(obj.get("kind") or "")
-            ts = int(obj.get("tsMs") or 0)
-        except (json.JSONDecodeError, ValueError, TypeError):
-            continue
-        if kind == "phone_screen_on":
-            if pre_lo_ms <= ts < lo_ms and (last_pre_on is None or ts > last_pre_on):
-                last_pre_on = ts
-            elif lo_ms <= ts <= hi_ms and (earliest_post_on is None or ts < earliest_post_on):
-                earliest_post_on = ts
-        elif kind == "phone_screen_off":
-            if pre_lo_ms <= ts <= lo_ms and (last_pre_off is None or ts > last_pre_off):
-                last_pre_off = ts
-
-    if last_pre_on is not None and (last_pre_off is None or last_pre_on > last_pre_off):
-        return last_pre_on
-    return earliest_post_on
+    events = _load_phone_screen_events(data_dir, pre_lo_ms, hi_ms + 30 * 60_000)
+    if not events:
+        return None
+    earliest_post: int | None = None
+    for seg_start, seg_end, _active_closed, _open_since in _merge_phone_screen_spans(events, max_blink_gap_ms=0):
+        if pre_lo_ms <= seg_start < lo_ms:
+            if (seg_end is not None and seg_end >= lo_ms) or (seg_end is None and (lo_ms - seg_start) <= 30 * 60_000):
+                return seg_start
+        elif lo_ms <= seg_start <= hi_ms and (earliest_post is None or seg_start < earliest_post):
+            earliest_post = seg_start
+    return earliest_post
 
 
 def _load_phone_screen_events(data_dir: Path, lo_ms: int, hi_ms: int) -> list[tuple[int, str]]:
@@ -160,13 +136,24 @@ def _merge_phone_screen_spans(
     events: list[tuple[int, str]],
     *,
     max_blink_gap_ms: int = 3 * 60_000,
+    orphan_on_gap_ms: int = 2 * 60_000,
+    orphan_grace_ms: int = 3 * 60_000,
 ) -> list[tuple[int, int | None, int, int | None]]:
-    """Build `(start_ms, end_ms_or_none, closed_active_ms, open_since_ms)` spans, smoothing short blinks."""
+    """Build `(start_ms, end_ms_or_none, closed_active_ms, open_since_ms)` spans, smoothing short blinks.
+
+    When a fresh `phone_screen_on` arrives > `orphan_on_gap_ms` after an unclosed `ON` (missed
+    `SCREEN_OFF`), caps the orphaned span conservatively and restarts from the fresh `ON` so it
+    cannot merge with a later post-wake `OFF` into a forged multi-hour paired span.
+    """
     raw_spans: list[tuple[int, int | None]] = []
     cur_on: int | None = None
     for ts, kind in events:
-        if kind == "phone_screen_on" and cur_on is None:
-            cur_on = ts
+        if kind == "phone_screen_on":
+            if cur_on is None:
+                cur_on = ts
+            elif ts - cur_on > orphan_on_gap_ms:
+                raw_spans.append((cur_on, min(ts, cur_on + orphan_grace_ms)))
+                cur_on = ts
         elif kind == "phone_screen_off" and cur_on is not None and ts >= cur_on:
             raw_spans.append((cur_on, ts))
             cur_on = None
@@ -211,7 +198,8 @@ def _sustained_pre_wake_screen_on(
             continue
         if seg_end is not None:
             if seg_end >= raw_wake_ms - blink_ms and active_closed >= min_act_ms:
-                return (seg_start, True)
+                # Suspiciously long unbroken span (> 3h) may reflect double-dropped OFF+ON -> require stillness guard
+                return (seg_start, (seg_end - seg_start) <= 180 * 60_000)
         else:
             open_ms = active_closed + max(0, raw_wake_ms - (open_since if open_since is not None else seg_start))
             if open_ms >= min_act_ms:

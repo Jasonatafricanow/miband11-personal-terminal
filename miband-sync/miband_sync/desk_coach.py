@@ -25,6 +25,7 @@ logger = logging.getLogger("miband_sync.desk_coach")
 
 PC_PRESENCE_FILE = "pc_presence.json"
 PC_PRESENCE_HISTORY_FILE = "pc_presence_history.jsonl"
+PC_PRESENCE_BLOCKS_FILE = "pc_presence_blocks.jsonl"
 DESK_COACH_STATE_FILE = "desk_coach_state.json"
 
 
@@ -63,41 +64,161 @@ def save_pc_presence(data_dir: Path, payload: dict[str, Any], *, now_ts: float |
     return record
 
 
+def _parse_active_pc_point(raw: str) -> tuple[float, str, str] | None:
+    s = raw.strip()
+    if not s:
+        return None
+    try:
+        obj = json.loads(s)
+        if not isinstance(obj, dict) or not obj.get("active") or obj.get("locked"):
+            return None
+        idle_s = max(0, int(obj.get("idleSec", 999)))
+        ts = float(obj.get("ts") or 0.0) - float(idle_s)
+    except (json.JSONDecodeError, ValueError, TypeError, AttributeError):
+        return None
+    if idle_s >= 300 or ts <= 0:
+        return None
+    return (ts, str(obj.get("host") or "PC")[:40], str(obj.get("app") or "")[:48])
+
+
+def _compact_active_pc_spans(lines: list[str], *, max_gap_sec: float = 180.0) -> list[dict[str, Any]]:
+    """Compact raw 60s heartbeat JSONL lines into durable active-input spans `[startTs, endTs]`."""
+    pts = [pt for raw in lines if (pt := _parse_active_pc_point(raw)) is not None]
+    if not pts:
+        return []
+    pts.sort(key=lambda x: x[0])
+    spans: list[dict[str, Any]] = []
+    for ts, host, app in pts:
+        if spans and (ts - float(spans[-1]["endTs"])) <= max_gap_sec:
+            spans[-1]["endTs"] = round(max(float(spans[-1]["endTs"]), ts), 1)
+            if app:
+                spans[-1]["app"] = app
+        else:
+            spans.append({"startTs": round(ts, 1), "endTs": round(ts, 1), "host": host, "app": app})
+    return spans
+
+
+def _archive_pruned_pc_spans(data_dir: Path, dropped_lines: list[str], *, keep_days: int = 120) -> None:
+    """Persist compacted active PC spans for 120d so historical timeline `desk_work`/bed blockers never decay."""
+    new_spans = _compact_active_pc_spans(dropped_lines)
+    if not new_spans:
+        return
+    blocks_path = data_dir / PC_PRESENCE_BLOCKS_FILE
+    existing: list[dict[str, Any]] = []
+    if blocks_path.is_file():
+        for ln in blocks_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                obj = json.loads(ln)
+                if isinstance(obj, dict) and obj.get("startTs") is not None and obj.get("endTs") is not None:
+                    existing.append(obj)
+            except (json.JSONDecodeError, ValueError, TypeError):
+                continue
+    combined = sorted(existing + new_spans, key=lambda x: float(x.get("startTs") or 0.0))
+    cutoff = max(float(sp.get("endTs") or 0.0) for sp in combined) - keep_days * 86400.0
+    merged: list[dict[str, Any]] = []
+    for sp in combined:
+        a, b = float(sp.get("startTs") or 0.0), float(sp.get("endTs") or 0.0)
+        if b < cutoff:
+            continue
+        if merged and (a - float(merged[-1]["endTs"])) <= 180.0:
+            merged[-1]["endTs"] = round(max(float(merged[-1]["endTs"]), b), 1)
+        else:
+            merged.append(
+                {
+                    "startTs": round(a, 1),
+                    "endTs": round(b, 1),
+                    "host": str(sp.get("host") or "PC")[:40],
+                    "app": str(sp.get("app") or "")[:48],
+                }
+            )
+    tmp = blocks_path.with_name(f".{blocks_path.name}.{os.getpid()}.tmp")
+    tmp.write_text(
+        "\n".join(json.dumps(sp, ensure_ascii=False, separators=(",", ":")) for sp in merged) + "\n",
+        encoding="utf-8",
+    )
+    os.replace(tmp, blocks_path)
+
+
 def _append_pc_presence_history(path: Path, record: dict[str, Any]) -> None:
-    """Append compact 60s heartbeat to JSONL ring-buffer (auto-pruned to ~48h / 2880 rows)."""
+    """Append compact 60s heartbeat to JSONL ring-buffer (~5d / 7200 rows) and archive pruned spans for 120d."""
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with open(path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
-        if path.stat().st_size > 400_000:
-            lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()[-2400:]
+        if path.stat().st_size > 1_200_000:
+            all_lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+            keep_n = 7200
+            if len(all_lines) > keep_n:
+                _archive_pruned_pc_spans(path.parent, all_lines[:-keep_n])
+            kept = all_lines[-keep_n:]
             tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-            tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            tmp.write_text("\n".join(kept) + "\n", encoding="utf-8")
             os.replace(tmp, path)
     except (OSError, TypeError, ValueError) as exc:
         logger.debug("Failed appending PC presence history %s: %s", path, exc)
 
 
-def load_pc_presence_window(data_dir: Path, start_ts: float, end_ts: float) -> list[dict[str, Any]]:
-    """Load PC presence heartbeats falling inside [start_ts, end_ts]."""
-    path = Path(data_dir) / PC_PRESENCE_HISTORY_FILE
-    if not path.is_file():
+def _expand_archived_pc_blocks(data_dir: Path, start_ts: float, end_ts: float) -> list[dict[str, Any]]:
+    """Expand durable archived active spans overlapping `[start_ts, end_ts]` into synthetic active samples."""
+    blocks_path = Path(data_dir) / PC_PRESENCE_BLOCKS_FILE
+    if not blocks_path.is_file():
         return []
     out: list[dict[str, Any]] = []
     try:
-        for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
-            line = line.strip()
-            if not line:
+        for line in blocks_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            s = line.strip()
+            if not s:
                 continue
             try:
-                obj = json.loads(line)
-                ts = float(obj.get("ts") or 0.0)
-                if start_ts - 60 <= ts <= end_ts + 60:
-                    out.append(obj)
+                obj = json.loads(s)
+                a, b = float(obj.get("startTs") or 0.0), float(obj.get("endTs") or 0.0)
             except (json.JSONDecodeError, ValueError, TypeError, AttributeError):
                 continue
+            if b < start_ts - 60 or a > end_ts + 60:
+                continue
+            lo, hi = max(a, start_ts - 60), min(b, end_ts + 60)
+            host, app = str(obj.get("host") or "PC"), str(obj.get("app") or "")
+            t = lo
+            while t < hi:
+                out.append({"ts": round(t, 1), "host": host, "active": True, "idleSec": 0, "locked": False, "app": app})
+                t += 120.0
+            out.append({"ts": round(hi, 1), "host": host, "active": True, "idleSec": 0, "locked": False, "app": app})
     except (OSError, UnicodeDecodeError):
         return []
+    return out
+
+
+def load_pc_presence_window(data_dir: Path, start_ts: float, end_ts: float) -> list[dict[str, Any]]:
+    """Load PC presence heartbeats (raw ring-buffer + 120d archived active spans) inside [start_ts, end_ts]."""
+    out: list[dict[str, Any]] = []
+    raw_min_ts: float | None = None
+    path = Path(data_dir) / PC_PRESENCE_HISTORY_FILE
+    if path.is_file():
+        try:
+            for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                    ts = float(obj.get("ts") or 0.0)
+                    if ts > 0 and (raw_min_ts is None or ts < raw_min_ts):
+                        raw_min_ts = ts
+                    if start_ts - 60 <= ts <= end_ts + 60:
+                        out.append(obj)
+                except (json.JSONDecodeError, ValueError, TypeError, AttributeError):
+                    continue
+        except (OSError, UnicodeDecodeError):
+            pass
+    # Only backfill archived spans earlier than the live raw buffer to avoid duplicating raw rows
+    arch_hi = min(end_ts, (raw_min_ts - 60.0) if raw_min_ts is not None else end_ts)
+    if arch_hi >= start_ts - 60:
+        out.extend(_expand_archived_pc_blocks(Path(data_dir), start_ts, arch_hi))
+    if out:
+        out.sort(key=lambda r: float(r.get("ts") or 0.0))
     return out
 
 
